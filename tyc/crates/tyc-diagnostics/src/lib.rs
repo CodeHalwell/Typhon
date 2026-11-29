@@ -404,6 +404,44 @@ pub enum TycError {
         span: SourceSpan,
     },
 
+    /// A class statement whose base list CPython rejects when the class is
+    /// created: a base not defined yet at that point (the class itself, or
+    /// a class further down the module), a base listed twice, bases with no
+    /// consistent method resolution order, or a literal in place of a class.
+    #[error("class `{class}` cannot be created: {reason}")]
+    #[diagnostic(
+        code(tyc::invalid_class_bases),
+        url("https://github.com/CodeHalwell/Typhon/blob/main/docs/diagnostics/invalid_class_bases.md"),
+        help("{help}")
+    )]
+    InvalidClassBases {
+        class: String,
+        reason: String,
+        help: String,
+        #[source_code]
+        src: NamedSource<String>,
+        #[label("here")]
+        span: SourceSpan,
+    },
+
+    /// A tuple of known length unpacked into a different number of
+    /// targets: `let (a, b) = (1, 2, 3)`, or `for a, b in triples:`.
+    /// CPython raises `ValueError` on the unpack whenever it runs.
+    #[error("cannot unpack a tuple of {arity} element(s) into {targets}")]
+    #[diagnostic(
+        code(tyc::unpack_arity),
+        url("https://github.com/CodeHalwell/Typhon/blob/main/docs/diagnostics/unpack_arity.md"),
+        help("give one target per element, or collect the rest with a starred target (`a, *rest = ...`)")
+    )]
+    UnpackArity {
+        arity: usize,
+        targets: String,
+        #[source_code]
+        src: NamedSource<String>,
+        #[label("{targets} here")]
+        span: SourceSpan,
+    },
+
     /// A constant integer index into a fixed-arity tuple is out of
     /// range — the tuple type carries its element count statically so
     /// the lookup can be flagged at type-check time. FINDINGS R3.10.
@@ -2235,6 +2273,8 @@ impl TycError {
             | Self::TypeReassignMismatch { src, span, .. }
             | Self::OperatorTypeMismatch { src, span, .. }
             | Self::TupleIndexOutOfRange { src, span, .. }
+            | Self::UnpackArity { src, span, .. }
+            | Self::InvalidClassBases { src, span, .. }
             | Self::NullableUse { src, span, .. }
             | Self::ResultErrorMismatch { src, span, .. }
             | Self::WrongArgCount { src, span, .. }
@@ -2387,6 +2427,8 @@ impl TycError {
             | Self::TypeReassignMismatch { src, span, .. }
             | Self::OperatorTypeMismatch { src, span, .. }
             | Self::TupleIndexOutOfRange { src, span, .. }
+            | Self::UnpackArity { src, span, .. }
+            | Self::InvalidClassBases { src, span, .. }
             | Self::NullableUse { src, span, .. }
             | Self::ResultErrorMismatch { src, span, .. }
             | Self::WrongArgCount { src, span, .. }
@@ -2753,6 +2795,40 @@ impl TycError {
             op: op.into(),
             lhs: lhs.into(),
             rhs: rhs.into(),
+            src: NamedSource::new(path.into(), source.into()),
+            span: SourceSpan::new(SourceOffset::from(offset), length.max(1)),
+        }
+    }
+
+    pub fn invalid_class_bases(
+        class: impl Into<String>,
+        reason: impl Into<String>,
+        help: impl Into<String>,
+        path: impl Into<String>,
+        source: impl Into<String>,
+        offset: usize,
+        length: usize,
+    ) -> Self {
+        Self::InvalidClassBases {
+            class: class.into(),
+            reason: reason.into(),
+            help: help.into(),
+            src: NamedSource::new(path.into(), source.into()),
+            span: SourceSpan::new(SourceOffset::from(offset), length.max(1)),
+        }
+    }
+
+    pub fn unpack_arity(
+        arity: usize,
+        targets: impl Into<String>,
+        path: impl Into<String>,
+        source: impl Into<String>,
+        offset: usize,
+        length: usize,
+    ) -> Self {
+        Self::UnpackArity {
+            arity,
+            targets: targets.into(),
             src: NamedSource::new(path.into(), source.into()),
             span: SourceSpan::new(SourceOffset::from(offset), length.max(1)),
         }

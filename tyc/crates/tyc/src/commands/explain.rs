@@ -95,6 +95,7 @@ fn catalog_codes() -> &'static [&'static str] {
         "impl_forward_reference",
         "impl_unknown_class",
         "implicit_any",
+        "invalid_class_bases",
         "impure_pure_fn",
         "interface_isinstance",
         "interface_not_conforming",
@@ -163,6 +164,7 @@ fn catalog_codes() -> &'static [&'static str] {
         "unknown_kwarg",
         "unknown_module",
         "unknown_name",
+        "unpack_arity",
         "unsafe_value_leak",
         "unused_import",
         "use_of_uninitialised",
@@ -352,6 +354,10 @@ fn catalog_entry(short_code: &str) -> Option<&'static str> {
             include_str!("../../../../../docs/diagnostics/reserved_module_name.md")
         }
         "reserved_name" => include_str!("../../../../../docs/diagnostics/reserved_name.md"),
+        "unpack_arity" => include_str!("../../../../../docs/diagnostics/unpack_arity.md"),
+        "invalid_class_bases" => {
+            include_str!("../../../../../docs/diagnostics/invalid_class_bases.md")
+        }
         "freeze_shallow_field" => {
             include_str!("../../../../../docs/diagnostics/freeze_shallow_field.md")
         }

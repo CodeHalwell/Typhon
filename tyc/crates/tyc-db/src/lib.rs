@@ -839,6 +839,22 @@ fn check_pipeline(
     );
     diags.extend(type_diags);
 
+    // A prelude name the program reads at runtime but the lowering never
+    // imports (`asyncio.run(...)` with no `import asyncio`, `isinstance(x,
+    // Iterable)`): the resolver accepts it, and the emitted module raised
+    // `NameError` on that line.
+    let comptime_functions: std::collections::HashSet<String> =
+        prep.comptime_functions.iter().cloned().collect();
+    for (name, range) in tyc_desugar::unbound_injected_names(&module, &comptime_functions) {
+        diags.push_error(TycError::unknown_name(
+            name,
+            &path,
+            &prep.python_source,
+            usize::from(range.start()),
+            usize::from(range.len()).max(1),
+        ));
+    }
+
     // Every diagnostic above is anchored to the preprocessed buffer; report
     // it against the `.ty` text and line the user actually wrote.
     diags.remap_lines(&prep.python_source, &prep.line_map, &path, &text);

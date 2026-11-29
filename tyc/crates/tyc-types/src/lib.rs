@@ -946,7 +946,12 @@ fn function_local_names(f: &ruff_python_ast::StmtFunctionDef) -> std::collection
         .iter()
         .map(|p| p.name().as_str().to_owned())
         .collect();
-    out.extend(collect_assign_sites(&f.body).into_iter().map(|(n, _)| n));
+    out.extend(
+        collect_assign_sites(&f.body)
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| !n.contains('.')),
+    );
     fn defs(stmts: &[Stmt], out: &mut std::collections::HashSet<String>) {
         for s in stmts {
             match s {
@@ -5456,6 +5461,22 @@ impl<'a> Checker<'a> {
         // / `__reversed__`), which we don't verify here.
         if let Type::Generic(exp_head, exp_args) = expected {
             let exp_name = exp_head.as_str();
+            // `range` and `bytes` are sequences of `int`.
+            if exp_args.len() == 1
+                && matches!(
+                    exp_name,
+                    "Iterable" | "Sequence" | "Collection" | "Reversible"
+                )
+            {
+                let element = match actual {
+                    Type::Class(n) if n == "range" => Some(Type::Int),
+                    Type::Bytes => Some(Type::Int),
+                    _ => None,
+                };
+                if let Some(element) = element {
+                    return self.is_assignable(&exp_args[0], &element);
+                }
+            }
             if exp_args.len() == 1 && matches!(exp_name, "Iterator" | "Iterable") {
                 if let Type::Class(act_name) | Type::Generic(act_name, _) = actual {
                     // An `enum` class iterates over its members (`",".join(Colour)`
@@ -8351,6 +8372,7 @@ pub fn check_module_with_imports_and_types(
     c.expand_nullable_aliases_in_shapes();
     check_override_compatibility(&mut c, &module.body);
     check_frozen_inheritance(&mut c, &module.body);
+    check_class_bases(&mut c, &module.body);
     // Cross-function field-init audit pre-pass: identify helper
     // functions whose body is `return X.__new__(X)` (or
     // `obj = X.__new__(X); return obj`). At call sites, the LHS is
@@ -8489,6 +8511,242 @@ fn populate_frozen_classes(c: &mut Checker, body: &[Stmt], frozen_starts: &[u32]
 /// positives. Must run after [`populate_frozen_classes`] and
 /// `collect_classes_and_functions` so `frozen_classes` and `class_shapes` are
 /// populated.
+/// `tyc::invalid_class_bases`: base lists CPython rejects when the class
+/// statement runs. Only what is certain from this module is reported — a
+/// base imported from elsewhere, or a module with a `from … import *`, or a
+/// name some function assigns through `global`, is left alone.
+fn check_class_bases(c: &mut Checker, body: &[Stmt]) {
+    use ruff_python_ast::visitor::{self, Visitor};
+    // Module-level names bound by each top-level statement (anything inside
+    // a top-level `if` / `try` / `for` / `with` counts: it runs then).
+    #[derive(Default)]
+    struct Binds {
+        names: Vec<String>,
+        star: bool,
+        globals: HashSet<String>,
+        in_scope: bool,
+    }
+    impl Binds {
+        fn target(&mut self, e: &Expr) {
+            match e {
+                Expr::Name(n) => self.names.push(n.id.to_string()),
+                Expr::Tuple(t) => t.elts.iter().for_each(|x| self.target(x)),
+                Expr::List(l) => l.elts.iter().for_each(|x| self.target(x)),
+                Expr::Starred(s) => self.target(&s.value),
+                _ => {}
+            }
+        }
+    }
+    impl<'a> Visitor<'a> for Binds {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if self.in_scope {
+                // Inside a function or class: only `global` reaches the module.
+                if let Stmt::Global(g) = stmt {
+                    self.globals.extend(g.names.iter().map(|n| n.to_string()));
+                }
+                visitor::walk_stmt(self, stmt);
+                return;
+            }
+            match stmt {
+                Stmt::Import(i) => {
+                    for a in &i.names {
+                        let n = a.asname.as_ref().map_or_else(
+                            || a.name.split('.').next().unwrap_or("").to_owned(),
+                            |x| x.to_string(),
+                        );
+                        self.names.push(n);
+                    }
+                }
+                Stmt::ImportFrom(i) => {
+                    for a in &i.names {
+                        if a.name.as_str() == "*" {
+                            self.star = true;
+                        }
+                        self.names
+                            .push(a.asname.as_ref().unwrap_or(&a.name).to_string());
+                    }
+                }
+                Stmt::FunctionDef(f) => {
+                    self.names.push(f.name.to_string());
+                    let was = std::mem::replace(&mut self.in_scope, true);
+                    visitor::walk_stmt(self, stmt);
+                    self.in_scope = was;
+                    return;
+                }
+                Stmt::ClassDef(cd) => {
+                    self.names.push(cd.name.to_string());
+                    let was = std::mem::replace(&mut self.in_scope, true);
+                    visitor::walk_stmt(self, stmt);
+                    self.in_scope = was;
+                    return;
+                }
+                Stmt::Assign(a) => a.targets.iter().for_each(|t| self.target(t)),
+                Stmt::AnnAssign(a) => self.target(&a.target),
+                Stmt::AugAssign(a) => self.target(&a.target),
+                Stmt::For(f) => self.target(&f.target),
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        if let Some(v) = &item.optional_vars {
+                            self.target(v);
+                        }
+                    }
+                }
+                Stmt::TypeAlias(t) => self.target(&t.name),
+                _ => {}
+            }
+            visitor::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, e: &'a Expr) {
+            if !self.in_scope {
+                if let Expr::Named(n) = e {
+                    self.target(&n.target);
+                }
+            }
+            visitor::walk_expr(self, e);
+        }
+    }
+    let mut per_stmt: Vec<Vec<String>> = Vec::with_capacity(body.len());
+    let mut star = false;
+    let mut globals = HashSet::new();
+    for stmt in body {
+        let mut b = Binds::default();
+        b.visit_stmt(stmt);
+        star |= b.star;
+        globals.extend(b.globals);
+        per_stmt.push(b.names);
+    }
+    if star {
+        return;
+    }
+    let all: HashSet<&str> = per_stmt.iter().flatten().map(String::as_str).collect();
+    // The in-module class graph, for the MRO check.
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    let mut local: HashSet<String> = HashSet::new();
+    for stmt in body {
+        if let Stmt::ClassDef(cd) = stmt {
+            local.insert(cd.name.to_string());
+        }
+    }
+    let mut bound_before: HashSet<&str> = HashSet::new();
+    for (i, stmt) in body.iter().enumerate() {
+        if let Stmt::ClassDef(cd) = stmt {
+            let class = cd.name.as_str();
+            let generic = cd.type_params.is_some();
+            let bases: Vec<&Expr> = cd.bases().iter().collect();
+            let report = |c: &mut Checker, e: &Expr, reason: String, help: &str| {
+                let r = e.range();
+                c.diagnostics.push_error(TycError::invalid_class_bases(
+                    class.strip_prefix("__typhon_impl_").unwrap_or(class),
+                    reason,
+                    help,
+                    c.path.clone(),
+                    c.source,
+                    r.start().to_usize(),
+                    r.len().to_usize(),
+                ));
+            };
+            let mut seen: Vec<&str> = Vec::new();
+            let mut names: Vec<String> = Vec::new();
+            let mut all_known = true;
+            for base in &bases {
+                match base {
+                    Expr::NumberLiteral(_)
+                    | Expr::StringLiteral(_)
+                    | Expr::BytesLiteral(_)
+                    | Expr::BooleanLiteral(_)
+                    | Expr::NoneLiteral(_) => {
+                        report(
+                            c,
+                            base,
+                            "a base must be a class, not a literal value".into(),
+                            "name the class to inherit from",
+                        );
+                        all_known = false;
+                    }
+                    Expr::Name(n) => {
+                        let name = n.id.as_str();
+                        if seen.contains(&name) {
+                            report(
+                                c,
+                                base,
+                                format!("`{name}` is listed as a base twice"),
+                                "list each base once",
+                            );
+                            all_known = false;
+                            continue;
+                        }
+                        seen.push(name);
+                        if !bound_before.contains(name)
+                            && (name == class || all.contains(name))
+                            && !globals.contains(name)
+                        {
+                            let reason = if name == class {
+                                format!("it lists itself, `{name}`, as a base")
+                            } else {
+                                format!("its base `{name}` is defined further down the module")
+                            };
+                            report(
+                                c,
+                                base,
+                                reason,
+                                "bases are evaluated when the class statement runs; define (or import) the base above this class",
+                            );
+                            all_known = false;
+                            continue;
+                        }
+                        if !local.contains(name)
+                            && !matches!(name, "object" | "Protocol" | "Generic")
+                        {
+                            all_known = false;
+                        }
+                        names.push(name.to_owned());
+                    }
+                    // `Protocol[T]` / `Generic[T]` and other subscripts, dotted
+                    // names, calls: not modelled here.
+                    _ => all_known = false,
+                }
+            }
+            // A PEP 695 generic class gets an implicit `Generic` base last,
+            // unless it already has `Protocol` (which provides it).
+            if generic && !names.iter().any(|n| n == "Protocol" || n == "Generic") {
+                names.push("Generic".into());
+            }
+            if all_known && !bases.is_empty() && !class.starts_with("__typhon_") {
+                let mut graph = parents.clone();
+                graph.insert("Protocol".into(), vec!["Generic".into()]);
+                graph.insert("Generic".into(), vec!["object".into()]);
+                graph.insert(class.to_owned(), names.clone());
+                if tyc_syntax::mro::c3_linearise(class, &graph).is_none() {
+                    report(
+                        c,
+                        bases[0],
+                        format!(
+                            "its bases ({}) have no consistent method resolution order",
+                            names.join(", ")
+                        ),
+                        "list a subclass before its own bases, and drop an explicit `object` from a generic class",
+                    );
+                }
+            }
+            if !names.is_empty() {
+                parents.insert(class.to_owned(), names);
+            } else if bases.is_empty() {
+                parents.insert(
+                    class.to_owned(),
+                    if generic {
+                        vec!["Generic".into()]
+                    } else {
+                        Vec::new()
+                    },
+                );
+            }
+        }
+        for name in &per_stmt[i] {
+            bound_before.insert(name.as_str());
+        }
+    }
+}
+
 fn check_frozen_inheritance(c: &mut Checker, body: &[Stmt]) {
     let mut conflicts: Vec<(String, String, bool, usize, usize)> = Vec::new();
     for stmt in body {
@@ -15184,6 +15442,14 @@ fn collect_assign_sites(body: &[Stmt]) -> Vec<(String, usize)> {
     fn names(t: &Expr, at: usize, out: &mut Vec<(String, usize)>) {
         match t {
             Expr::Name(n) => out.push((n.id.as_str().to_owned(), at)),
+            // An attribute write (`self.val = None`) is recorded by its
+            // dotted path, so a lambda created before it does not keep the
+            // path's narrowing (see `widen_captured_names`).
+            Expr::Attribute(_) => {
+                if let Some(path) = attr_path_of(t) {
+                    out.push((path, at));
+                }
+            }
             Expr::Tuple(x) => x.elts.iter().for_each(|e| names(e, at, out)),
             Expr::List(x) => x.elts.iter().for_each(|e| names(e, at, out)),
             Expr::Starred(s) => names(&s.value, at, out),
@@ -15254,7 +15520,13 @@ fn widen_captured_names(c: &mut Checker, at: usize) {
         .map(|(n, _)| n.clone())
         .collect();
     for name in stale {
-        c.env.widen_to_declared(&name);
+        if name.contains('.') {
+            // A field written after the lambda is created (or anywhere in
+            // the loop around it) may differ by the time the lambda runs.
+            c.env.clear_attr_narrowing(&name);
+        } else {
+            c.env.widen_to_declared(&name);
+        }
     }
 }
 
@@ -18380,7 +18652,8 @@ fn da_check_expr(c: &mut Checker, expr: &Expr, ctx: &DaCtx, state: &mut DaState)
                     ));
                 }
             } else if ctx.locals.contains(name) && !state.assigned.contains(name) {
-                let reason = if state.unassigned.contains(name) {
+                let certain = state.unassigned.contains(name);
+                let reason = if certain {
                     state
                         .unbound_reason
                         .get(name)
@@ -18389,14 +18662,23 @@ fn da_check_expr(c: &mut Checker, expr: &Expr, ctx: &DaCtx, state: &mut DaState)
                 } else {
                     "is not assigned on every path that reaches here"
                 };
-                c.diagnostics.push_warning(TycError::possibly_unbound(
+                let diag = TycError::possibly_unbound(
                     name,
                     reason,
                     c.path.clone(),
                     c.source,
                     n.range.start().to_usize(),
                     name.len().max(1),
-                ));
+                );
+                // When no path assigns the name, the read raises
+                // `UnboundLocalError` whenever it runs: an error. When
+                // only some paths miss it, a program that never takes
+                // them works, so it stays a warning.
+                if certain {
+                    c.diagnostics.push_error(diag);
+                } else {
+                    c.diagnostics.push_warning(diag);
+                }
             }
         }
         Expr::Attribute(a) => da_check_expr(c, &a.value, ctx, state),
@@ -20836,7 +21118,11 @@ fn builtin_container_mutator(head: &str, attr: &str, args: &[Type]) -> Option<Ty
         ("list", "index", [t]) => sig(vec![t.clone()], Type::Int, true),
         ("list", "count", [t]) => sig(vec![t.clone()], Type::Int, false),
         ("list", "pop", [t]) => sig(vec![], t.clone(), true),
-        ("list", "extend", [_]) => sig(vec![Type::Unknown], Type::None, false),
+        ("list", "extend", [t]) => sig(
+            vec![Type::Generic("Iterable".into(), vec![t.clone()])],
+            Type::None,
+            false,
+        ),
         ("list", "clear", [_]) | ("list", "reverse", [_]) => sig(vec![], Type::None, false),
         ("list", "sort", [_]) => sig(vec![], Type::None, true),
         ("list", "copy", [t]) => sig(vec![], Type::Generic("list".into(), vec![t.clone()]), false),
@@ -20845,12 +21131,24 @@ fn builtin_container_mutator(head: &str, attr: &str, args: &[Type]) -> Option<Ty
         }
         ("set", "pop", [t]) => sig(vec![], t.clone(), false),
         ("set", "clear", [_]) => sig(vec![], Type::None, false),
-        ("set", "update", [_]) => sig(vec![], Type::None, true),
+        // `update(*others)`: the first iterable is checked, the rest are not.
+        ("set", "update", [t]) => sig(
+            vec![Type::Generic("Iterable".into(), vec![t.clone()])],
+            Type::None,
+            true,
+        ),
         ("set", "copy", [t]) => sig(vec![], Type::Generic("set".into(), vec![t.clone()]), false),
         ("set", "issubset", [_]) | ("set", "issuperset", [_]) | ("set", "isdisjoint", [_]) => {
             sig(vec![Type::Unknown], Type::Bool, false)
         }
-        ("dict", "setdefault", [k, v]) => sig(vec![k.clone()], v.clone(), true),
+        // `setdefault(key, default=None)`: the default, when given, is
+        // stored under `key`, so it must be a `V`.
+        ("dict", "setdefault", [k, v]) => Some(Type::Function {
+            params: vec![k.clone(), v.clone()],
+            ret: Box::new(v.clone()),
+            variadic: false,
+            min_params: Some(1),
+        }),
         ("dict", "pop", [k, v]) => sig(vec![k.clone()], v.clone(), true),
         ("dict", "clear", [_, _]) => sig(vec![], Type::None, false),
         ("dict", "update", [_, _]) => sig(vec![], Type::None, true),
@@ -22348,7 +22646,19 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                 return Type::Bytes;
             }
             if let Some(op_str) = arithmetic_op_str(b.op) {
-                if !operator_operands_compatible(b.op, &l_stripped, &r_stripped) {
+                // An operand of an unbounded type parameter of this function
+                // can be any type, including one with no such operator:
+                // `def add1[T](x: T) -> int: return x + 1` raised
+                // `TypeError` for `add1("s")`.
+                let opaque = |t: &Type| {
+                    matches!(t, Type::TypeVar(n)
+                        if c.active_type_params.iter().any(|p| p == n)
+                            && !c.active_typevar_bounds.contains_key(n.as_str()))
+                };
+                if c.unsafe_depth == 0 && (opaque(&l_stripped) || opaque(&r_stripped)) {
+                    let span = (b.range.start().to_usize(), b.range.end().to_usize());
+                    c.operator_type_mismatch(op_str, &l_stripped, &r_stripped, span);
+                } else if !operator_operands_compatible(b.op, &l_stripped, &r_stripped) {
                     let span = (b.range.start().to_usize(), b.range.end().to_usize());
                     c.operator_type_mismatch(op_str, &l_stripped, &r_stripped, span);
                 }
@@ -24508,6 +24818,32 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                                 attr_len,
                             ));
                         }
+                    } else if bound.is_none()
+                        && c.unsafe_depth == 0
+                        && c.active_type_params.iter().any(|p| p == &tv_name)
+                        && !(attr_name.starts_with("__") && attr_name.ends_with("__"))
+                    {
+                        // An unbounded type parameter of the function being
+                        // checked can be any type at all, so only what every
+                        // object has is safe: `def up[T](x: T): x.upper()`
+                        // raised `AttributeError` for `up(1)`. Bound it
+                        // (`T: str`, `T: SomeInterface`) to use more.
+                        let attr_start = a.attr.range.start().to_usize();
+                        let attr_len = a
+                            .attr
+                            .range
+                            .end()
+                            .to_usize()
+                            .saturating_sub(attr_start)
+                            .max(1);
+                        c.diagnostics.push_error(TycError::attribute_not_found(
+                            attr_name,
+                            tv_name.as_str(),
+                            &c.path,
+                            c.source,
+                            attr_start,
+                            attr_len,
+                        ));
                     }
                     Type::Unknown
                 }
@@ -25249,6 +25585,45 @@ fn infer_comprehension_generators(c: &mut Checker, generators: &[ruff_python_ast
 /// `Name` binds directly; a tuple/list target (`for k, v in items`)
 /// distributes a fixed-arity tuple element type across its slots, falling
 /// back to `Unknown` per-slot when the element type isn't a matching tuple.
+/// `tyc::unpack_arity` when a fixed-length tuple type is unpacked into a
+/// target list of a different length (counting one starred target as "at
+/// least the others").
+fn check_unpack_arity(c: &mut Checker, target: &Expr, elts: &[Expr], elem_ty: &Type) {
+    let Type::Generic(head, slots) = c.unwrap_alias(elem_ty) else {
+        return;
+    };
+    if head != "tuple" {
+        return;
+    }
+    let starred = elts
+        .iter()
+        .filter(|e| matches!(e, Expr::Starred(_)))
+        .count();
+    let fixed = elts.len() - starred;
+    let ok = if starred == 0 {
+        slots.len() == fixed
+    } else {
+        slots.len() >= fixed
+    };
+    if ok {
+        return;
+    }
+    let targets = if starred == 0 {
+        format!("{fixed} target(s)")
+    } else {
+        format!("at least {fixed} target(s)")
+    };
+    let range = target.range();
+    c.diagnostics.push_error(TycError::unpack_arity(
+        slots.len(),
+        targets,
+        c.path.clone(),
+        c.source,
+        range.start().to_usize(),
+        range.len().to_usize(),
+    ));
+}
+
 fn bind_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
     match target {
         Expr::Name(n) => {
@@ -25265,6 +25640,7 @@ fn bind_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
             });
         }
         Expr::Tuple(t) => {
+            check_unpack_arity(c, target, &t.elts, elem_ty);
             let slots: Option<&Vec<Type>> = match elem_ty {
                 Type::Generic(h, a) if h == "tuple" && a.len() == t.elts.len() => Some(a),
                 _ => None,
@@ -25275,6 +25651,7 @@ fn bind_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
             }
         }
         Expr::List(l) => {
+            check_unpack_arity(c, target, &l.elts, elem_ty);
             for sub in &l.elts {
                 bind_unpacking_target(c, sub, &Type::Unknown);
             }
@@ -25336,6 +25713,7 @@ fn assign_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
             None => c.env.clear_attr_narrowings_of_field(a.attr.as_str(), ""),
         },
         Expr::Tuple(t) => {
+            check_unpack_arity(c, target, &t.elts, elem_ty);
             let slots: Option<&Vec<Type>> = match elem_ty {
                 Type::Generic(h, a) if h == "tuple" && a.len() == t.elts.len() => Some(a),
                 _ => None,
@@ -25346,6 +25724,7 @@ fn assign_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
             }
         }
         Expr::List(l) => {
+            check_unpack_arity(c, target, &l.elts, elem_ty);
             for sub in &l.elts {
                 assign_unpacking_target(c, sub, &Type::Unknown);
             }
@@ -30101,17 +30480,78 @@ async def main() -> None:
         ];
         for (src, expect) in cases {
             let d = check(src);
-            let msg = d
-                .warnings()
+            // A read no path assigns fails whenever it runs: an error. One
+            // that only some paths miss is a warning.
+            let certain = !expect.contains("every path");
+            let pool = if certain { d.errors() } else { d.warnings() };
+            let msg = pool
                 .iter()
                 .find(|w| matches!(w, TycError::PossiblyUnbound { .. }))
                 .map(|w| format!("{w}"))
                 .unwrap_or_default();
             assert!(
                 msg.contains(expect),
-                "{src}\nexpected `{expect}` in `{msg}`; warnings: {:?}",
+                "{src}\nexpected `{expect}` in `{msg}` (certain: {certain}); errors: {:?}; warnings: {:?}",
+                d.errors(),
                 d.warnings()
             );
+        }
+    }
+
+    #[test]
+    fn beta9_rejects_programs_that_always_crash() {
+        // Errors, plus warnings: the attribute-rooted nullable use is an
+        // error only under the CLI's default `[strictness] nullable-use`.
+        let rejected = |src: &str| -> Vec<String> {
+            let d = check(src);
+            d.errors()
+                .iter()
+                .chain(d.warnings())
+                .map(|e| format!("{e}"))
+                .collect()
+        };
+        let cases: &[(&str, &str)] = &[
+            ("def main() -> None:\n    let (a, b) = (1, 2, 3)\n    print(a, b)\n", "cannot unpack a tuple of 3 element(s) into 2"),
+            ("def main() -> None:\n    for a, b in [(1, 2, 3)]:\n        print(a, b)\n", "cannot unpack a tuple of 3"),
+            ("def main() -> None:\n    let (a, b, c, *d) = (1, 2)\n    print(a)\n", "into at least 3"),
+            ("plain class A:\n    pass\nplain class B(A):\n    pass\nplain class C(A, B):\n    pass\n", "no consistent method resolution order"),
+            ("plain class A:\n    pass\nplain class C(A, A):\n    pass\n", "listed as a base twice"),
+            ("plain class C(B):\n    pass\nplain class B:\n    pass\n", "defined further down"),
+            ("plain class A(A):\n    pass\n", "lists itself"),
+            ("plain class C[T](object):\n    pass\n", "no consistent method resolution order"),
+            ("def main() -> None:\n    mut xs: list[int] = [1]\n    xs.extend([\"t\"])\n", "Iterable[int]"),
+            ("def main() -> None:\n    mut d: dict[str, int] = {}\n    print(d.setdefault(\"c\", \"s\"))\n", "expected `int`, found `str`"),
+            ("def up[T](x: T) -> object:\n    return x.upper()\n", "attribute `upper` is not defined on `T`"),
+            ("def add1[T](x: T) -> object:\n    return x + 1\n", "unsupported operand types for `+`"),
+            (
+                "from typing import Callable\nclass Box:\n    val: int?\nimpl Box:\n    def make(self) -> Callable[[], int]:\n        if self.val is None:\n            return lambda: 0\n        let f: Callable[[], int] = lambda: self.val + 1\n        self.val = None\n        return f\n",
+                "possibly-None",
+            ),
+        ];
+        for (src, expect) in cases {
+            let errs = rejected(src);
+            assert!(
+                errs.iter().any(|e| e.contains(expect)),
+                "{src}\nexpected `{expect}` in {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn beta9_checks_leave_working_programs_alone() {
+        for src in [
+            "def main() -> None:\n    let (a, *rest) = (1, 2, 3)\n    let (x, y) = (1, 2)\n    print(a, rest, x, y)\n",
+            "def main(t: tuple[int, ...]) -> None:\n    let (a, b) = t\n    print(a, b)\n",
+            "plain class A:\n    pass\nplain class B(A):\n    pass\nplain class C(B, A):\n    pass\n",
+            "class Box[T]:\n    v: T\nclass IntBox(Box[int]):\n    pass\n",
+            "interface I[T]:\n    def f(self) -> T\n",
+            "def main() -> None:\n    mut xs: list[int] = [1]\n    xs.extend(range(3))\n    xs.extend((4, 5))\n    xs.extend(x for x in [6])\n    mut d: dict[str, int] = {}\n    print(d.setdefault(\"a\", 1), d.setdefault(\"b\"))\n",
+            "def f[T: int](x: T) -> int:\n    return x + 1\n",
+            "def f[T](x: T) -> str:\n    return str(x) + repr(x.__class__)\n",
+            "from typing import Callable\nclass Box:\n    val: int?\nimpl Box:\n    def make(self) -> Callable[[], int]:\n        if self.val is None:\n            return lambda: 0\n        let f: Callable[[], int] = lambda: self.val + 1\n        return f\n",
+        ] {
+            let d = check(src);
+            assert!(!d.has_errors(), "{src}: {:?}", d.errors());
         }
     }
 
@@ -30138,6 +30578,7 @@ async def main() -> None:
             assert!(
                 !d.warnings()
                     .iter()
+                    .chain(d.errors())
                     .any(|w| matches!(w, TycError::PossiblyUnbound { .. })),
                 "{src}: {:?}",
                 d.warnings()

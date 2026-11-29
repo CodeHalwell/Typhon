@@ -928,6 +928,14 @@ A name written in `.ty` source that starts with `__typhon_` (binding, `def`, par
 
 A bidirectional-control character (U+202A–U+202E, U+2066–U+2069) anywhere in a `.ty` file, or a carriage return that is not part of a CRLF line ending. Both make source *display* differently from how it compiles ("Trojan Source", CVE-2021-42574; a lone `\r` ends a line for Python but not for most editors). Never fails a build. Right-to-left text and the ordinary directional marks (U+200E / U+200F) are not reported. **Fix:** delete the character, or write it as an escape (`"\u202e"`, `"\r"`).
 
+### `tyc::unpack_arity` — error (v1.0.0-beta.9)
+
+A fixed-length tuple (a `tuple[A, B, C]` or a tuple literal) unpacked into a different number of targets: `let (a, b) = (1, 2, 3)`, `for a, b in triples:`. CPython raises `ValueError` whenever the line runs. A starred target counts as "the rest". Tuples of unknown length are not checked. **Fix:** match the targets, or add `*rest`.
+
+### `tyc::invalid_class_bases` — error (v1.0.0-beta.9)
+
+A class's base list fails at class creation: a base defined further down the module (or the class itself — `interface A(A)`), a duplicate base, bases with no consistent C3 MRO (`C(A, B)` where `B(A)`; `class Box[T](object)`, whose implicit `Generic` cannot follow `object`), or a literal base. Only in-module facts are used; imported bases, star imports and `global`-rebound names are left alone. **Fix:** define bases first, list each once, subclasses before their bases.
+
 ### `tyc::freeze_shallow_field` — warning (v1.0.0-beta.9)
 
 A `freeze let` value is, or holds, an instance of a `frozen` class with a field of a mutable container type (`list`, `dict`, `set`, `bytearray`, `deque`, or a type containing one), found through nested frozen classes and bases too. `deep_freeze` keeps a frozen instance as it is, so that container can still be changed through the binding (`CONFIG.hosts.append("c")` runs). Never fails a build. **Fix:** declare the field `tuple[T, ...]` / `frozenset[T]` / `Mapping[K, V]` and build it from one.

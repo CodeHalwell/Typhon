@@ -211,7 +211,7 @@ def is_yes(s: str) -> bool:
 
 ## `tyc::possibly_unbound`
 
-**Warning.** An ordinary function-local name is read on a path that may not assign it — or provably never does.
+An ordinary function-local name is read on a path that may not assign it (a **warning**) — or provably never does (an **error** since v1.0.0-beta.9: the read raises `UnboundLocalError` whenever it runs).
 
 ```python
 def first_word(s: str) -> str:

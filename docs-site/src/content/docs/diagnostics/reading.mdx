@@ -49,7 +49,7 @@ Every diagnostic has a `tyc::*` code, and every code `tyc explain --list` prints
 
 <CardGrid>
   <Card title="Type & Inference Errors" icon="warning">
-    [→](/Typhon/diagnostics/type-errors/) — `missing_annotation`, `type_mismatch`, `arg_count`, `missing_argument`, `missing_return`, `not_callable`, `unknown_name`, `attribute_not_found`, `generic`, `typevar_bound`, `generator_return_type`, `cyclic_type_alias`, `comptime`, `operator_type_mismatch`, `tuple_index_out_of_range`, `kind_mismatch`, `implicit_any`, `div_by_zero_literal`, `python_semantic_drift` (not currently emitted).
+    [→](/Typhon/diagnostics/type-errors/) — `missing_annotation`, `type_mismatch`, `arg_count`, `missing_argument`, `missing_return`, `not_callable`, `unknown_name`, `attribute_not_found`, `unpack_arity`, `generic`, `typevar_bound`, `generator_return_type`, `cyclic_type_alias`, `comptime`, `operator_type_mismatch`, `tuple_index_out_of_range`, `kind_mismatch`, `implicit_any`, `div_by_zero_literal`, `python_semantic_drift` (not currently emitted).
   </Card>
   <Card title="Binding Errors" icon="document">
     [→](/Typhon/diagnostics/binding-errors/) — `missing_binding_kind`, `immutable_assign`, `unused_import`, `pattern_shadows_outer`, `mutable_default_param`, `loop_closure_capture`, `is_literal_comparison`, `possibly_unbound`, `no_block_shadow`, `use_of_uninitialised`, `missing_initialiser` (not currently emitted), `empty_collection_no_annotation`.
@@ -58,7 +58,7 @@ Every diagnostic has a `tyc::*` code, and every code `tyc explain --list` prints
     [→](/Typhon/diagnostics/nullability/) — `nullable_use`.
   </Card>
   <Card title="Class Errors" icon="setting">
-    [→](/Typhon/diagnostics/class-errors/) — `manual_init`, `frozen_assign`, `method_in_class_body`, `duplicate_class`, `impl_unknown_class`, `impl_forward_reference`, `missing_field_init`, `extend_builtin`, `class_attr_shadows_slot`, `duplicate_method`, `field_default_ordering`, `frozen_inheritance_conflict`, `newtype_violation`, `newtype_invalid_base`, `self_outside_impl`, `not_a_context_manager`, `raise_non_exception`.
+    [→](/Typhon/diagnostics/class-errors/) — `manual_init`, `frozen_assign`, `invalid_class_bases`, `method_in_class_body`, `duplicate_class`, `impl_unknown_class`, `impl_forward_reference`, `missing_field_init`, `extend_builtin`, `class_attr_shadows_slot`, `duplicate_method`, `field_default_ordering`, `frozen_inheritance_conflict`, `newtype_violation`, `newtype_invalid_base`, `self_outside_impl`, `not_a_context_manager`, `raise_non_exception`.
   </Card>
   <Card title="Result Errors" icon="approve-check">
     [→](/Typhon/diagnostics/result-errors/) — `invalid_question_op`, `result_error_mismatch`.

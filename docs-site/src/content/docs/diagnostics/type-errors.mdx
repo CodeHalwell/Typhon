@@ -294,6 +294,19 @@ def main() -> None:
 **Fix:** use an index in range, or a homogeneous `tuple[int, ...]` if the
 length really varies.
 
+## `tyc::unpack_arity`
+
+A tuple of known length is unpacked into a different number of targets.
+CPython raises `ValueError` on the line every time it runs.
+
+```python
+def main() -> None:
+    let (a, b) = (1, 2, 3)    # ❌ cannot unpack a tuple of 3 element(s) into 2 target(s)
+```
+
+**Fix:** one target per element, or a starred target for the rest
+(`let (first, *rest) = t`). Tuples of unknown length are not checked.
+
 ## `tyc::kind_mismatch`
 
 A higher-kinded type parameter (`F[_]`) is applied to the wrong number of

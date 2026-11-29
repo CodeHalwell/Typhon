@@ -231,6 +231,24 @@ class Worker:
 **Fix:** move every field without a default above the defaulted ones.
 `model` classes are exempt (Pydantic orders its own fields).
 
+## `tyc::invalid_class_bases`
+
+A class statement whose bases CPython rejects when the module is imported: a
+base defined further down the module (or the class itself), a base listed
+twice, bases with no consistent method resolution order (a subclass listed
+after its own base, or an explicit `object` on a generic class), or a literal
+in place of a class.
+
+```python
+plain class Child(Parent):   # ❌ its base `Parent` is defined further down the module
+    pass
+plain class Parent:
+    pass
+```
+
+**Fix:** define the base first, list each base once and subclasses before
+their bases. Bases imported from another module are not checked.
+
 ## `tyc::frozen_inheritance_conflict`
 
 A `frozen` class and its in-module dataclass base disagree on frozen-ness.

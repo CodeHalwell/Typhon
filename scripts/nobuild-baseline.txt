@@ -104,13 +104,18 @@ stress/round-2026-06-03/repros/vmattr.ty
 stress/round-2026-06-16/proj/
 stress/round-2026-06-16/repros/y01_number_theory.ty
 stress/round-2026-06-21/repros/106-getattr-fallback.ty
+stress/round-2026-09-01/analyse/b_builtins.ty
 stress/round-2026-09-01/analyse/b_class_lambda.ty
 stress/round-2026-09-01/analyse/b_ct_m_neg.ty
+stress/round-2026-09-01/analyse/b_prelude.ty
 stress/round-2026-09-01/analyse/b_r10_fstring_spec.ty
 stress/round-2026-09-01/analyse/b_r13_comp_class_scope.ty
 stress/round-2026-09-01/analyse/b_r14_for_target_let_body.ty
 stress/round-2026-09-01/analyse/b_r1_augassign_let.ty
 stress/round-2026-09-01/analyse/b_r4_class_scope_name.ty
+stress/round-2026-09-01/analyse/b_r5_use_before_assign.ty
+stress/round-2026-09-01/analyse/b_r7_except_as_after.ty
+stress/round-2026-09-01/analyse/b_r8_del_then_read.ty
 stress/round-2026-09-01/analyse/b_t15_global_augassign.ty
 stress/round-2026-09-01/analyse/b_t16_nonlocal_augassign.ty
 stress/round-2026-09-01/analyse/b_t17_declare_only_loop_n_times.ty
@@ -120,6 +125,9 @@ stress/round-2026-09-01/analyse/r13_comp_class_scope.ty
 stress/round-2026-09-01/analyse/r14_for_target_let_body.ty
 stress/round-2026-09-01/analyse/r1_augassign_let.ty
 stress/round-2026-09-01/analyse/r4_class_scope_name.ty
+stress/round-2026-09-01/analyse/r5_use_before_assign.ty
+stress/round-2026-09-01/analyse/r7_except_as_after.ty
+stress/round-2026-09-01/analyse/r8_del_then_read.ty
 stress/round-2026-09-01/analyse/s1_pure_verdicts.ty
 stress/round-2026-09-01/analyse/s3_blocking.ty
 stress/round-2026-09-01/analyse/s5_missing_await.ty
@@ -143,6 +151,7 @@ stress/round-2026-09-01/emit/raw_class_chain2.ty
 stress/round-2026-09-01/emit/surrogate.ty
 stress/round-2026-09-01/emit/surrogate_ord.ty
 stress/round-2026-09-01/syntax/guard_shift.ty
+stress/round-2026-09-01/syntax/hkt_interface.ty
 stress/round-2026-09-01/syntax/soft_kw_idents.ty
 stress/round-2026-09-01/tooling/em_src.ty
 stress/round-2026-09-01/tooling/gather2.ty
@@ -151,6 +160,7 @@ stress/round-2026-09-01/tooling/q.ty
 stress/round-2026-09-01/tooling/wc.ty
 stress/round-2026-09-01/types/c10_newtype_cycle.ty
 stress/round-2026-09-01/types/c11_bound_self.ty
+stress/round-2026-09-01/types/c16_iface_self_base.ty
 stress/round-2026-09-01/types/c17_union_self.ty
 stress/round-2026-09-01/types/c27_attr_chain.ty
 stress/round-2026-09-01/types/c31_alias_chain.ty
@@ -174,6 +184,7 @@ stress/round-2026-09-01/types/c9_deep_generic.ty
 stress/round-2026-09-01/types/fp25c_local_chain.ty
 stress/round-2026-09-01/types/fp8_isinstance_sub.ty
 stress/round-2026-09-01/types/fp8b_isinstance_super_union.ty
+stress/round-2026-09-01/types/h10_lambda_capture.ty
 stress/round-2026-09-01/types/h112_kwonly.ty
 stress/round-2026-09-01/types/h12_try_handler.ty
 stress/round-2026-09-01/types/h14_guard_exhaustive.ty
@@ -201,6 +212,7 @@ stress/round-2026-09-01/types/n1c_call_plus.ty
 stress/round-2026-09-01/types/n1d_field_plus.ty
 stress/round-2026-09-01/types/n2_lambda_body.ty
 stress/round-2026-09-01/types/n3_attr_narrow_method_deref.ty
+stress/round-2026-09-01/types/n3b_lambda_narrow_method.ty
 stress/round-2026-09-01/types/n3c_try_method.ty
 stress/round-2026-09-01/types/n4_builtins_nullable.ty
 stress/round-2026-09-01/types/n4b_builtins_min.ty
@@ -216,8 +228,10 @@ stress/round-2026-09-01/types/s11_try_fallthrough.ty
 stress/round-2026-09-01/types/s13_iface_field_variance.ty
 stress/round-2026-09-01/types/s17_result_match_partial.ty
 stress/round-2026-09-01/types/s1_append.ty
+stress/round-2026-09-01/types/s1b_extend.ty
 stress/round-2026-09-01/types/s1c_augassign.ty
 stress/round-2026-09-01/types/s1d_update.ty
+stress/round-2026-09-01/types/s1e_setdefault.ty
 stress/round-2026-09-01/types/s1f_setadd.ty
 stress/round-2026-09-01/types/s1g_nested_append.ty
 stress/round-2026-09-01/types/s26_bool_exhaust.ty
@@ -227,10 +241,13 @@ stress/round-2026-09-01/types/s2b_neg.ty
 stress/round-2026-09-01/types/s2c_int.ty
 stress/round-2026-09-01/types/s2d_sub.ty
 stress/round-2026-09-01/types/s2e_join.ty
+stress/round-2026-09-01/types/s3_generic_body.ty
+stress/round-2026-09-01/types/s40_typevar_attr.ty
 stress/round-2026-09-01/types/s4_dictget_default.ty
 stress/round-2026-09-01/types/s4b_dictget_default.ty
 stress/round-2026-09-01/types/s5_isinstance_tuple.ty
 stress/round-2026-09-01/types/s6_param_union_elem.ty
+stress/round-2026-09-01/types/s7_unpack_arity.ty
 stress/round-2026-09-01/types/s8_for_noiter.ty
 stress/round-2026-09-01/types/s9_default_type.ty
 stress/round-2026-09-01/types/t12_sync_iface_async_impl.ty

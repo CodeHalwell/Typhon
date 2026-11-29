@@ -93,6 +93,10 @@ straight from a failed build to the corresponding documentation.
 - [`tyc::hidden_source_character`](./hidden_source_character.md) — warning: a
   bidirectional-control character or a lone carriage return, which make source display
   differently from how it compiles ("Trojan Source").
+- [`tyc::unpack_arity`](./unpack_arity.md) — a tuple of known length unpacked into a
+  different number of targets (`ValueError` whenever the line runs).
+- [`tyc::invalid_class_bases`](./invalid_class_bases.md) — a base list CPython rejects at
+  class creation: a base defined later (or the class itself), a duplicate, no consistent MRO.
 - [`tyc::freeze_shallow_field`](./freeze_shallow_field.md) — warning: a `freeze let`
   value holds a `frozen` class instance whose list / dict / set field stays mutable.
 - [`tyc::requires_newer_python`](./requires_newer_python.md) — syntax or a builtin the project's `[python] target` does not have (e.g. a 3.15 unpacking comprehension or `frozendict` on a 3.13 target); the emitted `.py` would not compile or run there.

@@ -12,6 +12,7 @@ tyc-diagnostics = { workspace = true }
 tyc-resolve = { workspace = true }
 tyc-types = { workspace = true }
 tyc-analyse = { workspace = true }
+tyc-desugar = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

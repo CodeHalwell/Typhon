@@ -18,6 +18,9 @@
 //! Future phases will add desugaring for sealed unions, the `?` operator,
 //! `with`-chains, and other Typhon-specific constructs.
 
+mod unbound;
+pub use unbound::unbound_injected_names;
+
 use std::collections::{HashMap, HashSet};
 
 use ruff_python_ast::name::Name;

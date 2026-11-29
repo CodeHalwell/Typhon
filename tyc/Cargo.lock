@@ -2045,6 +2045,7 @@ dependencies = [
  "criterion",
  "salsa",
  "tyc-analyse",
+ "tyc-desugar",
  "tyc-diagnostics",
  "tyc-resolve",
  "tyc-syntax",

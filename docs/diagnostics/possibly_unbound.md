@@ -1,8 +1,8 @@
 # tyc::possibly_unbound
 
-**Warning.** A function-local name is read where the definite-assignment
-pass cannot see an assignment on every path that reaches the read — or can
-see that no assignment does.
+A function-local name is read where the definite-assignment pass cannot see
+an assignment on every path that reaches the read — a **warning** — or can
+see that no assignment does — an **error**, since v1.0.0-beta.9.
 
 ## Example
 
@@ -51,9 +51,11 @@ Two certainties share the code, distinguished by the message:
   this read"**, **"is unbound once its `except ... as` handler finishes"**
   — no path assigns it; the read fails whenever it runs.
 
-It is advice-level because a program whose runtime never takes the missing
-path keeps working; the fix is nearly always a default before the branch
-or a `return` in the arm that has nothing to assign.
+The first is a warning, because a program whose runtime never takes the
+missing path keeps working. The second is an error (since v1.0.0-beta.9):
+the read raises `UnboundLocalError` every time it runs. The fix is nearly
+always a default before the branch or a `return` in the arm that has nothing
+to assign.
 
 ## Fix
 

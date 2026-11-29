@@ -41,6 +41,51 @@ new diagnostic is a warning.
 - The VM ↔ CPython differential baseline is now empty: its three entries
   (two pydantic validation programs and a NaN sort) agree.
 
+### Type checker
+
+Programs the checker accepted and CPython then rejected with an exception. A
+sweep of the VM ↔ CPython differential corpus for programs that type-checked
+and then crashed found these; each new error fires only on code that raises
+whenever the line runs, or that relied on unsound typing (categories 2 and 3
+in `docs/compatibility.md`). No example, valid-corpus or previously clean
+stress unit is newly rejected; 17 stress probes written to crash now fail
+`tyc build` and are listed in `scripts/nobuild-baseline.txt`.
+
+- **Names the compiler only sometimes imports.** The resolver accepts a few
+  names the lowering itself provides — `asyncio` and `typhon_runtime` for
+  `gather:` / `go`, typing names for annotations, `pure` / `memo` /
+  `gatherable` as decorators, `env` inside `comptime`. Read anywhere else
+  without an import (`print(asyncio)`, `isinstance(x, Iterable)`, `env(...)`
+  at runtime), they raised `NameError`; they are now `tyc::unknown_name`.
+  The check runs on the lowered module, where the compiler's own imports
+  already exist, so annotations and the forms that inject an import are not
+  affected.
+- **`tyc::possibly_unbound` is an error when no path assigns the name** —
+  read before any assignment, after `del`, or after its `except … as`
+  handler. Such a read raises `UnboundLocalError` every time it runs. The
+  "not assigned on every path" form stays a warning.
+- **New error `tyc::unpack_arity`**: a tuple of known length unpacked into a
+  different number of targets (`let (a, b) = (1, 2, 3)`, `for a, b in
+  triples:`), a `ValueError` on every run.
+- **New error `tyc::invalid_class_bases`**: a base list CPython rejects when
+  the class is created — a base defined further down the module or the
+  class itself (`interface A(A)`), a duplicate base, bases with no consistent
+  MRO (`C(A, B)` where `B(A)`, or `class Box[T](object)`), or a literal base.
+- `list.extend`, `set.update` and `dict.setdefault`'s default are checked
+  against the container's element types, like `append` and `add` already
+  were. `range` and `bytes` count as `Iterable[int]`.
+- A lambda no longer keeps a narrowing of an attribute (`self.val`) that the
+  enclosing function writes after creating it: the lambda runs later.
+- Inside a generic function, an attribute or operator on a value of an
+  unbounded type parameter (`def up[T](x: T): return x.upper()`, `x + 1`) is
+  an error; give the parameter a bound to use more than every object has.
+
+Known gaps left open: a `*args` function is still accepted where a
+`Callable` with differently-typed parameters is expected, `int ** int` with
+a negative exponent is still typed `int`, and the typed unpack
+`let (a: int, b: int) = triple` lowers to indexing, so it ignores extra
+elements rather than raising.
+
 ### Security
 
 - **A committed `.venv` is not used for introspection.** Dependency
