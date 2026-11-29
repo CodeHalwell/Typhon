@@ -4,7 +4,7 @@ All notable changes to Typhon are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely; the
 canonical phase-by-phase status lives in `docs/roadmap.md`.
 
-## Unreleased — security review (2026-11-27)
+## 1.0.0-beta.8 — 2026-11-29 — security review
 
 Fixes from a full security review of the toolchain, the generated code, the
 release pipeline and the installers. No language change.

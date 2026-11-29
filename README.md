@@ -181,7 +181,7 @@ The single canonical design doc is **[the long-term plan](docs/long-term-plan.md
 
 ## Project status
 
-**Current release: [v1.0.0-beta.7](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.7)** (2026-11-02).
+**Current release: [v1.0.0-beta.8](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.8)** (2026-11-29).
 
 Typhon reached its **first feature-complete alpha** in
 [v1.0.0-alpha](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-alpha): the
@@ -197,9 +197,13 @@ projects, **v1.0.0-beta.5** fixed gaps a coding agent hit in real use
 (third-party checking, test builds, `pyproject.toml` drift, ruff-clean output
 and stale files in `build/`), **v1.0.0-beta.6** follows third-party return
 types into their classes, so a call on a deprecated API or a property is
-caught at check time, and **v1.0.0-beta.7** fixes the issues found while
+caught at check time, **v1.0.0-beta.7** fixes the issues found while
 testing it: a generic dependency annotation false positive, `__all__` order
-for ruff, and guidance on committing the build manifest.
+for ruff, and guidance on committing the build manifest, and
+**v1.0.0-beta.8** is a security-review release: a t-string miscompilation,
+safer handling of untrusted projects, a credential gate on `comptime env()`,
+limits that stop hostile input crashing the checker, and a hardened
+installer and release pipeline.
 
 - ✅ **The production path is stable.** `tyc build` → CPython 3.13+ carries no runtime dependency on the toolchain; the full `examples/` + `examples/apps/` corpus builds to runnable Python and checks clean.
 - ✅ **The language is additive on *correct* programs** across the whole v0.3.0 → v1.0.0-alpha line — every program that type-checked *and ran correctly* continues to behave identically. (A few deliberate diagnostics reject only code that already crashed at runtime.) The deliberate exceptions in v1.0.0-beta.1, chiefly `[strictness] nullable-use` now defaulting to `"error"`, are listed in the compatibility policy.
