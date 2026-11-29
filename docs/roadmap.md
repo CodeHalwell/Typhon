@@ -10,6 +10,17 @@ Realistic milestones for one person plus AI assistance. The headline target is a
 
 ## Current release
 
+**[v1.0.0-beta.8](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.8) — 2026-11-29.**
+A security-review release. A t-string miscompilation is fixed (literal
+`{{…}}` was emitted as a live interpolation); `--no-sync` no longer runs
+project code and several commands stop following symlinks out of the
+project; `comptime env()` refuses credential-named variables unless
+`typhon.toml` allows them; nesting and type-size limits stop hostile input
+crashing or stalling `tyc check` and the language server; the VM raises
+`MemoryError` / `RecursionError` where it aborted; and the installers and
+release pipeline are hardened, with build-provenance attestations from this
+release on. Its deliberate narrowings are in `docs/compatibility.md`.
+
 **[v1.0.0-beta.7](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.7) — 2026-11-02.**
 Fixes from testing beta.6: a dependency's generic class built without type
 arguments (`Agent(model, output_type=Review)`) fits an annotation that names

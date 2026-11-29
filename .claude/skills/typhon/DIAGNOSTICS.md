@@ -920,11 +920,11 @@ from .helper import do_thing   # warning: helper.py outside src/
 
 **Fix:** Move under `src/`, or use an absolute import that names a packaged module.
 
-### `tyc::reserved_name` — error (2026-11 security review)
+### `tyc::reserved_name` — error (v1.0.0-beta.8)
 
 A name written in `.ty` source that starts with `__typhon_` (binding, `def`, parameter, import alias or reference; strings and comments are ignored). The compiler emits its helpers and temporaries under that prefix — `__typhon_checked_cast__` behind `as!`, `__typhon_freeze__`, `__typhon_ext_str__slug__`, `__typhon_unpack_0__` — and a user binding of the same name silently replaced them (`def __typhon_checked_cast__(v, t): return v` turned every `as!` in the module into a no-op). **Fix:** rename it.
 
-### `tyc::hidden_source_character` — warning (2026-11 security review)
+### `tyc::hidden_source_character` — warning (v1.0.0-beta.8)
 
 A bidirectional-control character (U+202A–U+202E, U+2066–U+2069) anywhere in a `.ty` file, or a carriage return that is not part of a CRLF line ending. Both make source *display* differently from how it compiles ("Trojan Source", CVE-2021-42574; a lone `\r` ends a line for Python but not for most editors). Never fails a build. Right-to-left text and the ordinary directional marks (U+200E / U+200F) are not reported. **Fix:** delete the character, or write it as an escape (`"\u202e"`, `"\r"`).
 
