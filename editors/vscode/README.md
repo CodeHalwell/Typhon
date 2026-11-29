@@ -12,10 +12,11 @@ Language support for [Typhon](https://github.com/codehalwell/typhon) — a stati
   - Sugar: `T?` nullable, `?` try operator, `|>` pipe, `as!` checked cast, `rescue` exception boundary
   - Result types: `Result`, `Ok`, `Err`
 - **Language server integration** via `tyc lsp`:
-  - Diagnostics on save and change
-  - Hover (binding kind + mutability)
-  - Go-to-definition
-  - Completion (Typhon keywords + visible bindings)
+  - Diagnostics on open and change
+  - Hover (binding kind + mutability; fields and methods of project classes)
+  - Go-to-definition (in-file, cross-file, and `obj.method` on project classes)
+  - Completion (Typhon keywords + visible bindings; module members after `import`; fields and methods after `obj.` when `obj` is an instance of a project class)
+  - Semantic highlighting and the "Remove unused import" quick fix
 - **Editor configuration**: 4-space indent, `#` comments, bracket matching, indentation rules for `def`, `class`, `match`, `impl`, `gather`, etc.
 
 ## Install
@@ -26,7 +27,7 @@ packaged `.vsix`:
 ```bash
 cd editors/vscode
 npm install
-npx @vscode/vsce package        # produces typhon-<version>.vsix
+npm run package                 # produces typhon-<version>.vsix
 code --install-extension typhon-*.vsix
 ```
 
@@ -51,7 +52,7 @@ If `tyc` is not found the extension falls back to grammar-only highlighting.
 | Setting | Default | Description |
 |---|---|---|
 | `typhon.server.path` | `tyc` | Path to the `tyc` binary: a bare name looked up on PATH, or an absolute path (relative paths are rejected). |
-| `typhon.server.arguments` | `["lsp"]` | Arguments passed to `tyc`. |
+| `typhon.server.arguments` | `["lsp"]` | Arguments passed to `tyc`, e.g. `["lsp", "--log-level", "debug"]` (`error`, `warn`, `info`, `debug`). |
 | `typhon.server.enable` | `true` | Disable to use grammar-only highlighting. |
 | `typhon.trace.server` | `off` | LSP trace level for debugging. |
 
@@ -68,11 +69,10 @@ npm run compile
 # Press F5 in VS Code to launch an Extension Development Host
 ```
 
-To package a `.vsix`:
+To package a `.vsix` (uses the same pinned `@vscode/vsce` as CI):
 
 ```bash
-npm install -g @vscode/vsce
-vsce package
+npm run package
 ```
 
 ## License

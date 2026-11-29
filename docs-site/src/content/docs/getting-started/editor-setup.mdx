@@ -20,7 +20,7 @@ The reference VS Code extension lives in `editors/vscode/`. Other editors need a
    ```bash
    cd Typhon/editors/vscode
    npm install
-   npm run package           # produces typhon-X.Y.Z.vsix
+   npm run package           # produces typhon-X.Y.Z.vsix (fetches a pinned @vscode/vsce)
    ```
 
 2. Install it:
@@ -35,7 +35,7 @@ The reference VS Code extension lives in `editors/vscode/`. Other editors need a
    - Diagnostics on save (and on type, with a brief debounce).
    - Hover for binding kind + mutability.
    - Go-to-definition.
-   - Completion (visible bindings, Typhon keywords, common Python builtins).
+   - Completion (visible bindings, Typhon keywords, common Python builtins; module members after `import`; the fields and methods of a project class after `obj.`).
    - "Remove unused import" quick-fix on `tyc::unused_import` warnings.
 
 </Steps>
@@ -46,13 +46,16 @@ Open VS Code settings (<kbd>Cmd</kbd> / <kbd>Ctrl</kbd> + <kbd>,</kbd>) and sear
 
 | Setting | Default | Purpose |
 |---------|---------|---------|
-| `typhon.lsp.path` | `tyc` | Path to the `tyc` binary. Set if `tyc` is not on the editor's PATH. |
-| `typhon.lsp.trace.server` | `off` | LSP request/response trace. `verbose` is useful for debugging. |
-| `typhon.format.onSave` | `false` | Run `tyc fmt` on save. |
+| `typhon.server.path` | `tyc` | Path to the `tyc` binary: a bare command name looked up on PATH, or an absolute path (a relative path is rejected). User or remote settings only — a workspace's `.vscode/settings.json` cannot set it. |
+| `typhon.server.arguments` | `["lsp"]` | Arguments for `tyc`, e.g. `["lsp", "--log-level", "debug"]`. User or remote settings only. |
+| `typhon.server.enable` | `true` | Set to `false` for grammar-only highlighting. |
+| `typhon.trace.server` | `off` | LSP request/response trace (`off`, `messages`, `verbose`). `verbose` is useful for debugging. |
+
+The extension does not format on save; run [`tyc fmt`](/Typhon/cli/fmt/).
 
 ### Troubleshooting
 
-- **LSP doesn't start.** Open `View → Output → Typhon`. The extension logs the `tyc lsp` invocation; if `tyc` isn't on the PATH the *editor process* sees, set `typhon.lsp.path` to an absolute path.
+- **LSP doesn't start.** Open `View → Output → Typhon Language Server`. If `tyc` isn't on the PATH the *editor process* sees, the extension says so in a warning; set `typhon.server.path` to an absolute path. The extension stays disabled in Restricted Mode — trust the workspace to enable it.
 - **Diagnostics seem stale.** `tyc lsp` republishes on `did_change`. If you see staleness, save the file (<kbd>Cmd</kbd> / <kbd>Ctrl</kbd> + <kbd>S</kbd>) and check the Output panel for errors.
 
 ## Neovim

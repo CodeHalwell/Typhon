@@ -1,5 +1,17 @@
 # Typhon VS Code extension — changelog
 
+## Unreleased
+
+- Highlighting: Typhon's soft keywords (`model`, `enum`, `go`, `gather`,
+  `guard`, `rescue`, `impl`, `interface`, `extend`) are keywords only in
+  their statement shapes, so `model.fit(x)`, `obj.model`, `fn=go` and
+  `asyncio.gather(...)` colour as ordinary names. Their scope is
+  `keyword.control.typhon` (it was `keyword.control.typhon.typhon`).
+- Highlighting: template strings (`t"..."`, `rt"..."`, `tr"..."`) are
+  strings with `{expr}` interpolation, like f-strings.
+- `npm run package` works without a global `vsce`: it runs the same pinned
+  `@vscode/vsce` as CI.
+
 ## 0.2.4
 
 - Security: a `typhon.server.path` that contains a path separator must now be

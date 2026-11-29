@@ -34,6 +34,7 @@ use tyc_resolve::{
     BindingKind, ClassKind, ImportInfo, Mutability, ResolveOptions, ResolvedModule, SymbolAtOffset,
 };
 
+mod members;
 mod position_map;
 mod semantic;
 mod stdlib_stubs;
@@ -1242,18 +1243,27 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        // Full-text sync: the spec guarantees a single `content_changes`
-        // entry whose `text` is the new buffer when we advertise FULL sync.
-        let Some(change) = params.content_changes.into_iter().next() else {
+        if params.content_changes.is_empty() {
             return;
-        };
+        }
         let uri = params.text_document.uri;
         let uri_str = uri.as_str().to_owned();
+        // We advertise FULL sync, so a change normally carries the whole
+        // buffer. The changes still apply in order — the last full text wins,
+        // and a ranged edit from a client that sends one anyway is spliced in
+        // rather than taken for the whole document.
+        // Only a ranged first change edits the stored buffer.
+        let base = if params.content_changes[0].range.is_some() {
+            self.document_text(&uri).await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let text = apply_content_changes(base, params.content_changes);
         // Supersede any pending or running check before the text changes,
         // then store the text now (hover and completion see it at once) and
         // check once the burst of keystrokes pauses (W4-10).
         let gen = self.begin_check(&uri_str);
-        self.update_document(&uri_str, change.text, Some(params.text_document.version))
+        self.update_document(&uri_str, text, Some(params.text_document.version))
             .await;
         self.spawn_check(uri, gen, EDIT_DEBOUNCE, true);
     }
@@ -1359,6 +1369,30 @@ impl LanguageServer for Backend {
         let positions =
             position_map::PositionMap::new(&original, preprocessed, &prep_full.line_map);
         let offset = positions.to_preprocessed(position);
+        // `p.norm` with `p` an instance of a project class: the member.
+        if let Some((receiver, member)) = extract_member_access_at_offset(preprocessed, offset) {
+            if let Some(found) = self
+                .class_members_for(
+                    &uri,
+                    preprocessed.to_owned(),
+                    Arc::clone(&resolved),
+                    receiver,
+                    offset,
+                )
+                .await
+            {
+                if let Some(m) = found.members.iter().find(|m| m.name == member) {
+                    let (start, end) = identifier_bounds(preprocessed, offset);
+                    return Ok(Some(Hover {
+                        contents: HoverContents::Markup(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: render_member_hover(&found.class, m),
+                        }),
+                        range: Some(positions.range_to_original(start, end)),
+                    }));
+                }
+            }
+        }
         let Some(symbol) = resolved.symbol_at_offset(offset) else {
             return Ok(None);
         };
@@ -1602,6 +1636,28 @@ impl LanguageServer for Backend {
             position,
             introspect_ref,
         );
+        // `p.` where `p` is an instance of (or names) a project class: the
+        // class's fields and methods.
+        if items.is_empty() {
+            if let Some(receiver) = receiver.clone() {
+                if let Some(found) = self
+                    .class_members_for(
+                        &uri,
+                        preprocessed.clone(),
+                        Arc::clone(&resolved),
+                        receiver,
+                        cursor_offset,
+                    )
+                    .await
+                {
+                    items = found
+                        .members
+                        .iter()
+                        .map(class_member_to_completion)
+                        .collect();
+                }
+            }
+        }
         // Desugaring temporaries (`__typhon_q_0__`, `__typhon_impl_Point`) are
         // bindings in the expanded buffer but not names the user can write.
         items.retain(|item| !position_map::is_desugaring_temporary(&item.label));
@@ -1766,6 +1822,36 @@ impl LanguageServer for Backend {
                 };
                 if let Some(loc) = self.resolve_cross_file_import(&uri, &target).await {
                     return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+                }
+            }
+        }
+
+        // `p.norm` with `p` an instance of a project class: the member's
+        // declaration, in this file or the one the class is imported from.
+        if let Some((receiver, member)) = extract_member_access_at_offset(&preprocessed, offset) {
+            if let Some(found) = self
+                .class_members_for(
+                    &uri,
+                    preprocessed.clone(),
+                    Arc::clone(&resolved),
+                    receiver,
+                    offset,
+                )
+                .await
+            {
+                if let Some(m) = found.members.iter().find(|m| m.name == member) {
+                    let range = found.declaration_range(m, &positions);
+                    let target = match &found.foreign {
+                        Some(f) => match self.path_to_client_uri(&f.path).await {
+                            Some(u) => u,
+                            None => return Ok(None),
+                        },
+                        None => uri,
+                    };
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri: target,
+                        range,
+                    })));
                 }
             }
         }
@@ -1946,6 +2032,31 @@ impl Backend {
 }
 
 impl Backend {
+    /// [`instance_members`] off the async runtime (it parses, and may read
+    /// another project file).
+    async fn class_members_for(
+        &self,
+        uri: &Uri,
+        preprocessed: String,
+        resolved: Arc<ResolvedModule>,
+        receiver: String,
+        offset: usize,
+    ) -> Option<ClassMembers> {
+        let current = uri_to_path(uri);
+        tokio::task::spawn_blocking(move || {
+            instance_members(
+                &preprocessed,
+                &resolved,
+                &receiver,
+                offset,
+                current.as_deref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     /// Look up the most recent raw Typhon source text for `uri`.  Returns
     /// `None` when the editor has not yet opened the file or it was closed.
     /// Text is read back from the Salsa database rather than a duplicate store.
@@ -2956,6 +3067,153 @@ fn project_module_members(src_dir: &std::path::Path, module: &str) -> Option<Vec
         .map(binding_to_completion)
         .collect();
     Some(items)
+}
+
+/// The class an `obj.` receiver refers to and its members (see
+/// [`members`]).
+struct ClassMembers {
+    class: String,
+    members: Vec<members::ClassMember>,
+    /// The project file the class is declared in, when it is not the
+    /// document the request is about; member spans index its preprocessed
+    /// text.
+    foreign: Option<ForeignSource>,
+}
+
+/// A project source read from disk for [`ClassMembers`].
+struct ForeignSource {
+    path: std::path::PathBuf,
+    original: String,
+    prep: tyc_syntax::preprocess::PreprocessResult,
+}
+
+impl ClassMembers {
+    /// The editor range of `member`'s declaration (in the foreign file when
+    /// there is one, else in the document `positions` describes).
+    fn declaration_range(
+        &self,
+        member: &members::ClassMember,
+        positions: &position_map::PositionMap<'_>,
+    ) -> Range {
+        match &self.foreign {
+            Some(f) => {
+                position_map::PositionMap::new(&f.original, &f.prep.python_source, &f.prep.line_map)
+                    .range_to_original(member.span.0, member.span.1)
+            }
+            None => positions.range_to_original(member.span.0, member.span.1),
+        }
+    }
+}
+
+/// Members of the project class that `receiver` (a bare identifier) refers to
+/// at `offset` of the document's `preprocessed` text: a parameter or binding
+/// annotated with the class, a constructor call, `self` in a method, or the
+/// class name itself. A class imported from another project module is read
+/// from `current`'s project. `None` when the receiver's class is not known.
+fn instance_members(
+    preprocessed: &str,
+    resolved: &ResolvedModule,
+    receiver: &str,
+    offset: usize,
+    current: Option<&std::path::Path>,
+) -> Option<ClassMembers> {
+    let module = tyc_syntax::parse_module(preprocessed).ok()?.into_syntax();
+    match members::receiver_class(&module, resolved, receiver, offset)? {
+        members::ClassOrigin::Local(class) => {
+            let members = members::class_members(&module, preprocessed, &class);
+            (!members.is_empty()).then_some(ClassMembers {
+                class,
+                members,
+                foreign: None,
+            })
+        }
+        members::ClassOrigin::Imported {
+            module: from,
+            name,
+            level,
+        } => {
+            let current = current?;
+            let (_, src_dir) = find_workspace_layout(current)?;
+            let from = if level > 0 {
+                canonical_relative_module(current, &src_dir, &from, level)?
+            } else {
+                from
+            };
+            let path = resolve_module_to_file(&src_dir, &from)?;
+            if path.extension().is_none_or(|e| e != "ty") {
+                return None;
+            }
+            let original = std::fs::read_to_string(&path).ok()?;
+            let prep = tyc_syntax::preprocess::expand_and_preprocess_mapped(&original, false);
+            let foreign = tyc_syntax::parse_module(&prep.python_source)
+                .ok()?
+                .into_syntax();
+            let members = members::class_members(&foreign, &prep.python_source, &name);
+            (!members.is_empty()).then_some(ClassMembers {
+                class: name,
+                members,
+                foreign: Some(ForeignSource {
+                    path,
+                    original,
+                    prep,
+                }),
+            })
+        }
+    }
+}
+
+fn class_member_to_completion(member: &members::ClassMember) -> CompletionItem {
+    let kind = match member.kind {
+        members::MemberKind::Field => CompletionItemKind::FIELD,
+        members::MemberKind::Method => CompletionItemKind::METHOD,
+        members::MemberKind::Property => CompletionItemKind::PROPERTY,
+    };
+    CompletionItem {
+        label: member.name.clone(),
+        kind: Some(kind),
+        detail: (!member.detail.is_empty()).then(|| member.detail.clone()),
+        ..Default::default()
+    }
+}
+
+fn render_member_hover(class: &str, member: &members::ClassMember) -> String {
+    let (what, code) = match member.kind {
+        members::MemberKind::Field if member.detail.is_empty() => ("field", None),
+        members::MemberKind::Field => {
+            ("field", Some(format!("{}: {}", member.name, member.detail)))
+        }
+        members::MemberKind::Property if member.detail.is_empty() => ("property", None),
+        members::MemberKind::Property => (
+            "property",
+            Some(format!("{}: {}", member.name, member.detail)),
+        ),
+        members::MemberKind::Method => ("method", Some(member.detail.clone())),
+    };
+    let mut body = format!("**{}** — *{what}* of `{class}`", member.name);
+    if let Some(code) = code {
+        body.push_str(&format!("\n\n```typhon\n{code}\n```"));
+    }
+    body
+}
+
+/// Byte range of the identifier around `offset` in `text`.
+fn identifier_bounds(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    if !text.is_char_boundary(offset) {
+        return (offset, offset);
+    }
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_ident(*c))
+        .last()
+        .map_or(offset, |(i, _)| i);
+    let end = text[offset..]
+        .char_indices()
+        .find(|(_, c)| !is_ident(*c))
+        .map_or(text.len(), |(i, _)| offset + i);
+    (start, end)
 }
 
 /// One entry in the project-wide symbol index: a top-level public
@@ -4756,6 +5014,25 @@ fn position_to_byte(source: &str, position: Position) -> usize {
         byte += ch.len_utf8();
     }
     byte
+}
+
+/// Apply `changes` to `text` in order: a change without a range replaces the
+/// whole buffer, a ranged one replaces that (UTF-16) range.
+fn apply_content_changes(
+    mut text: String,
+    changes: Vec<tower_lsp_server::ls_types::TextDocumentContentChangeEvent>,
+) -> String {
+    for change in changes {
+        match change.range {
+            None => text = change.text,
+            Some(range) => {
+                let start = position_to_byte(&text, range.start);
+                let end = position_to_byte(&text, range.end).max(start);
+                text.replace_range(start..end, &change.text);
+            }
+        }
+    }
+    text
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -6635,6 +6912,120 @@ mod tests {
         );
     }
 
+    fn labels(result: &serde_json::Value) -> Vec<&str> {
+        result
+            .as_array()
+            .map(|a| a.iter().filter_map(|i| i["label"].as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// `p.` on an instance of a project class offers its fields and methods,
+    /// for a class declared in the same file and one imported from another
+    /// project module (it used to offer nothing). Hover and go-to-definition
+    /// on `p.norm` reach the `impl` method.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn instance_members_complete_hover_and_jump() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            tmp.path().join("typhon.toml"),
+            "[project]\nname=\"x\"\nsrc=\"src\"\n",
+        )
+        .unwrap();
+        let geom_src = "pub class Point:\n    x: int\n    y: int\n\nimpl Point:\n    def norm(self) -> int:\n        return self.x * self.x + self.y * self.y\n";
+        std::fs::write(src.join("geom.ty"), geom_src).unwrap();
+        let main_src = "from geom import Point\n\nclass Node:\n    name: str\n    parent: Node?\n\ndef f(p: Point, n: Node) -> int:\n    return p.norm() + len(n.name)\n\ndef g(p: Point) -> int:\n    return p.\n";
+        std::fs::write(src.join("main.ty"), main_src).unwrap();
+        let main_uri = format!("file://{}", src.join("main.ty").display());
+        let geom_uri = format!("file://{}", src.join("geom.ty").display());
+        let root_uri = format!("file://{}", tmp.path().display());
+
+        let (mut to, mut from) = spawn_backend();
+        handshake(&mut to, &mut from, Some(&root_uri)).await;
+        did_open(&mut to, &main_uri, main_src).await;
+        next_diagnostics(&mut from, &main_uri).await;
+
+        // `p.` on the last line: the imported class's members.
+        let line = main_src.lines().count() as u32 - 1;
+        let col = main_src.lines().last().unwrap().len() as u32;
+        let result = request(
+            &mut to,
+            &mut from,
+            50,
+            "textDocument/completion",
+            serde_json::json!({"textDocument":{"uri":main_uri},
+                "position":{"line":line,"character":col}}),
+        )
+        .await;
+        assert_eq!(labels(&result), ["x", "y", "norm"], "{result}");
+        let norm = &result.as_array().unwrap()[2];
+        assert_eq!(norm["detail"], "def norm(self) -> int");
+        assert_eq!(norm["kind"].as_u64(), Some(2), "METHOD: {norm}");
+
+        // `n.` on a local class (with a `T?` field).
+        let edited = main_src
+            .replace("len(n.name)", "len(n.)")
+            .replace("return p.\n", "return 0\n");
+        did_change(&mut to, &main_uri, 2, &edited).await;
+        let col = edited.lines().nth(7).unwrap().find("n.)").unwrap() as u32 + 2;
+        let result = request(
+            &mut to,
+            &mut from,
+            51,
+            "textDocument/completion",
+            serde_json::json!({"textDocument":{"uri":main_uri},
+                "position":{"line":7,"character":col}}),
+        )
+        .await;
+        assert_eq!(labels(&result), ["name", "parent"], "{result}");
+        did_change(
+            &mut to,
+            &main_uri,
+            3,
+            &main_src.replace("return p.\n", "return 0\n"),
+        )
+        .await;
+
+        // Hover and definition on `norm` in `p.norm()`.
+        let col = main_src.lines().nth(7).unwrap().find("norm").unwrap() as u32 + 1;
+        let hover = hover_text(&mut to, &mut from, 52, &main_uri, 7, col).await;
+        assert!(
+            hover.starts_with("**norm** — *method* of `Point`")
+                && hover.contains("def norm(self) -> int"),
+            "{hover}"
+        );
+        let def = goto_definition_request(&mut to, &mut from, 53, &main_uri, 7, col).await;
+        assert_eq!(def["uri"].as_str(), Some(geom_uri.as_str()), "{def}");
+        assert_eq!(def["range"]["start"]["line"].as_u64(), Some(5), "{def}");
+        assert_eq!(
+            def["range"]["start"]["character"].as_u64(),
+            Some(8),
+            "{def}"
+        );
+    }
+
+    /// `self.` inside an `impl` method offers the class's own members.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn self_members_complete_inside_impl() {
+        let src = "class Point:\n    x: int\n\nimpl Point:\n    def norm(self) -> int:\n        return self.\n";
+        let (mut to, mut from) = spawn_backend();
+        handshake(&mut to, &mut from, None).await;
+        let uri = "file:///tmp/tyc_lsp_self_members/main.ty";
+        did_open(&mut to, uri, src).await;
+        next_diagnostics(&mut from, uri).await;
+        let result = request(
+            &mut to,
+            &mut from,
+            60,
+            "textDocument/completion",
+            serde_json::json!({"textDocument":{"uri":uri},
+                "position":{"line":5,"character":20}}),
+        )
+        .await;
+        assert_eq!(labels(&result), ["x", "norm"], "{result}");
+    }
+
     /// W4-08: a symlink loop in the source tree must not hang the server.
     /// `ln -s . src/a; ln -s . src/b` made the old walk enumerate an
     /// exponential number of paths, so no diagnostics ever arrived.
@@ -6876,6 +7267,73 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn content_changes_apply_in_order() {
+        use tower_lsp_server::ls_types::TextDocumentContentChangeEvent as Change;
+        let full = |t: &str| Change {
+            range: None,
+            range_length: None,
+            text: t.to_owned(),
+        };
+        let ranged = |l0, c0, l1, c1, t: &str| Change {
+            range: Some(Range::new(Position::new(l0, c0), Position::new(l1, c1))),
+            range_length: None,
+            text: t.to_owned(),
+        };
+        // The last full text wins.
+        assert_eq!(
+            apply_content_changes(String::new(), vec![full("a\n"), full("b\n")]),
+            "b\n"
+        );
+        // Ranged edits splice in UTF-16 columns (the emoji is two units).
+        let text = "let s = \"😀\"; x = 1\nend\n".to_owned();
+        assert_eq!(
+            apply_content_changes(
+                text,
+                vec![ranged(0, 14, 0, 15, "y"), ranged(1, 0, 1, 3, "fin")]
+            ),
+            "let s = \"😀\"; y = 1\nfin\n"
+        );
+        // A ranged edit after a full text edits that text.
+        assert_eq!(
+            apply_content_changes("old".into(), vec![full("abc"), ranged(0, 1, 0, 2, "X")]),
+            "aXc"
+        );
+    }
+
+    /// A `didChange` carrying several changes applies all of them: the first
+    /// full text used to win (a stale buffer), and a ranged edit replaced the
+    /// whole document with its fragment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn did_change_applies_every_content_change() {
+        let (mut to, mut from) = spawn_backend();
+        handshake(&mut to, &mut from, None).await;
+        let uri = "file:///tmp/tyc_lsp_content_changes/main.ty";
+        did_open(&mut to, uri, "let a: int = 1\n").await;
+        assert!(next_diagnostics(&mut from, uri).await.is_empty());
+        send(
+            &mut to,
+            serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+                "textDocument":{"uri":uri,"version":2},
+                "contentChanges":[{"text":"let a: int = \"first\"\n"},{"text":"let a: int = 2\n"}]}}),
+        )
+        .await;
+        assert!(next_diagnostics(&mut from, uri).await.is_empty());
+        send(
+            &mut to,
+            serde_json::json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+                "textDocument":{"uri":uri,"version":3},
+                "contentChanges":[{"range":{"start":{"line":0,"character":13},
+                    "end":{"line":0,"character":14}},"text":"\"x\""}]}}),
+        )
+        .await;
+        let diags = next_diagnostics(&mut from, uri).await;
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0]["code"], "tyc::type_mismatch");
+        assert_eq!(diags[0]["range"]["start"]["character"].as_u64(), Some(13));
+        assert_eq!(diags[0]["range"]["end"]["character"].as_u64(), Some(16));
     }
 
     /// W4-10: a burst of edits is checked once, not once per keystroke

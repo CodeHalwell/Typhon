@@ -1139,15 +1139,13 @@ fn lookup_binding<'a>(
     name: &str,
     start_scope: ScopeId,
 ) -> Option<&'a Binding> {
-    let mut current = Some(start_scope);
-    while let Some(idx) = current {
-        let scope = &resolved.scopes[idx];
-        if let Some(binding) = scope.bindings.iter().find(|b| b.name == name) {
-            return Some(binding);
-        }
-        current = scope.parent;
-    }
-    None
+    // A hash lookup per scope: scanning each scope's bindings made every
+    // reference cost O(bindings), so a module of N `let x: int` lines (each
+    // `int` a reference that misses every scope) took O(N²) — 3.8 s for
+    // 40,000 lines.
+    resolved
+        .lookup(start_scope, name)
+        .map(|(binding, _)| binding)
 }
 
 /// Width of a `[start, end)` byte slice measured in UTF-16 code
@@ -1345,6 +1343,33 @@ mod tests {
         // Positions are still exact: the last binding sits on the last line.
         let line: u32 = tokens.data.iter().map(|t| t.delta_line).sum();
         assert_eq!(line, 9_999);
+    }
+
+    /// A reference that misses a scope (a builtin like `int`) used to scan
+    /// that scope's bindings one by one, so N annotated module-level lines
+    /// cost N² comparisons (40k lines: 3.8 s in a release build).
+    #[test]
+    fn semantic_tokens_scale_with_many_module_bindings() {
+        let mut source = String::new();
+        for i in 0..40_000 {
+            source.push_str(&format!("v{i}: int = {i}\n"));
+        }
+        let (prep, resolved, module) = parse_and_resolve(&source);
+        let started = std::time::Instant::now();
+        let tokens = compute(
+            &prep,
+            &resolved,
+            &module,
+            &stdlib(),
+            &CalleeSignatures::new(),
+            &AttributeKinds::new(),
+        );
+        let elapsed = started.elapsed();
+        assert!(tokens.data.len() >= 40_000, "{}", tokens.data.len());
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "40k lines took {elapsed:?}"
+        );
     }
 
     #[test]

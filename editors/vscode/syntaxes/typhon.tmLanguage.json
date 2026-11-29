@@ -474,8 +474,9 @@
           "match": "\\b(newtype)\\b"
         },
         {
-          "name": "keyword.control.typhon.typhon",
-          "match": "\\b(impl|interface|model|enum|extend|gather|go|guard|with|rescue)\\b"
+          "comment": "Typhon's soft keywords are ordinary identifiers everywhere else (`model.fit(x)`, `obj.model`, `go = 1`, `print(enum)`), so each one is a keyword only in the shape its statement takes: `gather:` / `gather(...):`, `go f(x)`, `guard x = ...`, `EXPR rescue e: ...`, and `impl` / `interface` / `model` / `enum` / `extend` followed by a name. Never after a `.`.",
+          "name": "keyword.control.typhon",
+          "match": "(?<!\\.)\\b(?:gather(?=\\s*[:(])|(?:go|guard)(?=\\s+[\\p{L}_(])|rescue(?=\\s*[\\p{L}_:])|(?:impl|interface|model|enum|extend)(?=\\s+[\\p{L}_\\[])|with)\\b"
         }
       ]
     },
@@ -843,11 +844,11 @@
     },
 
     "fstrings": {
-      "comment": "F-strings, split into raw (`rf\"...\"` / `fr\"...\"`) and regular (`f\"...\"`). Only the regular form includes `#string-escapes`; in raw f-strings `\\n` is literal backslash + n. Both forms include `#fstring-interpolation` for `{expr}` and self-doc `{x=}`.",
+      "comment": "F-strings, split into raw (`rf\"...\"` / `fr\"...\"`) and regular (`f\"...\"`). PEP 750 template strings (`t\"...\"`, `rt\"...\"`, `tr\"...\"`) share the same rules: their `{expr}` fields are interpolations too. Only the regular form includes `#string-escapes`; in raw f-strings `\\n` is literal backslash + n. Both forms include `#fstring-interpolation` for `{expr}` and self-doc `{x=}`.",
       "patterns": [
         {
           "name": "string.quoted.triple.double.fstring.raw.typhon",
-          "begin": "(?:[fF][rR]|[rR][fF])\"\"\"",
+          "begin": "(?:[fFtT][rR]|[rR][fFtT])\"\"\"",
           "end": "\"\"\"",
           "patterns": [
             { "include": "#fstring-interpolation" }
@@ -855,7 +856,7 @@
         },
         {
           "name": "string.quoted.triple.single.fstring.raw.typhon",
-          "begin": "(?:[fF][rR]|[rR][fF])'''",
+          "begin": "(?:[fFtT][rR]|[rR][fFtT])'''",
           "end": "'''",
           "patterns": [
             { "include": "#fstring-interpolation" }
@@ -863,7 +864,7 @@
         },
         {
           "name": "string.quoted.double.fstring.raw.typhon",
-          "begin": "(?:[fF][rR]|[rR][fF])\"",
+          "begin": "(?:[fFtT][rR]|[rR][fFtT])\"",
           "end": "\"|(?<!\\\\)$",
           "patterns": [
             { "include": "#fstring-interpolation" }
@@ -871,7 +872,7 @@
         },
         {
           "name": "string.quoted.single.fstring.raw.typhon",
-          "begin": "(?:[fF][rR]|[rR][fF])'",
+          "begin": "(?:[fFtT][rR]|[rR][fFtT])'",
           "end": "'|(?<!\\\\)$",
           "patterns": [
             { "include": "#fstring-interpolation" }
@@ -879,7 +880,7 @@
         },
         {
           "name": "string.quoted.triple.double.fstring.typhon",
-          "begin": "[fF]\"\"\"",
+          "begin": "[fFtT]\"\"\"",
           "end": "\"\"\"",
           "patterns": [
             { "include": "#fstring-interpolation" },
@@ -888,7 +889,7 @@
         },
         {
           "name": "string.quoted.triple.single.fstring.typhon",
-          "begin": "[fF]'''",
+          "begin": "[fFtT]'''",
           "end": "'''",
           "patterns": [
             { "include": "#fstring-interpolation" },
@@ -897,7 +898,7 @@
         },
         {
           "name": "string.quoted.double.fstring.typhon",
-          "begin": "[fF]\"",
+          "begin": "[fFtT]\"",
           "end": "\"|(?<!\\\\)$",
           "patterns": [
             { "include": "#fstring-interpolation" },
@@ -906,7 +907,7 @@
         },
         {
           "name": "string.quoted.single.fstring.typhon",
-          "begin": "[fF]'",
+          "begin": "[fFtT]'",
           "end": "'|(?<!\\\\)$",
           "patterns": [
             { "include": "#fstring-interpolation" },

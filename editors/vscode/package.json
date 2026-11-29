@@ -115,7 +115,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package"
+    "package": "npx --yes @vscode/vsce@3.2.1 package --allow-missing-repository"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
