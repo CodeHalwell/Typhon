@@ -93,6 +93,10 @@ pub struct ImplSitePlanner<'a> {
     class_index: HashMap<&'a str, usize>,
     /// Names each top-level statement binds.
     bound: Vec<Vec<&'a str>>,
+    /// For each bound name, the top-level indices binding it, ascending —
+    /// so "is it bound before / between" is a search, not a scan of every
+    /// earlier statement (which made a module of many classes quadratic).
+    binders: HashMap<&'a str, Vec<usize>>,
     /// Index of the first top-level `from … import *`, if any.
     first_star_import: Option<usize>,
 }
@@ -152,12 +156,30 @@ impl<'a> ImplSitePlanner<'a> {
             }
             bound.push(names);
         }
+        let mut binders: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, names) in bound.iter().enumerate() {
+            for &name in names {
+                let at = binders.entry(name).or_default();
+                if at.last() != Some(&i) {
+                    at.push(i);
+                }
+            }
+        }
         Self {
             body,
             class_index,
             bound,
+            binders,
             first_star_import,
         }
+    }
+
+    /// Whether a top-level statement with index in `range` binds `name`.
+    fn bound_in(&self, name: &str, range: std::ops::Range<usize>) -> bool {
+        self.binders.get(name).is_some_and(|at| {
+            let first = at.partition_point(|&i| i < range.start);
+            at.get(first).is_some_and(|&i| i < range.end)
+        })
     }
 
     /// Whether attaching method `name` to `target` as a class attribute at
@@ -273,17 +295,11 @@ impl<'a> ImplSitePlanner<'a> {
             return Decision::Merge;
         }
         let def_time = def_time_names(&f.decorator_list, &f.parameters);
-        let early: HashSet<&str> = self.bound[..class_idx].iter().flatten().copied().collect();
-        let late: HashSet<&str> = self.bound[class_idx + 1..impl_idx]
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
         let late_reads: Vec<(String, TextRange)> = def_time
             .iter()
             .filter(|(n, _)| {
-                late.contains(n.as_str())
-                    && !early.contains(n.as_str())
+                self.bound_in(n, class_idx + 1..impl_idx)
+                    && !self.bound_in(n, 0..class_idx)
                     && !PY_BUILTINS.contains(&n.as_str())
             })
             .cloned()

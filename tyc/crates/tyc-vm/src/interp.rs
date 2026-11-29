@@ -5040,6 +5040,54 @@ impl Interpreter {
         };
         if matches!(op, CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE) {
             crate::value::take_structural_overflow();
+            // Ordering two lists or two tuples, as CPython does it: find the
+            // first pair of items that are not equal (identical items are
+            // equal), using the items' own `==`; if there is none, the
+            // shorter sequence is smaller; otherwise that pair decides, with
+            // its own `<` & co. The structural `py_cmp` cannot run a user
+            // `__eq__` / `__lt__`, so `(Item(1), 0) < (Item(2), 0)` used to
+            // be a `TypeError` here.
+            let seqs = match (l, r) {
+                (Value::Tuple(a), Value::Tuple(b)) => Some((None, None, a.len(), b.len())),
+                (Value::List(a), Value::List(b)) => {
+                    Some((Some(a), Some(b), a.borrow().len(), b.borrow().len()))
+                }
+                _ => None,
+            };
+            if let Some((la, lb, mut na, mut nb)) = seqs {
+                let Some(_guard) = crate::value::structural_depth_enter() else {
+                    return Err(comparison_recursion());
+                };
+                let item =
+                    |v: &Value, list: Option<&crate::value::RcList>, i: usize| match (v, list) {
+                        (Value::Tuple(t), _) => t.get(i).cloned(),
+                        (_, Some(l)) => l.borrow().get(i).cloned(),
+                        _ => None,
+                    };
+                let mut i = 0;
+                while i < na && i < nb {
+                    let (Some(x), Some(y)) = (item(l, la, i), item(r, lb, i)) else {
+                        break;
+                    };
+                    if !x.same_identity(&y) && !self.cmp_op(CmpOp::Eq, &x, &y)? {
+                        return self.cmp_op(op, &x, &y);
+                    }
+                    // An item's `__eq__` may have resized either list.
+                    if let Some(a) = la {
+                        na = a.borrow().len();
+                    }
+                    if let Some(b) = lb {
+                        nb = b.borrow().len();
+                    }
+                    i += 1;
+                }
+                return Ok(match op {
+                    CmpOp::Lt => na < nb,
+                    CmpOp::LtE => na <= nb,
+                    CmpOp::Gt => na > nb,
+                    _ => na >= nb,
+                });
+            }
         }
         Ok(match op {
             CmpOp::Eq => self.eq_values(l, r)?,

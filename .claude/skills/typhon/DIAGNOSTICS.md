@@ -928,6 +928,10 @@ A name written in `.ty` source that starts with `__typhon_` (binding, `def`, par
 
 A bidirectional-control character (U+202A–U+202E, U+2066–U+2069) anywhere in a `.ty` file, or a carriage return that is not part of a CRLF line ending. Both make source *display* differently from how it compiles ("Trojan Source", CVE-2021-42574; a lone `\r` ends a line for Python but not for most editors). Never fails a build. Right-to-left text and the ordinary directional marks (U+200E / U+200F) are not reported. **Fix:** delete the character, or write it as an escape (`"\u202e"`, `"\r"`).
 
+### `tyc::freeze_shallow_field` — warning (v1.0.0-beta.9)
+
+A `freeze let` value is, or holds, an instance of a `frozen` class with a field of a mutable container type (`list`, `dict`, `set`, `bytearray`, `deque`, or a type containing one), found through nested frozen classes and bases too. `deep_freeze` keeps a frozen instance as it is, so that container can still be changed through the binding (`CONFIG.hosts.append("c")` runs). Never fails a build. **Fix:** declare the field `tuple[T, ...]` / `frozenset[T]` / `Mapping[K, V]` and build it from one.
+
 ### `tyc::stdlib_module_shadow` — warning (v0.6.0, refined v0.7.0)
 
 A project `.ty` file's stem matches a Python 3.13 stdlib top-level module name (`types`, `ast`, `string`, `io`, `json`, `dataclasses`, `logging`, `random`, `time`, …). The emitted `build/<name>.py` would land on `sys.path` and intercept transitive stdlib imports. Only fires for files at the top of the configured source directory (v0.7.0); nested files like `src/indexer/tokenize.ty` are exempt because they lower to `build/indexer/tokenize.py` which is NOT on `sys.path`.

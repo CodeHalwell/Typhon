@@ -3244,3 +3244,79 @@ for base in [typing.Union[int, str], typing.Literal[1], typing.Optional[int], ty
 "#,
     );
 }
+
+/// `sorted` / `list.sort` make CPython's comparisons (they are a port of its
+/// timsort), so NaNs and an inconsistent, call-logging `__lt__` give the same
+/// results and the same call sequence. Lists are long enough to merge and
+/// gallop.
+#[test]
+fn beta9_sort_matches_cpython_comparison_for_comparison() {
+    let probe = r#"
+import random
+log: list[str] = []
+plain class Odd:
+    def __init__(self, v: int) -> None:
+        self.v = v
+    def __lt__(self, other: "Odd") -> bool:
+        log.append(f"{self.v}<{other.v}")
+        return (self.v * 7 + other.v * 3 + len(log)) % 5 < 2
+    def __repr__(self) -> str:
+        return f"O{self.v}"
+for seed in range(25):
+    random.seed(seed)
+    xs = [float("nan") if random.randint(0, 9) == 0 else float(random.randint(-20, 20)) for _ in range(random.randint(0, 260))]
+    show(seed, sorted(xs), sorted(xs, reverse=True), sorted(xs, key=lambda x: -x))
+    os = [Odd(random.randint(0, 50)) for _ in range(random.randint(0, 150))]
+    log.clear()
+    os.sort(reverse=seed % 2 == 0)
+    show(seed, os, len(log), "|".join(log[-30:]))
+show(sorted([float("nan"), 3, 1]), sorted([3, float("nan"), 1]))
+grow: list[int] = [3, 1, 2]
+def peek(x: int) -> int:
+    show("len during sort", len(grow))
+    grow.append(9)
+    return x
+trap("modified", lambda: grow.sort(key=peek))
+show(grow)
+show(max([1.0, float("nan"), 3.0], key=lambda x: x), min([float("nan"), 2.0], key=lambda x: x), max([2, 1], key=None))
+"#;
+    assert_matches_cpython("beta9_sort", probe);
+}
+
+/// `heapq` orders user instances through `__lt__` (it compared them as
+/// equal), and `nsmallest` / `nlargest` / `merge` follow CPython's own code.
+#[test]
+fn beta9_heapq_matches_cpython() {
+    let probe = r#"
+import heapq
+import random
+log: list[str] = []
+plain class Job:
+    def __init__(self, pri: int) -> None:
+        self.pri = pri
+    def __lt__(self, other: "Job") -> bool:
+        log.append(f"{self.pri}<{other.pri}")
+        return self.pri < other.pri
+    def __repr__(self) -> str:
+        return f"J{self.pri}"
+for seed in range(15):
+    random.seed(seed)
+    jobs: list[Job] = []
+    for _ in range(random.randint(0, 40)):
+        heapq.heappush(jobs, Job(random.randint(0, 30)))
+    show(seed, [heapq.heappop(jobs) for _ in range(len(jobs))], len(log))
+    xs = [float("nan") if random.randint(0, 6) == 0 else float(random.randint(-9, 9)) for _ in range(random.randint(0, 60))]
+    k = random.randint(0, 12)
+    show(seed, heapq.nsmallest(k, xs), heapq.nlargest(k, xs), heapq.nsmallest(k, xs, key=lambda x: -x))
+    a = sorted(xs[: len(xs) // 2])
+    b = sorted(xs[len(xs) // 2 :])
+    show(seed, list(heapq.merge(a, b)), list(heapq.merge(a[::-1], b[::-1], reverse=True)))
+big = [Job(random.randint(0, 99)) for _ in range(3000)]
+log.clear()
+heapq.heapify(big)
+show(len(log), "|".join(log[-20:]))
+trap("empty pop", lambda: heapq.heappop([]))
+show((Job(1), 0) < (Job(2), 0), [Job(3)] > [Job(2), Job(1)])
+"#;
+    assert_matches_cpython("beta9_heapq", probe);
+}

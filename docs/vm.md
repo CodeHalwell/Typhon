@@ -82,7 +82,11 @@ tyc run --compile --temp      # legacy with ephemeral build dir
 
 `print`, `len`, `range`, `str`, `int`, `float`, `bool`, `list`, `tuple`,
 `dict`, `set`, `frozenset`, `repr`, `type`, `isinstance`, `abs`, `min`,
-`max`, `sum`, `sorted` (incl. `key=` / `reverse=`), `reversed`,
+`max`, `sum`, `sorted` (incl. `key=` / `reverse=`; since v1.0.0-beta.9
+`sorted` and `list.sort` are a port of CPython's own sort, so a NaN, an
+inconsistent `__lt__` or one with side effects sees the same comparisons
+and gives the same result as CPython — 3.15's run-length rule on a 3.15
+target), `reversed`,
 `enumerate`, `zip`, `map`, `filter`, `all`, `any`, `next`, `iter`, `hex`,
 `bin`, `oct`, `chr`, `ord`, `round`, `input`, `hash`, `id`, `callable`,
 `issubclass` (v1.0.0-beta.1, incl. a tuple of classes),
@@ -149,9 +153,9 @@ since v1.0.0-beta.1 — before that each built an opaque instance, so
 | `dataclasses` (v0.8.0) | `dataclass`, `field`, `fields`, `asdict`, `astuple`. v0.9.0: `field(default_factory=list)` actually invokes the factory per instance — `tags: list[str] = []` no longer shares one list across every instance |
 | `pathlib` (v0.8.0, rebuilt v1.0.0-beta.1) | `PurePath` / `Path` over the `os` shim: construction and normalisation, `parts`, `parent`, `parents`, `name`, `stem`, `suffix`, `suffixes`, `with_name` / `with_stem` / `with_suffix`, `joinpath` / `/`, `relative_to`, `is_absolute`, `match`, `as_posix`, `as_uri`, comparison and hashing, `home` / `cwd` / `absolute` / `resolve` / `expanduser`, `exists` / `is_file` / `is_dir` / `stat`, `read_text` / `write_text` / `read_bytes` / `write_bytes` / `open`, `iterdir` / `glob` / `rglob` / `walk`, `mkdir` / `touch` / `unlink` / `rmdir` / `rename`. `repr` and error messages match CPython |
 | `collections.deque` (v0.9.0) | Rides on `Value::List` via new `popleft` / `appendleft` / `extendleft` / `rotate` list methods. Graph / BFS / queue algorithms work end-to-end |
-| `heapq` (v0.9.0) | `heappush`, `heappop`, `heapify`, `heappushpop`, `heapreplace`, `nsmallest`, `nlargest` — plus, since the 2026-09-30 review, `merge(*iterables, key=, reverse=)` with CPython's tie order |
+| `heapq` (v0.9.0) | `heappush`, `heappop`, `heapify`, `heappushpop`, `heapreplace`, `nsmallest`, `nlargest` — plus, since the 2026-09-30 review, `merge(*iterables, key=, reverse=)`. Since v1.0.0-beta.9 the heap primitives are a port of CPython's `_heapq` (they compare through `<`, so a user `__lt__` and `dataclass(order=True)` order the heap — before, instances compared as equal), and `nsmallest` / `nlargest` / `merge` are CPython's own `heapq.py` code, so even a NaN or an inconsistent `__lt__` gives CPython's result |
 | `contextlib` (v0.9.0) | `@contextmanager` identity decorator and `contextmanager`-decorated factories. `with` block honours the wrapped `__enter__` / `__exit__` shape. v1.0.0-beta.1: `@asynccontextmanager` really drives its generator (it was an identity decorator, so `async with` raised), plus `suppress`, `nullcontext`, `closing`, `redirect_stdout`, `redirect_stderr`, `ExitStack`. 2026-09-30 review: `AbstractContextManager`, `AbstractAsyncContextManager`, `ContextDecorator`, `AsyncContextDecorator`, `chdir`, `aclosing`, `AsyncExitStack` |
-| `pydantic` (v0.9.0, expanded v0.10.0 and v1.0.0-beta.1) | `BaseModel` is a placeholder so declaring a `model` doesn't `ImportError`. `Model.model_validate(mapping)` constructs an instance from a dict — annotated sub-models included, recursively, since v1.0.0-beta.1, alongside `model_validate_json` — `inst.model_dump()` returns a dict of the fields in declaration order (unwrapping nested models back to dicts, as pydantic's does), and `model_dump_json()` the JSON form. It does not *validate*: a field of the wrong type is stored as given rather than raising `ValidationError` |
+| `pydantic` (v0.9.0, expanded v0.10.0 and v1.0.0-beta.1) | Since v1.0.0-beta.9 a plain `tyc run` hands any program that declares a `model` (or another `BaseModel`) or imports `pydantic` to CPython, because the VM cannot validate: its placeholder `BaseModel`, used only under `--no-fallback`, builds instances (`model_validate`, `model_validate_json`, `model_dump`, `model_dump_json`, nested models included) but stores a field of the wrong type as given rather than raising `ValidationError` |
 | `io` (v1.0.0-beta.1) | `open` and the file objects behind it (`TextIOWrapper`, `BufferedReader` / `BufferedWriter`, `FileIO`), `StringIO`, `BytesIO`, `SEEK_*`, `UnsupportedOperation`. Modes, encodings, newline translation, `seek` / `tell` / `truncate` / `flush`, iteration by line, and the CPython error messages for a closed or wrong-mode file. Residual: `open()` without `encoding=` always uses UTF-8 and reports it as `utf-8`. That is CPython 3.15's default on every platform (PEP 686); CPython 3.13 and 3.14 use the host locale encoding instead, so on a non-UTF-8 locale (Windows' `cp1252`, for example) a 3.13-target program that omits `encoding=` reads and writes differently under `tyc run` |
 | `shutil` (v1.0.0-beta.1) | `copy`, `copy2`, `copyfile`, `copytree`, `move`, `rmtree`, `which`, `disk_usage`, `SameFileError` |
 | `tempfile` (v1.0.0-beta.1) | `mkdtemp`, `mkstemp`, `gettempdir`, `NamedTemporaryFile`, `TemporaryDirectory`, `TemporaryFile`, `SpooledTemporaryFile`. Names are drawn from `os.urandom` (never from the program's seedable `random`); files are created `O_EXCL | O_NOFOLLOW` with mode `0600`, retried on collision, and later writes go to the file that was created (checked by device and inode), not to whatever the name points at by then. |
@@ -182,7 +186,10 @@ program sets itself, or a name rebound anywhere in the file is never judged. Not
 program's output and exit code are the compiled path's. `--no-fallback`
 turns the scan into a hard failure instead (the VM's own
 `ModuleNotFoundError`), which is what you want for a hermetic run or to
-find out whether the VM covers a program.
+find out whether the VM covers a program. The same happens, since
+v1.0.0-beta.9, for a program that declares a `model` (or any `BaseModel`
+subclass) or imports `pydantic`: a model validates its input, and the VM's
+placeholder does not.
 
 Modules the VM deliberately does **not** model, because they need a real
 CPython runtime rather than a shim: `sqlite3`, `subprocess`, `threading`
@@ -656,11 +663,11 @@ message:
   properly since v1.0.0-beta.1 — the VM hands back the same
   materialise-on-first-use proxy the emitted runtime does, rather than
   running the initialiser at the binding.)
-- **Pydantic *validation*.** `model_validate` builds the model — nested
-  models included, since v1.0.0-beta.1, and `model_dump` unwraps them back
-  to nested dicts — but it does not *validate*: a field of the wrong type
-  is stored as given rather than raising `ValidationError`. A program whose
-  output is pydantic's own error text needs `tyc build`.
+- **Pydantic *validation*.** Under `--no-fallback`, `model_validate` builds
+  the model — nested models included, and `model_dump` unwraps them back to
+  nested dicts — but it does not *validate*: a field of the wrong type is
+  stored as given rather than raising `ValidationError`. A plain `tyc run`
+  therefore sends any program that uses pydantic to CPython (v1.0.0-beta.9).
 
 If your program needs any of these, run with `--compile` for now.
 

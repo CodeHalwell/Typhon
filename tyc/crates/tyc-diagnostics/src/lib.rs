@@ -831,6 +831,28 @@ pub enum TycError {
         span: SourceSpan,
     },
 
+    /// A `freeze let` value is (or holds) an instance of a `frozen` class
+    /// with a field of a mutable container type. `deep_freeze` keeps such
+    /// an instance as it is, so that field's list / dict / set is still
+    /// mutable through the frozen binding.
+    #[error("`freeze let {name}` does not freeze `{field}`: field `{field}: {ty}` of frozen class `{class}` stays mutable")]
+    #[diagnostic(
+        severity(Warning),
+        code(tyc::freeze_shallow_field),
+        url("https://github.com/CodeHalwell/Typhon/blob/main/docs/diagnostics/freeze_shallow_field.md"),
+        help("`freeze let` keeps an instance of a `frozen` class as it is, so the list, dict or set in `{field}` can still be changed; declare the field with an immutable type (`tuple[T, ...]`, `frozenset[T]`, `Mapping[K, V]`) and build it from one")
+    )]
+    FreezeShallowField {
+        name: String,
+        field: String,
+        ty: String,
+        class: String,
+        #[source_code]
+        src: NamedSource<String>,
+        #[label("this value's `{field}` stays mutable")]
+        span: SourceSpan,
+    },
+
     /// An `extend` declaration named a Python built-in type.
     #[error("{message}")]
     #[diagnostic(
@@ -2230,6 +2252,7 @@ impl TycError {
             | Self::ExtendBuiltin { src, span, .. }
             | Self::ReservedName { src, span, .. }
             | Self::HiddenSourceCharacter { src, span, .. }
+            | Self::FreezeShallowField { src, span, .. }
             | Self::RequiresNewerPython { src, span, .. }
             | Self::StdlibModuleShadow { src, span, .. }
             | Self::UnsafeValueLeak { src, span, .. }
@@ -2381,6 +2404,7 @@ impl TycError {
             | Self::ExtendBuiltin { src, span, .. }
             | Self::ReservedName { src, span, .. }
             | Self::HiddenSourceCharacter { src, span, .. }
+            | Self::FreezeShallowField { src, span, .. }
             | Self::RequiresNewerPython { src, span, .. }
             | Self::StdlibModuleShadow { src, span, .. }
             | Self::UnsafeValueLeak { src, span, .. }
@@ -3190,6 +3214,28 @@ impl TycError {
     ) -> Self {
         Self::ReservedName {
             name: name.into(),
+            src: NamedSource::new(path.into(), source.into()),
+            span: SourceSpan::new(SourceOffset::from(offset), length),
+        }
+    }
+
+    /// Construct a [`TycError::FreezeShallowField`] warning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn freeze_shallow_field(
+        name: impl Into<String>,
+        field: impl Into<String>,
+        ty: impl Into<String>,
+        class: impl Into<String>,
+        path: impl Into<String>,
+        source: impl Into<String>,
+        offset: usize,
+        length: usize,
+    ) -> Self {
+        Self::FreezeShallowField {
+            name: name.into(),
+            field: field.into(),
+            ty: ty.into(),
+            class: class.into(),
             src: NamedSource::new(path.into(), source.into()),
             span: SourceSpan::new(SourceOffset::from(offset), length),
         }

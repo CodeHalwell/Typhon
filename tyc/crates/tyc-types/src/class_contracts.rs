@@ -105,16 +105,23 @@ pub(super) fn method_accepts_contract(expected: &MethodSig, actual: &MethodSig) 
     true
 }
 
-/// Every `class` statement in the module, nested ones included, in source
-/// (pre-order) order. Built once per check: [`property`] runs for each
-/// attribute read, and walking the whole module for each one made a long
-/// attribute chain cubic in its length.
-fn class_defs<'c, 'a>(c: &'c Checker<'a>) -> &'c [&'a ruff_python_ast::StmtClassDef] {
-    struct Collect<'a>(Vec<&'a ruff_python_ast::StmtClassDef>);
+/// Every `class` statement in the module, nested ones included, grouped by
+/// the class it declares (an `impl` block's `__typhon_impl_X` counts as
+/// `X`), each group in source (pre-order) order. Built once per check:
+/// [`property`] runs for each attribute read, and walking the whole module
+/// for each one made a long attribute chain cubic in its length; scanning
+/// every class for each read still made a module of many classes quadratic.
+fn class_defs<'c, 'a>(c: &'c Checker<'a>, class: &str) -> &'c [&'a ruff_python_ast::StmtClassDef] {
+    struct Collect<'a>(HashMap<String, Vec<&'a ruff_python_ast::StmtClassDef>>);
     impl<'a> Visitor<'a> for Collect<'a> {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             if let Stmt::ClassDef(cd) = stmt {
-                self.0.push(cd);
+                let real = cd
+                    .name
+                    .as_str()
+                    .strip_prefix("__typhon_impl_")
+                    .unwrap_or(cd.name.as_str());
+                self.0.entry(real.to_owned()).or_default().push(cd);
             }
             visitor::walk_stmt(self, stmt);
         }
@@ -124,13 +131,14 @@ fn class_defs<'c, 'a>(c: &'c Checker<'a>) -> &'c [&'a ruff_python_ast::StmtClass
     let Some(module) = c.module else {
         return &[];
     };
-    c.class_defs.get_or_init(|| {
-        let mut collect = Collect(Vec::new());
+    let by_name = c.class_defs.get_or_init(|| {
+        let mut collect = Collect(HashMap::new());
         for stmt in &module.body {
             collect.visit_stmt(stmt);
         }
         collect.0
-    })
+    });
+    by_name.get(class).map(Vec::as_slice).unwrap_or(&[])
 }
 
 pub(super) fn property(c: &Checker, class: &str, field: &str) -> Option<(Type, Option<Type>)> {
@@ -138,15 +146,7 @@ pub(super) fn property(c: &Checker, class: &str, field: &str) -> Option<(Type, O
         let mut getter: Option<Type> = None;
         let mut setter: Option<Type> = None;
         let mut tps: Option<Vec<String>> = None;
-        for cd in class_defs(c) {
-            let real = cd
-                .name
-                .as_str()
-                .strip_prefix("__typhon_impl_")
-                .unwrap_or(cd.name.as_str());
-            if real != class {
-                continue;
-            }
+        for cd in class_defs(c, class) {
             for stmt in &cd.body {
                 let Stmt::FunctionDef(f) = stmt else {
                     continue;

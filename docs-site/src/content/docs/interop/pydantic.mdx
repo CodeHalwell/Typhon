@@ -38,7 +38,7 @@ import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
 - **Runtime validation** — Pydantic checks types and rejects on construction.
 - **`extra="forbid"`** — unexpected fields raise `ValidationError`, not silently drop.
 - **`@dataclass`-style construction** — `UserInput(email="a@b")`.
-- **`.model_dump()` / `.model_validate()`** — for JSON serialisation. Since v0.10.0 these (plus `.model_dump_json()`) also work under the in-process VM (`tyc run`) for flat `model` classes: `model_validate(mapping)` constructs an instance from a dict, `model_dump()` returns the fields in declaration order, and `model_dump_json()` the JSON form. Nested-model validation is not type-directed in the VM yet — deeply-nested models still need `--compile`.
+- **`.model_dump()` / `.model_validate()`** — for JSON serialisation. The in-process VM cannot validate, so since v1.0.0-beta.9 a plain `tyc run` hands any program that declares a `model` or imports `pydantic` to CPython (with a `note:`), and the model validates exactly as it does after `tyc build`. Under `tyc run --no-fallback` the VM's placeholder still builds instances (`model_validate`, `model_dump`, `model_dump_json`) but stores a wrongly typed field as given.
 
 ## When to use `model` vs `class`
 

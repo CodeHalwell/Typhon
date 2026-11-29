@@ -84,6 +84,7 @@ fn catalog_codes() -> &'static [&'static str] {
         "field_default_ordering",
         "freeze",
         "freeze_not_freezable",
+        "freeze_shallow_field",
         "frozen_assign",
         "frozen_inheritance_conflict",
         "gather_opportunity",
@@ -351,6 +352,9 @@ fn catalog_entry(short_code: &str) -> Option<&'static str> {
             include_str!("../../../../../docs/diagnostics/reserved_module_name.md")
         }
         "reserved_name" => include_str!("../../../../../docs/diagnostics/reserved_name.md"),
+        "freeze_shallow_field" => {
+            include_str!("../../../../../docs/diagnostics/freeze_shallow_field.md")
+        }
         "hidden_source_character" => {
             include_str!("../../../../../docs/diagnostics/hidden_source_character.md")
         }

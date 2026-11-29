@@ -3991,7 +3991,7 @@ struct Checker<'a> {
     module: Option<&'a ModModule>,
     /// Lazily built index of the module's `class` statements; see
     /// `class_contracts::class_defs`.
-    class_defs: std::cell::OnceCell<Vec<&'a ruff_python_ast::StmtClassDef>>,
+    class_defs: std::cell::OnceCell<HashMap<String, Vec<&'a ruff_python_ast::StmtClassDef>>>,
     /// Lazily built index of the module's binding statements; see
     /// `callables::declaration_at`.
     declarations: std::cell::OnceCell<callables::Declarations<'a>>,
@@ -4043,7 +4043,11 @@ struct Checker<'a> {
     /// A `Vec` rather than a `HashSet` because `Type` is not `Hash`, and
     /// because a stack this shallow scans faster than it hashes.
     is_assignable_path: std::cell::RefCell<Vec<(Type, Type)>>,
-    classes: Vec<String>,
+    /// Shared, because it is read for every function and annotation and was
+    /// cloned there — quadratic in a module with many classes.
+    classes: std::rc::Rc<Vec<String>>,
+    /// The same names as `classes`, for O(1) membership tests.
+    class_set: HashSet<String>,
     /// Module-global names some function in this module declares `global` —
     /// the exact set an intervening call can rebind under a narrowing's feet.
     /// See [`collect_call_rebound_globals`]; empty for the overwhelming
@@ -4626,6 +4630,17 @@ impl InterfaceShape {
 }
 
 impl<'a> Checker<'a> {
+    /// Record a class name (keeps `classes` and `class_set` in step).
+    fn add_class(&mut self, name: String) {
+        self.class_set.insert(name.clone());
+        std::rc::Rc::make_mut(&mut self.classes).push(name);
+    }
+
+    /// Whether `name` is a known class or type-alias name.
+    fn has_class(&self, name: &str) -> bool {
+        self.class_set.contains(name)
+    }
+
     fn new(path: String, source: &'a str, resolved: &'a ResolvedModule) -> Self {
         Self {
             module: None,
@@ -4641,7 +4656,8 @@ impl<'a> Checker<'a> {
             is_assignable_depth: std::cell::Cell::new(0),
             infer_depth: std::cell::Cell::new(0),
             is_assignable_path: std::cell::RefCell::new(Vec::new()),
-            classes: Vec::new(),
+            classes: std::rc::Rc::new(Vec::new()),
+            class_set: HashSet::new(),
             globals_rebound_by_call: std::collections::HashSet::new(),
             field_writes: FieldWriteSummary::default(),
             pep695_aliases: HashSet::new(),
@@ -4984,8 +5000,7 @@ impl<'a> Checker<'a> {
                     "Coroutine" | "Task" | "asyncio.Task" | "Future" | "asyncio.Future"
                 )
                 && ea.len() == 1
-                && (!matches!(ah.as_str(), "Task" | "Future")
-                    || !self.classes.iter().any(|name| name == ah))
+                && (!matches!(ah.as_str(), "Task" | "Future") || !self.has_class(ah))
             {
                 // The checker's own shorthand is `Coroutine[R]`; the typeshed
                 // form is `Coroutine[Y, S, R]`.
@@ -7382,7 +7397,7 @@ impl<'a> Checker<'a> {
         if is_builtin_generic_head(name) || name == "tuple_variadic" {
             return false;
         }
-        if self.classes.iter().any(|c| c == name) {
+        if self.has_class(name) {
             return false;
         }
         if self.class_shapes.contains_key(name) {
@@ -8082,7 +8097,7 @@ fn seed_external_class_with_bases(
             }
         }
         c.class_shapes.insert(cur_name.clone(), cur_shape);
-        c.classes.push(cur_name);
+        c.add_class(cur_name);
     }
 }
 
@@ -8238,8 +8253,8 @@ pub fn check_module_with_imports_and_types(
                 .or_insert_with(|| variants.clone());
             // The classes registry also needs the union name so
             // annotations referring to it resolve to `Type::Class(union)`.
-            if !c.classes.contains(name) {
-                c.classes.push(name.clone());
+            if !c.has_class(name) {
+                c.add_class(name.clone());
             }
         }
         // Cross-module newtypes: an imported `newtype ProjectTag = str`
@@ -8257,8 +8272,8 @@ pub fn check_module_with_imports_and_types(
             // resolve to `Type::Class(name)`, mirroring the in-module
             // first pass (which pushes every `newtype` name onto
             // `c.classes`).
-            if !c.classes.contains(name) {
-                c.classes.push(name.clone());
+            if !c.has_class(name) {
+                c.add_class(name.clone());
             }
         }
         // Cross-module transparent type aliases: an imported `type Report
@@ -8269,8 +8284,8 @@ pub fn check_module_with_imports_and_types(
             c.type_aliases
                 .entry(name.clone())
                 .or_insert_with(|| alias.clone());
-            if !c.classes.contains(name) {
-                c.classes.push(name.clone());
+            if !c.has_class(name) {
+                c.add_class(name.clone());
             }
         }
         // Cross-module enums: an imported enum's member set makes an
@@ -8280,8 +8295,8 @@ pub fn check_module_with_imports_and_types(
             c.enums
                 .entry(name.clone())
                 .or_insert_with(|| members.clone());
-            if !c.classes.contains(name) {
-                c.classes.push(name.clone());
+            if !c.has_class(name) {
+                c.add_class(name.clone());
             }
         }
         // Cross-module frozen classes: a field write on an imported
@@ -10175,6 +10190,60 @@ fn check_freeze_argument(c: &mut Checker, binding: &str, arg: &Expr) {
     walk_freeze_expr(c, binding, arg);
 }
 
+/// The first field of frozen class `class` (or of a frozen class held in
+/// one of its fields, or of a base) whose declared type is a mutable
+/// container — the part of a `freeze let` value `deep_freeze` leaves
+/// mutable. Returns `(field path, type, class declaring it)`.
+fn shallow_frozen_field(
+    c: &Checker,
+    class: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> Option<(String, String, String)> {
+    fn mutable(c: &Checker, ty: &Type) -> bool {
+        match c.unwrap_alias(ty) {
+            Type::Generic(head, args) => {
+                matches!(
+                    head.as_str(),
+                    "list" | "dict" | "set" | "bytearray" | "deque"
+                ) || args.iter().any(|a| mutable(c, a))
+            }
+            Type::Class(name) => matches!(
+                name.as_str(),
+                "list" | "dict" | "set" | "bytearray" | "deque" | "defaultdict"
+            ),
+            Type::Union(members) => members.iter().any(|m| mutable(c, m)),
+            _ => false,
+        }
+    }
+    if !seen.insert(class.to_owned()) {
+        return None;
+    }
+    let shape = c.class_shapes.get(class)?;
+    for name in &shape.field_order {
+        let Some(ty) = shape.fields.get(name) else {
+            continue;
+        };
+        if mutable(c, ty) {
+            return Some((name.clone(), ty.display(), class.to_owned()));
+        }
+        if let Type::Class(inner) = c.unwrap_alias(ty) {
+            if c.frozen_classes.contains(inner.as_str()) {
+                if let Some((path, ty, owner)) = shallow_frozen_field(c, &inner, seen) {
+                    return Some((format!("{name}.{path}"), ty, owner));
+                }
+            }
+        }
+    }
+    for base in &shape.bases {
+        if c.frozen_classes.contains(base.as_str()) {
+            if let Some(found) = shallow_frozen_field(c, base, seen) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn walk_freeze_expr(c: &mut Checker, binding: &str, expr: &Expr) {
     match expr {
         // Literals — always freezable.
@@ -10246,7 +10315,7 @@ fn walk_freeze_expr(c: &mut Checker, binding: &str, expr: &Expr) {
                 // accepted (could be a newtype wrapping a freezable
                 // base, or an imported frozen class we don't have
                 // shape data for).
-                let user_class_known = c.classes.iter().any(|s| s == head);
+                let user_class_known = c.has_class(head);
                 if !always_ok && user_class_known && !c.frozen_classes.contains(head) {
                     let span = call.range;
                     c.diagnostics.push_error(TycError::freeze_not_freezable(
@@ -10261,6 +10330,27 @@ fn walk_freeze_expr(c: &mut Checker, binding: &str, expr: &Expr) {
                             .max(1),
                     ));
                     return;
+                }
+                // A frozen class's instance is kept as it is, so a field of
+                // a mutable container type is not frozen. Say so.
+                if user_class_known && c.frozen_classes.contains(head) {
+                    let mut seen = std::collections::HashSet::new();
+                    if let Some((field, ty, class)) = shallow_frozen_field(c, head, &mut seen) {
+                        let span = call.range;
+                        c.diagnostics.push_warning(TycError::freeze_shallow_field(
+                            binding.to_owned(),
+                            field,
+                            ty,
+                            class,
+                            c.path.clone(),
+                            c.source,
+                            span.start().to_usize(),
+                            span.end()
+                                .to_usize()
+                                .saturating_sub(span.start().to_usize())
+                                .max(1),
+                        ));
+                    }
                 }
                 // newtype constructor — base must be freezable
                 // (newtypes always wrap a primitive in the current
@@ -10834,7 +10924,7 @@ fn collect_classes_and_functions(c: &mut Checker, body: &[Stmt]) {
                         name, &c.path, c.source, span_start, span_len,
                     ));
                 }
-                c.classes.push(name.to_owned());
+                c.add_class(name.to_owned());
                 // Collect direct base class names for inheritance tracking.
                 // Handle both plain `Name` bases and `Subscript` bases like
                 // `list[int]` — in the latter case the base name is the subscript
@@ -10889,7 +10979,7 @@ fn collect_classes_and_functions(c: &mut Checker, body: &[Stmt]) {
             Stmt::TypeAlias(ta) => {
                 if let Expr::Name(n) = ta.name.as_ref() {
                     let union_name = n.id.as_str().to_owned();
-                    c.classes.push(union_name.clone());
+                    c.add_class(union_name.clone());
                     c.pep695_aliases.insert(union_name.clone());
                     if let Some(variants) = extract_sealed_union_variants(&ta.value) {
                         c.sealed_unions.insert(union_name.clone(), variants);
@@ -10909,7 +10999,7 @@ fn collect_classes_and_functions(c: &mut Checker, body: &[Stmt]) {
             // relationship lives in `c.newtypes`.
             Stmt::Assign(a) if extract_newtype_decl(a).is_some() => {
                 let (name, _base_expr) = extract_newtype_decl(a).expect("checked by guard");
-                c.classes.push(name);
+                c.add_class(name);
             }
             _ => {}
         }
@@ -13069,7 +13159,7 @@ fn method_arity_info_for_attribute(
     };
     let receiver_is_class_name = matches!(
         attr.value.as_ref(),
-        Expr::Name(n) if c.classes.iter().any(|cn| cn == n.id.as_str())
+        Expr::Name(n) if c.has_class(n.id.as_str())
     );
     let sig = c.find_method(&class_name, attr.attr.as_str())?;
     if sig.is_property {
@@ -22661,8 +22751,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     // not a class. `dict[str, int]({"a": 1})` and the
                     // like are legitimate constructor calls on a
                     // generic class.
-                    let is_class =
-                        c.class_shapes.contains_key(head) || c.classes.iter().any(|s| s == head);
+                    let is_class = c.class_shapes.contains_key(head) || c.has_class(head);
                     let is_function = !is_class
                         && c.env
                             .lookup(head)
@@ -23610,11 +23699,10 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     // and let the surrounding annotation drive
                     // assignability. The constructor arm below remains
                     // for project-local classes whose shape we know.
-                    let is_project_class =
-                        c.classes.iter().any(|n| n == &name) || c.class_shapes.contains_key(&name);
+                    let is_project_class = c.has_class(&name) || c.class_shapes.contains_key(&name);
                     let func_is_class_name = matches!(
                         call.func.as_ref(),
-                        Expr::Name(n) if c.classes.iter().any(|cn| cn == n.id.as_str())
+                        Expr::Name(n) if c.has_class(n.id.as_str())
                     );
                     if !is_project_class && !func_is_class_name {
                         for a in pos_args.iter() {
@@ -24195,7 +24283,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     let class_name = class_name.clone();
                     let receiver_is_class_name = matches!(
                         a.value.as_ref(),
-                        Expr::Name(n) if c.classes.iter().any(|cn| cn == n.id.as_str())
+                        Expr::Name(n) if c.has_class(n.id.as_str())
                     );
                     if let Some(sig) = c.find_method(class_name.as_str(), attr_name) {
                         // `@property` methods are read as attributes — return
@@ -24655,7 +24743,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
             // yields `T?` rather than silently dropping the `None`
             // (the soundness hole).
             if matches!(s.slice.as_ref(), Expr::Slice(_))
-                || matches!(&slice_ty, Type::Class(n) if n == "slice" && !c.classes.contains(n))
+                || matches!(&slice_ty, Type::Class(n) if n == "slice" && !c.has_class(n))
             {
                 // A slice (`xs[a:b]`) yields the container itself, not an
                 // element: `list[int][a:b]` is `list[int]`, `str[a:b]` is
@@ -28377,6 +28465,35 @@ def describe(m: Maybe[int]) -> str:
             &prep.frozen_class_lines,
             &prep.impl_distributed_lines,
         )
+    }
+
+    #[test]
+    fn freeze_shallow_field_names_a_mutable_field_of_a_frozen_class() {
+        let shallow = |src: &str| -> Vec<String> {
+            check_class_kinds(&tyc_syntax::preprocess::expand_all(src))
+                .warnings()
+                .iter()
+                .filter_map(|e| match e {
+                    TycError::FreezeShallowField { field, .. } => Some(field.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let src = "class Inner frozen:\n    tags: list[str]\n\nclass Cfg frozen:\n    name: str\n    inner: Inner\n\nfreeze let CFG = Cfg(name=\"x\", inner=Inner(tags=[\"t\"]))\n";
+        assert!(
+            shallow(src).contains(&"inner.tags".to_owned()),
+            "{:?}",
+            shallow(src)
+        );
+        let base = "class Base frozen:\n    ports: dict[str, int]\n\nclass Sub frozen(Base):\n    n: int\n\nfreeze let S = Sub(ports={}, n=1)\n";
+        assert_eq!(shallow(base), vec!["ports".to_owned()]);
+        let ok = "class Cfg frozen:\n    hosts: tuple[str, ...]\n    n: int\n\nfreeze let CFG = Cfg(hosts=(\"a\",), n=1)\n";
+        assert!(shallow(ok).is_empty(), "{:?}", shallow(ok));
+        let plain = "class Cfg frozen:\n    hosts: list[str]\n\nlet CFG: Cfg = Cfg(hosts=[])\n";
+        assert!(
+            shallow(plain).is_empty(),
+            "only `freeze let` values are checked"
+        );
     }
 
     /// Like `check`, but merges the resolver's diagnostics into the

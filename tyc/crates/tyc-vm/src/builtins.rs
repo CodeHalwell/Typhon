@@ -1225,26 +1225,7 @@ pub fn install(interp: &mut Interpreter) {
         )?;
         let mut out: Vec<Value> = Vec::new();
         i.drain_iter(&it, &mut out)?;
-        // Honour a user `__lt__` on instances via `value_cmp` (the dunder-blind
-        // `py_cmp` treats every instance pair as equal, leaving the list
-        // unsorted). `sort_by` can't return `Result`, so capture the first
-        // comparison error and surface it after the sort completes.
-        let mut sort_error: Option<Unwind> = None;
-        out.sort_by(|a, b| {
-            if sort_error.is_some() {
-                return std::cmp::Ordering::Equal;
-            }
-            match sort_ordering(i, a, b) {
-                Ok(o) => o,
-                Err(e) => {
-                    sort_error = Some(e);
-                    std::cmp::Ordering::Equal
-                }
-            }
-        });
-        if let Some(e) = sort_error {
-            return Err(e);
-        }
+        py_sort(i, &mut out, None, false)?;
         Ok(Value::List(Rc::new(RefCell::new(out))))
     });
 
@@ -2742,22 +2723,68 @@ fn class_in_chain_rc(c: &Rc<crate::value::Class>, target: &Rc<crate::value::Clas
     c.bases.iter().any(|b| class_in_chain_rc(b, target))
 }
 
-/// The ordering a sort should use for one pair, asked the way CPython's sort
-/// asks it: `a < b`, then `b < a`. A pair where neither holds is a tie, which
-/// is how a NaN survives `sorted()` without raising.
-fn sort_ordering(
+/// CPython's `list.sort(key=..., reverse=...)` over `items`, in place:
+/// keys are computed first, `reverse` reverses before and after a stable
+/// forward sort, and the sort itself is CPython's timsort, so it makes the
+/// same `<` comparisons CPython does (see `listsort`). On an error `items`
+/// holds the same permutation CPython leaves.
+pub(crate) fn py_sort(
     interp: &mut Interpreter,
-    a: &Value,
-    b: &Value,
-) -> Result<std::cmp::Ordering, Unwind> {
+    items: &mut [Value],
+    key: Option<Value>,
+    reverse: bool,
+) -> Result<(), Unwind> {
     use ruff_python_ast::CmpOp;
-    if interp.cmp_op(CmpOp::Lt, a, b)? {
-        return Ok(std::cmp::Ordering::Less);
+    // CPython 3.15 changed how the sort picks its minimum run length, which
+    // a NaN or an inconsistent `__lt__` can observe; follow the target.
+    let policy = if crate::python_target() >= (3, 15) {
+        crate::listsort::Minrun::Balanced
+    } else {
+        crate::listsort::Minrun::Fixed
+    };
+    let n = items.len();
+    match key {
+        None => {
+            if n < 2 {
+                return Ok(());
+            }
+            if reverse {
+                items.reverse();
+            }
+            let result = crate::listsort::timsort(items, policy, &mut |a: &Value, b: &Value| {
+                interp.cmp_op(CmpOp::Lt, a, b)
+            });
+            if reverse {
+                items.reverse();
+            }
+            result
+        }
+        Some(f) => {
+            let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(n);
+            for v in items.iter() {
+                let k = interp.call_value(f.clone(), vec![v.clone()], &[])?;
+                keyed.push((k, v.clone()));
+            }
+            if n < 2 {
+                return Ok(());
+            }
+            if reverse {
+                keyed.reverse();
+            }
+            let result = crate::listsort::timsort(
+                &mut keyed,
+                policy,
+                &mut |a: &(Value, Value), b: &(Value, Value)| interp.cmp_op(CmpOp::Lt, &a.0, &b.0),
+            );
+            if reverse {
+                keyed.reverse();
+            }
+            for (slot, (_, v)) in items.iter_mut().zip(keyed) {
+                *slot = v;
+            }
+            result
+        }
     }
-    if interp.cmp_op(CmpOp::Lt, b, a)? {
-        return Ok(std::cmp::Ordering::Greater);
-    }
-    Ok(std::cmp::Ordering::Equal)
 }
 
 fn reduce_minmax(
@@ -10375,248 +10402,231 @@ fn abc_instance(val: &Value, target: &Rc<crate::value::Class>) -> bool {
     }
 }
 
-/// `heapq` shim — implements the small-but-essential surface for
-/// priority-queue-style algorithms (Dijkstra, A*, top-K, merge-K-sorted).
-/// Internally we re-heapify on every push/pop since the VM's lists don't
-/// expose a stable heap-invariant; the algorithmic complexity goes from
-/// O(log n) to O(n log n) but the surface is correct.
+/// `heapq`: the heap primitives are a port of CPython's `_heapq` C module
+/// (same comparisons, in the same order, through the full `<` protocol, so
+/// user `__lt__`, NaNs and `dataclass(order=True)` behave as on CPython);
+/// `nsmallest` / `nlargest` / `merge` are CPython's own Python code, in the
+/// `heapq_extra` shim, built on these.
 fn make_heapq_module(interp: &mut Interpreter) -> Result<Value, Unwind> {
-    fn sift_down(list: &mut [Value], start: usize, pos: usize) {
-        let mut pos = pos;
-        let new_item = list[pos].clone();
-        while pos > start {
-            let parent = (pos - 1) >> 1;
-            if value_lt(&new_item, &list[parent]) {
-                list[pos] = list[parent].clone();
-                pos = parent;
+    use crate::value::RcList;
+    use ruff_python_ast::CmpOp;
+
+    fn heap_arg(args: &[Value]) -> Result<RcList, Unwind> {
+        match args.first() {
+            Some(Value::List(l)) => Ok(l.clone()),
+            _ => Err(type_error("heap argument must be a list")),
+        }
+    }
+    fn changed_size() -> Unwind {
+        Unwind::Exception(crate::error::VmException::new(
+            "RuntimeError",
+            "list changed size during iteration",
+        ))
+    }
+    /// CPython's `siftdown` / `siftdown_max`: move `heap[pos]` up towards
+    /// `startpos` while it is smaller (larger) than its parent. No borrow is
+    /// held across a comparison, which may run user code.
+    fn siftdown(
+        i: &mut Interpreter,
+        heap: &RcList,
+        startpos: usize,
+        mut pos: usize,
+        max: bool,
+    ) -> Result<(), Unwind> {
+        let size = heap.borrow().len();
+        if pos >= size {
+            return Err(index_error("list index out of range"));
+        }
+        while pos > startpos {
+            let parentpos = (pos - 1) >> 1;
+            let (newitem, parent) = {
+                let h = heap.borrow();
+                (h[pos].clone(), h[parentpos].clone())
+            };
+            let cmp = if max {
+                i.cmp_op(CmpOp::Lt, &parent, &newitem)?
             } else {
+                i.cmp_op(CmpOp::Lt, &newitem, &parent)?
+            };
+            if heap.borrow().len() != size {
+                return Err(changed_size());
+            }
+            if !cmp {
                 break;
             }
+            heap.borrow_mut().swap(parentpos, pos);
+            pos = parentpos;
         }
-        list[pos] = new_item;
+        Ok(())
     }
-    fn sift_up(list: &mut [Value], pos: usize) {
-        let endpos = list.len();
+    /// CPython's `siftup` / `siftup_max`: move the smaller (larger) child up
+    /// until `pos` is a leaf, then sift the displaced item back down.
+    fn siftup(i: &mut Interpreter, heap: &RcList, mut pos: usize, max: bool) -> Result<(), Unwind> {
+        let endpos = heap.borrow().len();
         let startpos = pos;
-        let mut pos = pos;
-        let new_item = list[pos].clone();
-        let mut child = 2 * pos + 1;
-        while child < endpos {
-            let right = child + 1;
-            if right < endpos && !value_lt(&list[child], &list[right]) {
-                child = right;
-            }
-            list[pos] = list[child].clone();
-            pos = child;
-            child = 2 * pos + 1;
+        if pos >= endpos {
+            return Err(index_error("list index out of range"));
         }
-        list[pos] = new_item;
-        sift_down(list, startpos, pos);
+        let limit = endpos >> 1;
+        while pos < limit {
+            let mut childpos = 2 * pos + 1;
+            if childpos + 1 < endpos {
+                let (a, b) = {
+                    let h = heap.borrow();
+                    (h[childpos].clone(), h[childpos + 1].clone())
+                };
+                let cmp = if max {
+                    i.cmp_op(CmpOp::Lt, &b, &a)?
+                } else {
+                    i.cmp_op(CmpOp::Lt, &a, &b)?
+                };
+                if !cmp {
+                    childpos += 1;
+                }
+                if heap.borrow().len() != endpos {
+                    return Err(changed_size());
+                }
+            }
+            heap.borrow_mut().swap(childpos, pos);
+            pos = childpos;
+        }
+        siftdown(i, heap, startpos, pos, max)
     }
-    fn value_lt(a: &Value, b: &Value) -> bool {
-        // Reuse the VM's general comparison. Returns false on
-        // incomparable types — which matches CPython at least to the
-        // extent that the program then sees a non-sensical heap ordering
-        // instead of crashing.
-        match (a, b) {
-            (Value::Int(x), Value::Int(y)) => x < y,
-            (
-                Value::FloatData(crate::value::VmFloat { value: x, .. }),
-                Value::FloatData(crate::value::VmFloat { value: y, .. }),
-            ) => x < y,
-            (Value::Int(x), Value::FloatData(crate::value::VmFloat { value: y, .. })) => {
-                x.to_f64() < *y
-            }
-            (Value::FloatData(crate::value::VmFloat { value: x, .. }), Value::Int(y)) => {
-                *x < y.to_f64()
-            }
-            (Value::Str(x), Value::Str(y)) => x < y,
-            (Value::Tuple(x), Value::Tuple(y)) => {
-                for (xi, yi) in x.iter().zip(y.iter()) {
-                    if value_lt(xi, yi) {
-                        return true;
-                    }
-                    if value_lt(yi, xi) {
-                        return false;
+    /// CPython's `heapify_internal`, including its cache-friendly order for
+    /// heaps over 2500 items.
+    fn heapify(i: &mut Interpreter, heap: &RcList, max: bool) -> Result<(), Unwind> {
+        let n = heap.borrow().len();
+        if n > 2500 {
+            let m = n >> 1;
+            let leftmost = {
+                // The leftmost node in the row of `m`: keep_top_bit(m + 1) - 1.
+                let mut x = m + 1;
+                let mut shift = 0;
+                while x > 1 {
+                    x >>= 1;
+                    shift += 1;
+                }
+                (x << shift) - 1
+            };
+            let mhalf = m >> 1;
+            for range in [(mhalf, leftmost), (leftmost, m)] {
+                let mut idx = range.1;
+                while idx > range.0 {
+                    idx -= 1;
+                    let mut j = idx;
+                    loop {
+                        siftup(i, heap, j, max)?;
+                        if j & 1 == 0 {
+                            break;
+                        }
+                        j >>= 1;
                     }
                 }
-                x.len() < y.len()
             }
-            _ => false,
+            return Ok(());
         }
+        for pos in (0..n / 2).rev() {
+            siftup(i, heap, pos, max)?;
+        }
+        Ok(())
     }
-    let heappush = nf("heappush", |_i, args| {
-        if args.len() != 2 {
-            return Err(type_error("heappush(heap, item) takes 2 arguments"));
-        }
-        let heap = match &args[0] {
-            Value::List(l) => l.clone(),
-            _ => return Err(type_error("heappush expects a list")),
-        };
-        let item = args[1].clone();
-        let mut h = heap.borrow_mut();
-        h.push(item);
-        let last = h.len() - 1;
-        sift_down(&mut h, 0, last);
-        Ok(Value::None)
-    });
-    let heappop = nf("heappop", |_i, args| {
-        let heap = match args.first() {
-            Some(Value::List(l)) => l.clone(),
-            _ => return Err(type_error("heappop expects a list")),
-        };
-        let mut h = heap.borrow_mut();
-        let last = h
+    fn pop(i: &mut Interpreter, heap: &RcList, max: bool) -> Result<Value, Unwind> {
+        let last = heap
+            .borrow_mut()
             .pop()
-            .ok_or_else(|| crate::error::index_error("pop from an empty heap"))?;
-        if h.is_empty() {
-            Ok(last)
-        } else {
-            let returned = std::mem::replace(&mut h[0], last);
-            sift_up(&mut h, 0);
-            Ok(returned)
+            .ok_or_else(|| index_error("index out of range"))?;
+        if heap.borrow().is_empty() {
+            return Ok(last);
         }
-    });
-    let heapify = nf("heapify", |_i, args| {
-        let heap = match args.first() {
-            Some(Value::List(l)) => l.clone(),
-            _ => return Err(type_error("heapify expects a list")),
+        let returned = std::mem::replace(&mut heap.borrow_mut()[0], last);
+        siftup(i, heap, 0, max)?;
+        Ok(returned)
+    }
+    fn replace(
+        i: &mut Interpreter,
+        heap: &RcList,
+        item: Value,
+        max: bool,
+    ) -> Result<Value, Unwind> {
+        if heap.borrow().is_empty() {
+            return Err(index_error("index out of range"));
+        }
+        let returned = std::mem::replace(&mut heap.borrow_mut()[0], item);
+        siftup(i, heap, 0, max)?;
+        Ok(returned)
+    }
+    fn two_args(name: &str, args: &[Value]) -> Result<(), Unwind> {
+        if args.len() != 2 {
+            return Err(type_error(format!(
+                "{name} expected 2 arguments, got {}",
+                args.len()
+            )));
+        }
+        Ok(())
+    }
+
+    let heappush = nf("heappush", |i, args| {
+        two_args("heappush", &args)?;
+        let heap = heap_arg(&args)?;
+        let last = {
+            let mut h = heap.borrow_mut();
+            h.push(args[1].clone());
+            h.len() - 1
         };
-        let mut h = heap.borrow_mut();
-        if h.len() >= 2 {
-            for i in (0..h.len() / 2).rev() {
-                sift_up(&mut h, i);
-            }
-        }
+        siftdown(i, &heap, 0, last, false)?;
         Ok(Value::None)
     });
-    let nsmallest = nf("nsmallest", |i, args| {
-        if args.len() < 2 {
-            return Err(type_error("nsmallest(n, iterable) takes 2 arguments"));
-        }
-        let n = args[0].to_int()?;
-        let key = args.get(2).filter(|k| !matches!(k, Value::None)).cloned();
-        let it = i.make_iter(args[1].clone())?;
-        // `(sort key, item)`, ordered stably on the key alone.
-        let mut items: Vec<(Value, Value)> = Vec::new();
-        while let Some(x) = i.iter_next(&it)? {
-            let k = match &key {
-                Some(f) => i.call_value(f.clone(), vec![x.clone()], &[])?,
-                None => x.clone(),
-            };
-            items.push((k, x));
-        }
-        let mut error = None;
-        items.sort_by(|(a, _), (b, _)| {
-            let ord = if error.is_some() {
-                Ok(std::cmp::Ordering::Equal)
-            } else {
-                i.value_cmp(a, b)
-            };
-            let ord = match ord {
-                Ok(o) => o,
-                Err(e) => {
-                    error.get_or_insert(e);
-                    std::cmp::Ordering::Equal
-                }
-            };
-            ord
-        });
-        if let Some(e) = error {
-            return Err(e);
-        }
-        items.truncate(n.max(0) as usize);
-        Ok(Value::List(Rc::new(RefCell::new(
-            items.into_iter().map(|(_, x)| x).collect(),
-        ))))
+    let heappop = nf("heappop", |i, args| pop(i, &heap_arg(&args)?, false));
+    let heapify_fn = nf("heapify", |i, args| {
+        heapify(i, &heap_arg(&args)?, false)?;
+        Ok(Value::None)
     });
-    let nlargest = nf("nlargest", |i, args| {
-        if args.len() < 2 {
-            return Err(type_error("nlargest(n, iterable) takes 2 arguments"));
-        }
-        let n = args[0].to_int()?;
-        let key = args.get(2).filter(|k| !matches!(k, Value::None)).cloned();
-        let it = i.make_iter(args[1].clone())?;
-        // `(sort key, item)`, ordered stably on the key alone.
-        let mut items: Vec<(Value, Value)> = Vec::new();
-        while let Some(x) = i.iter_next(&it)? {
-            let k = match &key {
-                Some(f) => i.call_value(f.clone(), vec![x.clone()], &[])?,
-                None => x.clone(),
-            };
-            items.push((k, x));
-        }
-        let mut error = None;
-        items.sort_by(|(a, _), (b, _)| {
-            let ord = if error.is_some() {
-                Ok(std::cmp::Ordering::Equal)
-            } else {
-                i.value_cmp(a, b)
-            };
-            let ord = match ord {
-                Ok(o) => o,
-                Err(e) => {
-                    error.get_or_insert(e);
-                    std::cmp::Ordering::Equal
-                }
-            };
-            ord.reverse()
-        });
-        if let Some(e) = error {
-            return Err(e);
-        }
-        items.truncate(n.max(0) as usize);
-        Ok(Value::List(Rc::new(RefCell::new(
-            items.into_iter().map(|(_, x)| x).collect(),
-        ))))
-    });
-    // `heappushpop(heap, item)`: push then pop, in one sift — the popped
-    // value is `item` itself when it is no larger than the current root.
-    let heappushpop = nf("heappushpop", |_i, args| {
-        if args.len() != 2 {
-            return Err(type_error("heappushpop expected 2 arguments"));
-        }
-        let heap = match &args[0] {
-            Value::List(l) => l.clone(),
-            _ => return Err(type_error("heappushpop expects a list")),
+    // `heappushpop(heap, item)`: the popped value is `item` itself unless the
+    // root is smaller.
+    let heappushpop = nf("heappushpop", |i, args| {
+        two_args("heappushpop", &args)?;
+        let heap = heap_arg(&args)?;
+        let item = args[1].clone();
+        let top = match heap.borrow().first() {
+            None => return Ok(item),
+            Some(t) => t.clone(),
         };
-        let mut item = args[1].clone();
-        let mut h = heap.borrow_mut();
-        if !h.is_empty() && value_lt(&h[0], &item) {
-            std::mem::swap(&mut h[0], &mut item);
-            sift_up(&mut h, 0);
+        if !i.cmp_op(CmpOp::Lt, &top, &item)? {
+            return Ok(item);
         }
-        Ok(item)
+        replace(i, &heap, item, false)
     });
     // `heapreplace(heap, item)`: pop the root, then push `item` — the root
     // comes back even when `item` is smaller, as in CPython.
-    let heapreplace = nf("heapreplace", |_i, args| {
-        if args.len() != 2 {
-            return Err(type_error("heapreplace expected 2 arguments"));
-        }
-        let heap = match &args[0] {
-            Value::List(l) => l.clone(),
-            _ => return Err(type_error("heapreplace expects a list")),
-        };
-        let mut h = heap.borrow_mut();
-        if h.is_empty() {
-            return Err(crate::error::index_error("index out of range"));
-        }
-        let returned = std::mem::replace(&mut h[0], args[1].clone());
-        sift_up(&mut h, 0);
-        Ok(returned)
+    let heapreplace = nf("heapreplace", |i, args| {
+        two_args("heapreplace", &args)?;
+        replace(i, &heap_arg(&args)?, args[1].clone(), false)
+    });
+    // The max-heap variants CPython's `heapq.py` uses for `nsmallest` and a
+    // reversed `merge`.
+    let heapify_max = nf("_heapify_max", |i, args| {
+        heapify(i, &heap_arg(&args)?, true)?;
+        Ok(Value::None)
+    });
+    let heappop_max = nf("_heappop_max", |i, args| pop(i, &heap_arg(&args)?, true));
+    let heapreplace_max = nf("_heapreplace_max", |i, args| {
+        two_args("_heapreplace_max", &args)?;
+        replace(i, &heap_arg(&args)?, args[1].clone(), true)
     });
     let mut entries = vec![
         ("heappush", heappush),
         ("heappop", heappop),
-        ("heapify", heapify),
-        ("nsmallest", nsmallest),
-        ("nlargest", nlargest),
+        ("heapify", heapify_fn),
         ("heappushpop", heappushpop),
         ("heapreplace", heapreplace),
+        ("_heapify_max", heapify_max),
+        ("_heappop_max", heappop_max),
+        ("_heapreplace_max", heapreplace_max),
     ];
-    // `merge` is the one `heapq` function CPython itself writes in Python.
-    let extras = compile_helpers(interp, shims::HEAPQ_EXTRA)?;
+    // `nsmallest`, `nlargest` and `merge` are Python in CPython too; the
+    // shim is that code, run over the primitives above.
+    let seed: Vec<(&str, Value)> = entries.iter().map(|(k, v)| (*k, v.clone())).collect();
+    let extras = compile_helpers_seeded(interp, shims::HEAPQ_EXTRA, seed)?;
     for (k, v) in extras {
         if !k.starts_with('_') {
             entries.push((intern_shim_name(k), v));
@@ -13902,66 +13912,17 @@ fn list_method(
                     }
                 }
             }
-            let mut items = l.borrow().clone();
-            // `sort_by` closures can't return `Result`, so capture the first
-            // error (from a user `__lt__`/`__eq__`) and surface it afterwards.
-            let mut sort_error: Option<Unwind> = None;
-            if let Some(f) = key_fn {
-                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
-                for v in items {
-                    let kv = interp.call_value(f.clone(), vec![v.clone()], &[])?;
-                    keyed.push((kv, v));
-                }
-                keyed.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match interp.value_cmp(&a.0, &b.0) {
-                        // Reverse the comparator (not the sorted list) so equal
-                        // keys keep their original relative order — CPython's
-                        // `sort(reverse=True)` is stable.
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-                items = keyed.into_iter().map(|(_, v)| v).collect();
-            } else {
-                items.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match interp.value_cmp(a, b) {
-                        // Stable reverse: flip the comparator, not the list.
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-            }
+            // As in CPython, the list is empty while it is being sorted (key
+            // functions and `__lt__` see `[]`), and changing it meanwhile is
+            // a `ValueError`; the sorted original is kept either way.
+            let mut items = std::mem::take(&mut *l.borrow_mut());
+            let result = py_sort(interp, &mut items, key_fn, reverse);
+            let modified = !l.borrow().is_empty();
             *l.borrow_mut() = items;
+            result?;
+            if modified {
+                return Err(value_error("list modified during sort"));
+            }
             Ok(Value::None)
         }
         "copy" => Ok(Value::List(Rc::new(RefCell::new(l.borrow().clone())))),
@@ -15699,7 +15660,8 @@ pub fn call_with_kwargs(
             let mut default: Option<Value> = None;
             for (k, v) in kwargs {
                 match k.as_str() {
-                    "key" => key_fn = Some(v.clone()),
+                    // `key=None` is the identity, as in CPython.
+                    "key" => key_fn = Some(v.clone()).filter(|v| !matches!(v, Value::None)),
                     "default" => default = Some(v.clone()),
                     _ => {
                         return Err(type_error(format!(
@@ -15724,11 +15686,15 @@ pub fn call_with_kwargs(
                     Some(f) => interp.call_value(f.clone(), vec![v.clone()], &[])?,
                     None => v.clone(),
                 };
-                // `value_cmp` honours a user `__lt__` on the (keyed) operands.
-                let cmp = interp.value_cmp(&vk, &best_key)?;
-                if (want_min && cmp == std::cmp::Ordering::Less)
-                    || (!want_min && cmp == std::cmp::Ordering::Greater)
-                {
+                // One rich comparison, as CPython's `min_max` makes it: `<`
+                // for min, `>` for max. A NaN key is then simply never
+                // better, rather than an unorderable pair.
+                let op = if want_min {
+                    ruff_python_ast::CmpOp::Lt
+                } else {
+                    ruff_python_ast::CmpOp::Gt
+                };
+                if interp.cmp_op(op, &vk, &best_key)? {
                     best = v;
                     best_key = vk;
                 }
@@ -15757,65 +15723,8 @@ pub fn call_with_kwargs(
                     }
                 }
             }
-            // `value_cmp` honours a user `__lt__`; the dunder-blind `py_cmp`
-            // left instance lists unsorted. `sort_by` can't return `Result`, so
-            // the first comparison error is captured and surfaced afterwards.
-            let mut sort_error: Option<Unwind> = None;
-            if let Some(key) = key_fn {
-                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(out.len());
-                for v in out {
-                    let k = interp.call_value(key.clone(), vec![v.clone()], &[])?;
-                    keyed.push((k, v));
-                }
-                keyed.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    // Stable reverse: flip the comparator, not the list.
-                    match interp.value_cmp(&a.0, &b.0) {
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-                Ok(Value::List(Rc::new(RefCell::new(
-                    keyed.into_iter().map(|(_, v)| v).collect(),
-                ))))
-            } else {
-                out.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match interp.value_cmp(a, b) {
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-                Ok(Value::List(Rc::new(RefCell::new(out))))
-            }
+            py_sort(interp, &mut out, key_fn, reverse)?;
+            Ok(Value::List(Rc::new(RefCell::new(out))))
         }
         // `dataclasses.field(default=…, default_factory=…)`. The desugar
         // pass rewrites bare-mutable defaults like `tags: list[str] = []`

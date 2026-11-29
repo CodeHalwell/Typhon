@@ -93,6 +93,8 @@ straight from a failed build to the corresponding documentation.
 - [`tyc::hidden_source_character`](./hidden_source_character.md) — warning: a
   bidirectional-control character or a lone carriage return, which make source display
   differently from how it compiles ("Trojan Source").
+- [`tyc::freeze_shallow_field`](./freeze_shallow_field.md) — warning: a `freeze let`
+  value holds a `frozen` class instance whose list / dict / set field stays mutable.
 - [`tyc::requires_newer_python`](./requires_newer_python.md) — syntax or a builtin the project's `[python] target` does not have (e.g. a 3.15 unpacking comprehension or `frozendict` on a 3.13 target); the emitted `.py` would not compile or run there.
 - [`tyc::stub_mismatch`](./stub_mismatch.md) — `.dty` stub disagrees with the implementation module.
 - [`tyc::tuple_index_out_of_range`](./tuple_index_out_of_range.md) — constant index out of range for a fixed-arity tuple.

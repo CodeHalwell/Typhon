@@ -32,6 +32,7 @@ pub mod ffi;
 pub mod hashes;
 pub mod interp;
 pub mod limits;
+mod listsort;
 pub mod oom;
 mod osrandom;
 pub(crate) mod pydict;

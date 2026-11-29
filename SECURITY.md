@@ -71,11 +71,18 @@ language server until you do.
 
 Three more things are worth knowing about what gets executed:
 
-- **A `.venv` committed to a repository is still that repository's code.**
+- **A `.venv` committed to a repository is not used for introspection.**
   The allow-list below limits which *modules* are imported, but the
   interpreter that imports them is the project's own `.venv/bin/python` when
-  one exists — and that file can be any executable. `TYC_NO_INTROSPECT=1` is
-  the switch that stops it being run.
+  one exists — and in a committed environment that file is whatever the
+  repository's author put there. Since v1.0.0-beta.9 `tyc check`, `tyc build`
+  and the language server skip an environment that git tracks any file in
+  (they read the repository's index file directly; they do not run `git`,
+  whose configuration an untrusted repository controls) and say so on stderr.
+  The check covers git only, and a copy of the project without its `.git`
+  directory (a tarball, for instance) cannot be told apart from a local
+  environment; `TYC_NO_INTROSPECT=1` remains the switch that stops any
+  interpreter being run.
 - **A `.venv` in a parent directory is only used when it belongs to you.**
   Interpreter discovery walks up from the project to find a workspace-level
   environment. On Unix an environment found that way is ignored unless it is

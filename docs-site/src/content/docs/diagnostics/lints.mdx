@@ -92,6 +92,18 @@ marks it needs (U+200E, U+200F), are not reported.
 **Fix:** delete the character, or write it as an escape (`"\u202e"`,
 `"\r"`) so it is visible in review.
 
+## `tyc::freeze_shallow_field` (warning)
+
+A `freeze let` value is, or holds, an instance of a `frozen` class with a
+field of a mutable container type. `freeze let` deep-freezes lists, dicts and
+sets, but keeps a frozen class's instance as it is, so a list in one of its
+fields can still be changed through the frozen binding.
+
+It never fails a build.
+
+**Fix:** declare the field with an immutable type (`tuple[T, ...]`,
+`frozenset[T]`, `Mapping[K, V]`) and build it from one.
+
 ## The performance advice family
 
 Gated by [`[strictness] suggest-perf`](/Typhon/configuration/strictness/#suggest-perf)

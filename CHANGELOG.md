@@ -4,6 +4,71 @@ All notable changes to Typhon are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely; the
 canonical phase-by-phase status lives in `docs/roadmap.md`.
 
+## Unreleased
+
+VM ↔ CPython parity work and two hardening fixes. No language change; the one
+new diagnostic is a warning.
+
+### VM (`tyc run`)
+
+- **Sorting is CPython's sort.** `sorted()` and `list.sort()` are a port of
+  CPython's `list.sort` (timsort with powersort merging, the 3.13 run
+  detection and galloping), so they make the same `<` comparisons in the same
+  order. A NaN in a list of floats, or a user `__lt__` that is inconsistent or
+  has side effects, now gives CPython's result: `sorted([nan, 3, 1])` is
+  `[1, nan, 3]`, not `[nan, 1, 3]`. A 3.15 `[python] target` follows 3.15's
+  new minimum-run-length rule, which changes the result for such lists longer
+  than 64 items. As in CPython, the list is empty while it is sorted, and
+  changing it meanwhile raises `ValueError: list modified during sort`.
+- **`heapq` honours `__lt__`.** The heap primitives compared instances as
+  if they were all equal, so a heap of user objects (or of
+  `dataclass(order=True)` items) was not kept in order. They are now a port
+  of CPython's `_heapq` (including its cache-friendly `heapify` above 2,500
+  items), and `nsmallest`, `nlargest` and `merge` are CPython's own
+  `heapq.py` code. `heappop([])` says `index out of range`, as CPython does.
+- **Comparing sequences of objects.** Ordering two tuples or lists whose
+  items are user instances (`(Item(1), 0) < (Item(2), 0)`) raised
+  `TypeError`; it now compares item by item with the items' own `==` and
+  `<`, as CPython does.
+- `min()` / `max()` with `key=` no longer raise on a NaN key, and `key=None`
+  means no key rather than an attempt to call `None`.
+- **pydantic programs run on CPython.** The VM's `BaseModel` placeholder
+  builds a model without validating it, so `tyc run` accepted input that
+  `tyc build` rejects with a `ValidationError`. A plain `tyc run` now hands
+  any program that declares a `model` (or another `BaseModel` subclass) or
+  imports `pydantic` to CPython, with a `note:`, as it already did for `re`.
+  `--no-fallback` still runs the placeholder.
+- The VM ↔ CPython differential baseline is now empty: its three entries
+  (two pydantic validation programs and a NaN sort) agree.
+
+### Security
+
+- **A committed `.venv` is not used for introspection.** Dependency
+  introspection runs the project's `.venv/bin/python`; in an environment
+  committed to the repository, that file is whatever the repository's author
+  put there. `tyc check`, `tyc build` and the language server now skip an
+  environment that git tracks any file in, and say so on stderr. They read
+  the repository's index file directly rather than running `git`. The check
+  covers git repositories only; `TYC_NO_INTROSPECT=1` still disables
+  introspection entirely.
+
+### Performance
+
+- **Checking a long module is no longer quadratic.** Three per-statement
+  costs grew with the size of the module: the checker copied its list of
+  every class name for each function, each `impl` method's placement scanned
+  every statement before it, and each property read scanned every class.
+  `tyc check` on a generated 90,000-line, 6,000-class module drops from 42 s
+  to under 3 s; peak memory is unchanged and grows linearly.
+
+### Diagnostics
+
+- **New warning `tyc::freeze_shallow_field`.** `freeze let` keeps an instance
+  of a `frozen` class as it is, so a list, dict or set in one of its fields
+  stays mutable (`CONFIG.hosts.append("c")` runs). The warning names the
+  field, found through nested frozen classes and inherited fields too. It
+  never fails a build.
+
 ## 1.0.0-beta.8 — 2026-11-29 — security review
 
 Fixes from a full security review of the toolchain, the generated code, the

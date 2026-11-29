@@ -223,7 +223,9 @@ of an error, so a program can probe the runtime failure.
 
 Instances of `frozen` classes pass through unchanged and keep their identity.
 Their fields are not rebuilt or deep-frozen: give the class immutable field
-types when the instance must be deeply immutable.
+types when the instance must be deeply immutable. The warning
+`tyc::freeze_shallow_field` (v1.0.0-beta.9) names a field of a mutable
+container type that a `freeze let` value would leave mutable this way.
 
 ## Emit
 

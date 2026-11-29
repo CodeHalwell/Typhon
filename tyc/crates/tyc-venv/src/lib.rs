@@ -48,6 +48,7 @@
 
 pub mod config;
 pub mod dists;
+pub mod vcs;
 pub mod walk;
 
 pub use dists::{dependency_name, find_venv, pep503_normalise, resolve_import_roots};
@@ -392,10 +393,34 @@ pub fn discover_python(project_root: &Path) -> Option<PathBuf> {
     // `tyc check` run from the project root used to produce — resolved
     // against *that* directory, failed to exec, and every third-party
     // module was reported as unintrospectable and went unchecked.
-    if let Some(python) = find_venv(project_root).and_then(|v| dists::venv_python(&v)) {
-        return Some(python);
+    if let Some(venv) = find_venv(project_root) {
+        // A venv committed to the repository holds an interpreter the
+        // repository's author supplied, not one installed here; running it
+        // would run their code just for opening the project. Skip it.
+        if let Some(rel) = vcs::tracked_in_git(&venv) {
+            warn_committed_venv(&venv, &rel);
+        } else if let Some(python) = dists::venv_python(&venv) {
+            return Some(python);
+        }
     }
     which_python3()
+}
+
+/// Say once per process, on stderr, that a committed venv was skipped.
+fn warn_committed_venv(venv: &Path, rel: &str) {
+    static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.iter().any(|p| p == venv) {
+        return;
+    }
+    warned.push(venv.to_path_buf());
+    eprintln!(
+        "warning: not using `{}` for dependency introspection: `{rel}` is committed to \
+         the git repository, so its interpreter was not installed on this machine. \
+         Remove it from version control (`git rm -r --cached {rel}`) and recreate it \
+         with `uv sync`.",
+        venv.display()
+    );
 }
 
 /// mtime of `.venv/pyvenv.cfg` — the file `uv`/`venv` writes when

@@ -874,4 +874,6 @@ reported as a warning, allowing runtime failure probes to remain executable.
 
 Frozen dataclass instances pass through unchanged and retain identity. Their
 fields are not rebuilt or deep-frozen: use immutable field values when the
-instance must be deeply immutable.
+instance must be deeply immutable. Since v1.0.0-beta.9 the warning
+`tyc::freeze_shallow_field` names a field of a mutable container type
+(`hosts: list[str]`) that a `freeze let` value would leave mutable this way.

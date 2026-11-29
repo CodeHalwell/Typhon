@@ -562,6 +562,13 @@ fn unmodelled_references(path: &std::path::Path, entry: &std::path::Path) -> Opt
         if let Some(reason) = tyc_vm::module_subclassed_builtin(&module, &project_aliases) {
             missing.insert(reason);
         }
+        // A `model` class lowers to a pydantic `BaseModel`, and its job is to
+        // validate input. The VM's placeholder builds the instance without
+        // validating, so a program it ran would accept data that `tyc build`
+        // rejects with a `ValidationError`.
+        if declares_pydantic_model(&module) {
+            missing.insert("pydantic (model validation)".into());
+        }
         if tyc_vm::module_has_eager_generator(&module) {
             missing.insert("a generator whose yield the VM cannot suspend".into());
         }
@@ -575,6 +582,12 @@ fn unmodelled_references(path: &std::path::Path, entry: &std::path::Path) -> Opt
         for root in tyc_resolve::collect_imported_roots(&module) {
             if root == "re" {
                 missing.insert("re (Python regular-expression semantics)".into());
+                continue;
+            }
+            // Any other use of pydantic (`TypeAdapter`, `validate_call`, a
+            // hand-written `BaseModel`) validates too; see above.
+            if root == "pydantic" {
+                missing.insert("pydantic (model validation)".into());
                 continue;
             }
             if tyc_vm::models_module(&root) || project_roots.contains(&root) {
@@ -959,6 +972,33 @@ const UNMODELLED_ATTRIBUTES: &[&str] = &[
     "lastindex",
     "lastgroup",
 ];
+
+/// Whether `module` declares a class with a `BaseModel` base anywhere —
+/// which every `model` declaration is, after preprocessing.
+fn declares_pydantic_model(module: &ruff_python_ast::ModModule) -> bool {
+    #[derive(Default)]
+    struct Finder {
+        found: bool,
+    }
+    impl<'a> ruff_python_ast::visitor::Visitor<'a> for Finder {
+        fn visit_stmt(&mut self, stmt: &'a ruff_python_ast::Stmt) {
+            if let ruff_python_ast::Stmt::ClassDef(class) = stmt {
+                if class
+                    .bases()
+                    .iter()
+                    .any(|b| base_last_segment(b) == Some("BaseModel"))
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+            ruff_python_ast::visitor::walk_stmt(self, stmt);
+        }
+    }
+    let mut finder = Finder::default();
+    ruff_python_ast::visitor::Visitor::visit_body(&mut finder, &module.body);
+    finder.found
+}
 
 /// The last segment of a name or dotted attribute (`abc.ABCMeta` →
 /// `ABCMeta`).
@@ -1629,6 +1669,22 @@ mod tests {
         let entry = dir.path().join("probe.ty");
         std::fs::write(&entry, source).unwrap();
         unmodelled_references(&entry, &entry)
+    }
+
+    #[test]
+    fn scan_routes_pydantic_programs_to_cpython() {
+        let why = "pydantic (model validation)".to_owned();
+        for source in [
+            "model User:\n    name: str\n\nprint(User(name=\"a\"))\n",
+            "pub model User:\n    name: str\n",
+            "from pydantic import TypeAdapter\nprint(TypeAdapter)\n",
+            "def f() -> None:\n    plain class M(pydantic.BaseModel):\n        pass\n",
+        ] {
+            let got = scan_source(source).unwrap_or_default();
+            assert!(got.contains(&why), "{source:?}: {got:?}");
+        }
+        let got = scan_source("class User:\n    name: str\n\nprint(User(name=\"a\"))\n");
+        assert!(!got.unwrap_or_default().contains(&why));
     }
 
     #[test]
