@@ -22655,10 +22655,9 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         if c.active_type_params.iter().any(|p| p == n)
                             && !c.active_typevar_bounds.contains_key(n.as_str()))
                 };
-                if c.unsafe_depth == 0 && (opaque(&l_stripped) || opaque(&r_stripped)) {
-                    let span = (b.range.start().to_usize(), b.range.end().to_usize());
-                    c.operator_type_mismatch(op_str, &l_stripped, &r_stripped, span);
-                } else if !operator_operands_compatible(b.op, &l_stripped, &r_stripped) {
+                let opaque_operand =
+                    c.unsafe_depth == 0 && (opaque(&l_stripped) || opaque(&r_stripped));
+                if opaque_operand || !operator_operands_compatible(b.op, &l_stripped, &r_stripped) {
                     let span = (b.range.start().to_usize(), b.range.end().to_usize());
                     c.operator_type_mismatch(op_str, &l_stripped, &r_stripped, span);
                 }
