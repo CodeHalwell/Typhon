@@ -86,6 +86,30 @@ a negative exponent is still typed `int`, and the typed unpack
 `let (a: int, b: int) = triple` lowers to indexing, so it ignores extra
 elements rather than raising.
 
+### Language server and VS Code
+
+Checked end to end by driving `tyc lsp` over stdio and by running the
+extension in a headless VS Code.
+
+- **Member completion, hover and go-to-definition on class instances.**
+  `p.` on a `p: Point` (or `Point?`, `self` in an `impl` method, a
+  `let p = Point(...)`, an enum class) listed nothing, and hover and
+  definition on `p.norm` returned nothing. They now cover the class's fields
+  and methods, including those from `impl` / `extend` blocks and in-module
+  base classes, and a class imported from another project file.
+- **`didChange` applies every change, in order.** Only the first change was
+  used, so several full texts left a stale buffer and a ranged edit replaced
+  the whole document with its fragment.
+- **Semantic tokens are linear.** Each name looked its binding up by
+  scanning the scope; 40,000 annotated lines took 3.8 s and now take 0.07 s.
+- **VS Code grammar:** soft keywords (`model`, `go`, `gather`, …) are
+  highlighted as keywords only in their statement forms, not in
+  `model.fit(x)` or `asyncio.gather`; `t"..."` template strings are strings,
+  with `{…}` interpolations; a doubled scope name is fixed. `npm run package`
+  uses the same pinned `@vscode/vsce` as CI.
+- The editor-setup and `tyc lsp` docs named settings the extension does not
+  have; they now list the real ones.
+
 ### Security
 
 - **A committed `.venv` is not used for introspection.** Dependency
