@@ -95,6 +95,7 @@ const SKILL_FILES: &[(&str, &str)] = &[
     skill_file!("references/18-iterators-generators.ty"),
     skill_file!("references/19-context-managers.ty"),
     skill_file!("references/20-boundary-casts.ty"),
+    skill_file!("references/21-rescue-boundaries.ty"),
 ];
 
 /// Where the skill lands inside a project.
@@ -172,7 +173,11 @@ fn run_skill(args: SkillArgs) -> Result<()> {
         skill_root.display()
     );
     println!("  SKILL.md + 7 reference docs");
-    println!("  references/ (index + 20 example programs)");
+    let examples = SKILL_FILES
+        .iter()
+        .filter(|(path, _)| path.ends_with(".ty"))
+        .count();
+    println!("  references/ (index + {examples} example programs)");
     println!();
     println!("Claude Code will discover it automatically as the `typhon` skill.");
 
@@ -240,6 +245,25 @@ mod tests {
         let root = tmp.path().join(SKILL_SUBDIR);
         for (rel, _) in SKILL_FILES {
             assert!(root.join(rel).is_file(), "missing {rel}");
+        }
+    }
+
+    #[test]
+    fn install_includes_every_vendored_example() {
+        let tmp = tempfile::tempdir().unwrap();
+        run_skill(args(tmp.path(), false, false)).unwrap();
+        let installed = tmp.path().join(SKILL_SUBDIR).join("references");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("skill/references");
+        for entry in std::fs::read_dir(source).unwrap() {
+            let example = entry.unwrap().path();
+            if example.extension().is_some_and(|ext| ext == "ty") {
+                let dest = installed.join(example.file_name().unwrap());
+                assert!(dest.is_file(), "missing example {}", dest.display());
+                assert_eq!(
+                    std::fs::read(dest).unwrap(),
+                    std::fs::read(example).unwrap()
+                );
+            }
         }
     }
 
