@@ -10,6 +10,17 @@ Realistic milestones for one person plus AI assistance. The headline target is a
 
 ## Current release
 
+**[v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9) — 2026-12-11.**
+`tyc run` uses compiled Python for Pydantic validation. Standalone scripts
+can import a sibling named `main.ty` without losing their entry point.
+The checker distinguishes iterators from iterables, generated Python keeps
+nested format specifications, and the VM handles strict `zip` and large
+integer rounding more accurately. The formatter preserves public enums
+and lazy imports. The language server sees unsaved edits in sibling files.
+See the [compatibility policy](compatibility.md) for the Pydantic dependency.
+
+## Earlier releases
+
 **[v1.0.0-beta.8](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.8) — 2026-11-29.**
 A security-review release. A t-string miscompilation is fixed (literal
 `{{…}}` was emitted as a live interpolation); `--no-sync` no longer runs

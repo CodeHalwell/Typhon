@@ -181,7 +181,13 @@ The single canonical design doc is **[the long-term plan](docs/long-term-plan.md
 
 ## Project status
 
-**Current release: [v1.0.0-beta.8](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.8)** (2026-11-29).
+**Current release: [v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9)** (2026-12-11).
+
+`tyc run` now uses compiled Python for Pydantic validation. If your standalone
+script declares a `model` or imports Pydantic, install Pydantic in the Python
+environment you use to run it. See the [upgrade notes](CHANGELOG.md) for
+details. This release also fixes standalone imports, type checking, Python
+emission, VM behavior, formatting and editor navigation.
 
 Typhon reached its **first feature-complete alpha** in
 [v1.0.0-alpha](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-alpha): the
@@ -200,7 +206,7 @@ types into their classes, so a call on a deprecated API or a property is
 caught at check time, **v1.0.0-beta.7** fixes the issues found while
 testing it: a generic dependency annotation false positive, `__all__` order
 for ruff, and guidance on committing the build manifest, and
-**v1.0.0-beta.8** is a security-review release: a t-string miscompilation,
+**v1.0.0-beta.8** delivered a fix for a t-string miscompilation,
 safer handling of untrusted projects, a credential gate on `comptime env()`,
 limits that stop hostile input crashing the checker, and a hardened
 installer and release pipeline.
