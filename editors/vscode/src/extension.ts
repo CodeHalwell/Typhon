@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import {
   ExtensionContext,
+  FileSystemWatcher,
   workspace,
   window,
   commands,
@@ -15,20 +16,26 @@ import {
 } from "vscode-languageclient/node";
 
 let client: LanguageClient | undefined;
+let watchers: FileSystemWatcher[] | undefined;
 
 export async function activate(context: ExtensionContext): Promise<void> {
+  let pending: Promise<void> | undefined;
   context.subscriptions.push(
-    commands.registerCommand("typhon.restartServer", () => restart()),
+    commands.registerCommand("typhon.restartServer", () => {
+      pending ??= restart().finally(() => { pending = undefined; });
+      return pending;
+    }),
   );
 
   await start();
 }
 
 export async function deactivate(): Promise<void> {
-  if (client) {
-    await client.stop();
-    client = undefined;
-  }
+  const current = client;
+  client = undefined;
+  watchers?.forEach((watcher) => watcher.dispose());
+  watchers = undefined;
+  await current?.stop();
 }
 
 async function start(): Promise<void> {
@@ -58,43 +65,44 @@ async function start(): Promise<void> {
     debug: { command, args, transport: TransportKind.stdio },
   };
 
+  // The language client removes its listeners on stop, but the extension
+  // owns the watchers supplied through synchronize.fileEvents.
+  const fileEvents = [
+    workspace.createFileSystemWatcher("**/*.ty"),
+    workspace.createFileSystemWatcher("**/*.dty"),
+    workspace.createFileSystemWatcher("**/typhon.toml"),
+  ];
   const clientOptions: LanguageClientOptions = {
     documentSelector: [
       { scheme: "file", language: "typhon" },
       { scheme: "untitled", language: "typhon" },
     ],
-    synchronize: {
-      fileEvents: [
-        workspace.createFileSystemWatcher("**/*.ty"),
-        workspace.createFileSystemWatcher("**/*.dty"),
-        workspace.createFileSystemWatcher("**/typhon.toml"),
-      ],
-    },
+    synchronize: { fileEvents },
     outputChannelName: "Typhon Language Server",
   };
 
-  client = new LanguageClient(
-    "typhon",
-    "Typhon Language Server",
-    serverOptions,
-    clientOptions,
-  );
-
+  watchers = fileEvents;
   try {
+    client = new LanguageClient(
+      "typhon",
+      "Typhon Language Server",
+      serverOptions,
+      clientOptions,
+    );
     await client.start();
   } catch (err) {
     window.showErrorMessage(
       `Typhon: failed to start \`${command} ${args.join(" ")}\`: ${err}`,
     );
-    client = undefined;
+    if (watchers === fileEvents) {
+      client = undefined;
+      await deactivate();
+    }
   }
 }
 
 async function restart(): Promise<void> {
-  if (client) {
-    await client.stop();
-    client = undefined;
-  }
+  await deactivate();
   await start();
 }
 
