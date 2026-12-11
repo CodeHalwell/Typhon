@@ -3244,3 +3244,194 @@ for base in [typing.Union[int, str], typing.Literal[1], typing.Optional[int], ty
 "#,
     );
 }
+
+#[test]
+fn minmax_streams_and_only_compares_requested_keys() {
+    assert_matches_cpython(
+        "minmax_streams",
+        r#"
+def rows():
+    for n in [5, 3, 1]:
+        show("yield", n)
+        yield n
+
+def key(n):
+    show("key", n)
+    if n == 3:
+        raise ValueError("bad key")
+    return n
+
+it = rows()
+trap("interleaved", lambda: min(it, key=key))
+show("remaining", list(it))
+it2 = iter([1, "two", 3])
+trap("bad comparison", lambda: max(it2))
+show("remaining", list(it2))
+show(min(2, 1, key=None), max([2, 1], key=None))
+show(max([1, float("nan")], default=2), min([float("nan"), 1], key=float))
+show(min([], default=77, key=key), max([], default=None))
+trap("no arguments", lambda: min())
+trap("multiple with default", lambda: max(1, 2, default=9))
+
+plain class Rank:
+    def __gt__(self, other):
+        return False
+    def __eq__(self, other):
+        raise ValueError("unexpected equality test")
+
+trap("first tied key", lambda: max(["first", "second"], key=lambda _: Rank()))
+"#,
+    );
+}
+
+#[test]
+fn strict_zip_consumes_one_row_at_a_time() {
+    assert_matches_cpython(
+        "strict_zip",
+        r#"
+import copy
+shared = iter([1, 2, 3, 4])
+show(list(zip(shared, shared, strict=True)))
+show(list(zip(strict=True)))
+left = iter([1, 2, 3, 4])
+right = iter(["a"])
+pairs = zip(left, right, strict=True)
+show(type(pairs).__name__, next(pairs))
+trap("short", lambda: next(pairs))
+show(list(left))
+extra = iter([10, 20, 30])
+triples = zip([1], [2], extra, strict=True)
+show(next(triples))
+trap("long", lambda: next(triples))
+show(list(extra))
+copied = copy.copy(zip([1], [], strict=True))
+trap("copied", lambda: next(copied))
+"#,
+    );
+}
+
+#[test]
+fn sort_uses_only_less_than_and_preserves_the_list_on_key_errors() {
+    assert_matches_cpython(
+        "sort_comparisons",
+        r#"
+plain class Rank:
+    def __lt__(self, other):
+        return self.value < other.value
+    def __eq__(self, other):
+        raise ValueError("unexpected equality test")
+
+def rank(v):
+    k = Rank()
+    k.value = v % 2
+    return k
+
+xs = [3, 2, 1, 4]
+show(sorted(xs, key=rank, reverse=True))
+xs.sort(key=rank)
+show(xs)
+ys = [1.0, float("nan")]
+show(sorted(ys, key=float), sorted(ys, reverse=True))
+ys.sort()
+show(ys)
+
+def failing_key(v):
+    show("during", xs)
+    raise ValueError("bad key")
+
+trap("key failed", lambda: xs.sort(key=failing_key))
+show("after", xs)
+
+def mutating_key(v):
+    xs.append(0)
+    return v
+
+trap("modified", lambda: xs.sort(key=mutating_key))
+show("restored", xs)
+trap("extra sorted arg", lambda: sorted(xs, True))
+trap("extra sort arg", lambda: xs.sort(True))
+"#,
+    );
+}
+
+#[test]
+fn nested_fstring_fields_apply_conversions_and_formatting() {
+    assert_matches_cpython(
+        "nested_fstring_fields",
+        r#"
+show(f"{7:{3:02}} {7:{3!s:0>2}} {7:{3=}}")
+plain class Width:
+    def __str__(self):
+        raise ValueError("unexpected str()")
+    def __format__(self, spec):
+        show("spec", repr(spec))
+        return "04"
+    def __repr__(self):
+        return "03"
+
+width = Width()
+show(f"{7:{width}} {7:{width:custom}} {7:{width!r}}")
+show(f"{width} {width:custom} {width!r}")
+"#,
+    );
+}
+
+#[test]
+fn sorting_follows_cpython_natural_runs_and_comparison_order() {
+    assert_matches_cpython(
+        "sort_natural_runs",
+        r#"
+from itertools import product
+nan = float("nan")
+for seq in product([nan, 1, 2, 3], repeat=3):
+    show(sorted(seq), sorted(seq, reverse=True))
+    xs = list(seq)
+    xs.sort(key=float)
+    show(xs)
+
+plain class Rank:
+    def __lt__(self, other):
+        show(self.index, "<", other.index)
+        return self.value < other.value
+
+def ranked(pair):
+    item = Rank()
+    item.index, item.value = pair
+    return item
+
+for seq in [[3, 2, 1, 1, 4, 3, 2], [nan, 3, 1], [4, 4, 3, 3, 2, 1, 5], [3, 1, 2, 5, 4]]:
+    for reverse in [True, False]:
+        show(sorted(enumerate(seq), key=ranked, reverse=reverse))
+
+plain class Fail:
+    def __lt__(self, other):
+        if self.value == 3:
+            raise ValueError("comparison failed")
+        return self.value < other.value
+
+def key(value):
+    item = Fail()
+    item.value = value
+    return item
+
+xs = [5, 1, 2, 3, 4]
+trap("compare", lambda: xs.sort(key=key))
+show(xs)
+"#,
+    );
+}
+
+#[test]
+fn sorting_merges_runs_stably_across_size_boundaries() {
+    assert_matches_cpython(
+        "sort_merge_runs",
+        r#"
+for n in [0, 1, 31, 32, 63, 64, 65, 127, 128, 129, 513, 2048]:
+    xs = [(i * 37 % 23, i) for i in range(n)]
+    show(sorted(xs, key=lambda v: v[0]))
+    xs.sort(key=lambda v: v[0], reverse=True)
+    show(xs)
+show(sorted(list(range(320)) + list(range(52, 0, -1)) + list(range(130))))
+"#,
+    );
+}

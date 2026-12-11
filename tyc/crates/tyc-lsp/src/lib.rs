@@ -33,6 +33,7 @@ use tyc_diagnostics::TycError;
 use tyc_resolve::{
     BindingKind, ClassKind, ImportInfo, Mutability, ResolveOptions, ResolvedModule, SymbolAtOffset,
 };
+use tyc_syntax::lexmask::LexMask;
 
 mod position_map;
 mod semantic;
@@ -459,27 +460,15 @@ impl Backend {
                     .unwrap_or_else(|_| client_root_path.clone());
                 if let Ok(rel) = canonical_target.strip_prefix(&canonical_root) {
                     let rebased = client_root_path.join(rel);
-                    if let Some(s) = rebased.to_str() {
-                        let encoded = percent_encode(s);
-                        if let Ok(uri) = std::str::FromStr::from_str(&format!("file://{encoded}")) {
-                            return Some(uri);
-                        }
+                    if let Some(uri) = Uri::from_file_path(rebased) {
+                        return Some(uri);
                     }
                 }
             }
         }
 
-        // 3. Fallback: if path is absolute, encode directly without canonicalising.
-        if path.is_absolute() {
-            if let Some(s) = path.to_str() {
-                let encoded = percent_encode(s);
-                if let Ok(uri) = std::str::FromStr::from_str(&format!("file://{encoded}")) {
-                    return Some(uri);
-                }
-            }
-        }
-
-        path_to_uri(path)
+        // Absolute paths retain the spelling chosen by the editor.
+        Uri::from_file_path(path)
     }
 
     /// Re-check every open document (debounced, without cascading) — for a
@@ -672,6 +661,15 @@ impl Backend {
             .insert(uri_str.to_owned(), source_file);
     }
 
+    /// Share editor buffers with project diagnostics and member completion.
+    /// Only the handles are copied. Text and resolution stay in Salsa.
+    async fn open_sources_by_path(&self) -> HashMap<std::path::PathBuf, SourceFile> {
+        let docs = self.documents.lock().await;
+        docs.iter()
+            .filter_map(|(uri, sf)| uri_str_to_path(uri).map(|p| (path_lookup_key(&p), *sf)))
+            .collect()
+    }
+
     /// Run the check pipeline on the open document `uri` and publish its
     /// diagnostics (warnings + errors), tagged with the version its text came
     /// from. Returns `false` when the document is not open or `gen` was
@@ -695,19 +693,7 @@ impl Backend {
             source_file.text(&*db).clone()
         };
 
-        // Snapshot every open document's handle keyed by filesystem path, so
-        // the cross-module shape builder below can read sibling modules from
-        // their live buffers instead of from disk (F57). `SourceFile` is
-        // `Copy`, so this is a cheap handle snapshot — the text stays in Salsa
-        // and is only read under the db lock inside the blocking closure.
-        let open_docs: HashMap<std::path::PathBuf, SourceFile> = {
-            let docs = self.documents.lock().await;
-            docs.iter()
-                .filter_map(|(doc_uri, sf)| {
-                    uri_str_to_path(doc_uri).map(|p| (path_lookup_key(&p), *sf))
-                })
-                .collect()
-        };
+        let open_docs = self.open_sources_by_path().await;
         let uri = uri.clone();
 
         // Resolve the project root once on the async side so the
@@ -1537,6 +1523,12 @@ impl LanguageServer for Backend {
             HashMap::new()
         } else {
             let candidates_for_task = candidates.clone();
+            let open_docs = if project_src_dir.is_some() {
+                self.open_sources_by_path().await
+            } else {
+                HashMap::new()
+            };
+            let db = Arc::clone(&self.db);
             tokio::task::spawn_blocking(move || {
                 let mut map: HashMap<String, Vec<CompletionItem>> = HashMap::new();
                 // Pass 1: project files. First-party `.ty`s win over
@@ -1554,8 +1546,11 @@ impl LanguageServer for Backend {
                 // mislead with unrelated symbols.
                 if let Some(src_dir) = project_src_dir.as_ref() {
                     for module in &candidates_for_task {
-                        if resolve_module_to_file(src_dir, module).is_some() {
-                            let items = project_module_members(src_dir, module).unwrap_or_default();
+                        let items = project_module_members(src_dir, module, |file| {
+                            let sf = open_docs.get(&path_lookup_key(file))?;
+                            Some(resolved_module_arc(&*db.blocking_lock(), *sf))
+                        });
+                        if let Some(items) = items {
                             map.insert(module.clone(), items);
                         }
                     }
@@ -1614,7 +1609,6 @@ impl LanguageServer for Backend {
         // inserts the corresponding import when the user accepts.
         if receiver.is_none() && from_import.is_none() {
             if let Some((src_dir, index)) = self.project_index_for(&uri).await {
-                let raw_source = self.document_text(&uri).await.unwrap_or_default();
                 let current_module =
                     uri_to_path(&uri).and_then(|p| compute_module_path(&src_dir, &p));
                 let in_scope: std::collections::HashSet<String> =
@@ -1624,7 +1618,7 @@ impl LanguageServer for Backend {
                 // with a different `new_text`. Without this each
                 // suggestion would re-scan the entire file, making
                 // open-completion in large projects O(symbols × lines).
-                let insertion_range = auto_import_insertion_range(&raw_source);
+                let insertion_range = auto_import_insertion_range(&original);
                 let auto_import_items = tokio::task::spawn_blocking(move || {
                     let mut guard = match index.lock() {
                         Ok(g) => g,
@@ -2237,27 +2231,24 @@ impl Backend {
             info.module.clone()
         };
         let module_path = resolve_module_to_file(&src_dir, &module)?;
-        let original_source = std::fs::read_to_string(&module_path).ok()?;
-
-        // Cache key: the canonicalised file:// URI of the target file.
-        // We store `(preprocessed_text, ResolvedModule)` exactly like the
-        // primary did-open path so repeated jumps into the same module
-        // skip parse + resolve.
-        let target_uri = path_to_uri(&module_path)?;
-        let target_uri_str = target_uri.as_str().to_owned();
-
-        // The same expansion chain the open-document path runs, so the line
-        // table can carry a declaration below a `?` back to its own line.
-        let prep = tyc_syntax::preprocess::expand_and_preprocess_mapped(&original_source, false);
-        let raw_class_byte_starts =
-            tyc_syntax::preprocess::line_byte_starts(&prep.python_source, &prep.raw_class_lines);
-        let resolved = match self
-            .get_or_resolve(&target_uri_str, &prep.python_source, raw_class_byte_starts)
-            .await
-        {
-            Some(r) => r,
-            None => return None,
-        };
+        // Resolve and map against the same snapshot the user sees. This also
+        // preserves the client's URI spelling for symlinked workspaces.
+        let client_uri = self.path_to_client_uri(&module_path).await?;
+        let (original_source, prep, resolved) =
+            if let Some(sf) = self.source_file_for(&client_uri).await {
+                self.document_queries(sf).await?
+            } else {
+                let source = std::fs::read_to_string(&module_path).ok()?;
+                let prep = tyc_syntax::preprocess::expand_and_preprocess_mapped(&source, false);
+                let starts = tyc_syntax::preprocess::line_byte_starts(
+                    &prep.python_source,
+                    &prep.raw_class_lines,
+                );
+                let resolved = self
+                    .get_or_resolve(client_uri.as_str(), &prep.python_source, starts)
+                    .await?;
+                (source, ArcPreprocessResult(Arc::new(prep)), resolved)
+            };
 
         let module_scope = 0;
         let (start_prep, end_prep) = match &info.member {
@@ -2279,14 +2270,10 @@ impl Backend {
             // module, so jump to the top of its source file.
             None => (0, 0),
         };
-        // Map the preprocessed span back onto the text on disk.
+        // Map the preprocessed span back onto the original text.
         let range =
             position_map::PositionMap::new(&original_source, &prep.python_source, &prep.line_map)
                 .range_to_original(start_prep, end_prep);
-        let client_uri = self
-            .path_to_client_uri(&module_path)
-            .await
-            .unwrap_or(target_uri);
         Some(Location {
             uri: client_uri,
             range,
@@ -2297,21 +2284,17 @@ impl Backend {
 /// Convert an `lsp_types::Uri` into a local filesystem path.  Only `file:`
 /// URIs are supported — anything else (e.g. `untitled:`) returns `None`.
 fn uri_to_path(uri: &Uri) -> Option<std::path::PathBuf> {
-    uri_str_to_path(uri.as_str())
+    if !uri.as_str().starts_with("file://") {
+        return None;
+    }
+    // The LSP conversion handles escaped path segments and Windows drive
+    // letters, which file:///C%3A/... would otherwise decode as /C:/....
+    Some(uri.to_file_path()?.into_owned())
 }
 
-/// [`uri_to_path`] for an already-stringified URI. The `documents` map is
-/// keyed by URI string, so the open-document lookup needs this form.
+/// The open-document map uses URI strings as keys.
 fn uri_str_to_path(uri: &str) -> Option<std::path::PathBuf> {
-    let stripped = uri.strip_prefix("file://")?;
-    // Strip the host component (always empty for local files but the LSP
-    // URI may emit it as "//"). Anything past the first `/` is the path.
-    let path = if let Some(rest) = stripped.strip_prefix('/') {
-        format!("/{rest}")
-    } else {
-        stripped.to_owned()
-    };
-    Some(std::path::PathBuf::from(percent_decode(&path)))
+    uri_to_path(&Uri::from_str(uri).ok()?)
 }
 
 /// Normalise a path for use as a lookup key: canonicalise when the file
@@ -2319,63 +2302,6 @@ fn uri_str_to_path(uri: &str) -> Option<std::path::PathBuf> {
 /// path as given when it doesn't (unsaved / network FS).
 fn path_lookup_key(path: &std::path::Path) -> std::path::PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Convert a local filesystem path back into an `lsp_types::Uri`.
-fn path_to_uri(path: &std::path::Path) -> Option<Uri> {
-    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_str()?;
-    let encoded = percent_encode(s);
-    Uri::from_str(&format!("file://{encoded}")).ok()
-}
-
-/// Minimal RFC 3986 percent-encoder for file paths. Encodes everything that
-/// isn't an ASCII alphanumeric, `/`, `.`, `-`, or `_` so spaces, `?`, etc.
-/// survive the round-trip without confusing the LSP client.
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~');
-        if safe {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// Minimal percent decoder — inverse of [`percent_encode`].
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| {
-        // Invalid UTF-8 means the URI was corrupted upstream; fall back to
-        // the lossy decode rather than panic so the LSP request still
-        // returns a (possibly imprecise) answer.
-        String::from_utf8_lossy(&e.into_bytes()).into_owned()
-    })
-}
-
-fn from_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Salsa-backed project shape registry builder.
@@ -2559,13 +2485,12 @@ fn path_to_dotted(path: &std::path::Path, src_root: &str) -> String {
 
 /// Best-effort check that an editor URI refers to the same file as
 /// `path`. Compares canonicalised forms so symlinks and `..` segments
-/// don't fool the equality check; falls back to suffix matching when
+/// don't fool the equality check; falls back to path equality when
 /// canonicalisation fails (paths that don't exist yet, network FS).
 fn uri_matches_path(uri: &str, path: &std::path::Path) -> bool {
-    let Some(uri_path_str) = uri.strip_prefix("file://") else {
+    let Some(uri_path) = uri_str_to_path(uri) else {
         return false;
     };
-    let uri_path = std::path::PathBuf::from(uri_path_str);
     match (uri_path.canonicalize(), path.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => uri_path == path,
@@ -2916,46 +2841,52 @@ fn resolve_in_preprocessed(preprocessed: &str, options: ResolveOptions) -> Optio
     Some(resolved)
 }
 
-/// Look up a dotted module name against the project's `src` directory
-/// and return its top-level public bindings as completion items.
-///
-/// Reuses [`resolve_module_to_file`] for the `.ty` / `__init__.ty`
-/// search and the standard preprocess + parse + resolve pipeline for
-/// the file's contents. Returns `None` when the module doesn't map to
-/// a file we can read, parse, and resolve.
-///
-/// Used by the LSP completion handler to surface cross-file imports —
-/// typing `from utils import <cursor>` against the user's own
-/// `src/utils.ty` now produces the same menu as `import os` would.
-/// Underscore-prefixed names and `import`-bound re-exports are
-/// excluded; only the symbols the file genuinely defines surface.
-fn project_module_members(src_dir: &std::path::Path, module: &str) -> Option<Vec<CompletionItem>> {
-    let file = resolve_module_to_file(src_dir, module)?;
-    let source = std::fs::read_to_string(&file).ok()?;
-    let prep = tyc_syntax::preprocess::preprocess(&source);
-    let raw_class_byte_starts =
-        tyc_syntax::preprocess::line_byte_starts(&prep.python_source, &prep.raw_class_lines);
-    let resolved = resolve_in_preprocessed(
+/// Resolve the same Typhon syntax for disk-backed completion and the
+/// auto-import index as for open files, including `?` and `gather:`.
+fn resolve_project_source(source: &str) -> Option<ResolvedModule> {
+    let prep = tyc_syntax::preprocess::expand_and_preprocess_mapped(source, false);
+    resolve_in_preprocessed(
         &prep.python_source,
         ResolveOptions {
-            raw_class_byte_starts,
-            lazy_import_remaps: Vec::new(),
-            original_source: None,
+            raw_class_byte_starts: tyc_syntax::preprocess::line_byte_starts(
+                &prep.python_source,
+                &prep.raw_class_lines,
+            ),
+            ..Default::default()
         },
-    )?;
-    let module_scope = resolved.scopes.first()?;
-    let items: Vec<CompletionItem> = module_scope
-        .bindings
-        .iter()
-        .filter(|b| !b.name.starts_with('_'))
-        // Drop bindings introduced by `import` statements: surfacing
-        // them would mean re-exporting every helper the module
-        // imports, which isn't what the user means by "show me what
-        // this module exports."
-        .filter(|b| b.kind != BindingKind::Import)
-        .map(binding_to_completion)
-        .collect();
-    Some(items)
+    )
+}
+
+/// Exclude private names and bindings the module merely imports.
+fn public_bindings(resolved: &ResolvedModule) -> impl Iterator<Item = &tyc_resolve::Binding> {
+    resolved
+        .scopes
+        .first()
+        .into_iter()
+        .flat_map(|scope| &scope.bindings)
+        .filter(|b| !b.name.starts_with('_') && b.kind != BindingKind::Import)
+}
+
+/// Prefer unsaved definitions. A project file that fails to parse still
+/// shadows a package of the same name, so return an empty menu in that case.
+fn project_module_members(
+    src_dir: &std::path::Path,
+    module: &str,
+    open: impl FnOnce(&std::path::Path) -> Option<Arc<ResolvedModule>>,
+) -> Option<Vec<CompletionItem>> {
+    let file = resolve_module_to_file(src_dir, module)?;
+    let resolved = open(&file).or_else(|| {
+        let source = std::fs::read_to_string(file).ok()?;
+        resolve_project_source(&source).map(Arc::new)
+    });
+    Some(
+        resolved
+            .as_deref()
+            .into_iter()
+            .flat_map(public_bindings)
+            .map(binding_to_completion)
+            .collect(),
+    )
 }
 
 /// One entry in the project-wide symbol index: a top-level public
@@ -3132,27 +3063,10 @@ fn compute_module_path(src_dir: &std::path::Path, file: &std::path::Path) -> Opt
 /// `import`-bound re-exports are filtered, matching the from-import
 /// completion path's notion of "what this module exports".
 fn extract_top_level_publics(source: &str) -> Vec<(String, BindingKind)> {
-    let prep = tyc_syntax::preprocess::preprocess(source);
-    let raw_class_byte_starts =
-        tyc_syntax::preprocess::line_byte_starts(&prep.python_source, &prep.raw_class_lines);
-    let Some(resolved) = resolve_in_preprocessed(
-        &prep.python_source,
-        ResolveOptions {
-            raw_class_byte_starts,
-            lazy_import_remaps: Vec::new(),
-            original_source: None,
-        },
-    ) else {
+    let Some(resolved) = resolve_project_source(source) else {
         return Vec::new();
     };
-    let Some(module_scope) = resolved.scopes.first() else {
-        return Vec::new();
-    };
-    module_scope
-        .bindings
-        .iter()
-        .filter(|b| !b.name.starts_with('_'))
-        .filter(|b| b.kind != BindingKind::Import)
+    public_bindings(&resolved)
         .map(|b| (b.name.clone(), b.kind))
         .collect()
 }
@@ -3174,9 +3088,10 @@ fn extract_top_level_publics(source: &str) -> Vec<(String, BindingKind)> {
 /// already surfaced by `tyc check` as a `duplicate_binding` error, so
 /// the user sees the redundancy immediately.
 fn auto_import_insertion_range(raw_source: &str) -> Range {
-    let lines: Vec<&str> = raw_source.lines().collect();
-    let insert_line = scan_last_top_level_import(&lines)
-        .unwrap_or_else(|| scan_past_shebang_and_docstring(&lines));
+    let lines = ImportLines::new(raw_source);
+    let insert_line = lines
+        .after_last_top_level_import()
+        .unwrap_or_else(|| lines.after_preamble());
     let pos = Position {
         line: insert_line,
         character: 0,
@@ -3199,72 +3114,64 @@ fn auto_import_text_edit_at(range: Range, module: &str, name: &str) -> TextEdit 
     }
 }
 
-/// Return the line index *after* the last top-level `import` /
-/// `from … import …` statement, or `None` when the file has no
-/// top-level imports. Lines that begin with whitespace before the
-/// keyword are nested inside another block and don't count.
-fn scan_last_top_level_import(lines: &[&str]) -> Option<u32> {
-    let mut last: Option<u32> = None;
-    for (i, line) in lines.iter().enumerate() {
-        if line.starts_with("import ") || line.starts_with("from ") {
-            last = Some((i + 1) as u32);
-        }
-    }
-    last
+/// Import edits operate on the editor buffer, which may be mid-keystroke.
+/// Use the preprocessor's lexical state so examples in strings and physical
+/// lines within a continued statement are never treated as imports.
+struct ImportLines<'a> {
+    text: Vec<&'a str>,
+    mask: LexMask,
 }
 
-/// Skip a leading `#!` shebang and any module docstring, returning
-/// the first line index that's safe to insert a top-level statement
-/// at. Conservative: anything we can't classify cleanly stops the
-/// scan and the insert lands above it.
-fn scan_past_shebang_and_docstring(lines: &[&str]) -> u32 {
-    let mut idx: usize = 0;
-    if lines.first().is_some_and(|l| l.starts_with("#!")) {
-        idx += 1;
-    }
-    // Skip blank lines / comments between shebang and docstring.
-    while let Some(line) = lines.get(idx) {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            idx += 1;
-        } else {
-            break;
+impl<'a> ImportLines<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            text: source.lines().collect(),
+            mask: LexMask::new(source),
         }
     }
-    // Module docstring: triple-quoted string literal at top level.
-    // Handles both `"""..."""` and `'''...'''`, single-line and
-    // multi-line, with an optional `r`, `b`, or `u` prefix.
-    if let Some(line) = lines.get(idx) {
-        let trimmed = line.trim_start();
-        let stripped = trimmed
-            .strip_prefix(|c: char| matches!(c, 'r' | 'R' | 'b' | 'B' | 'u' | 'U'))
-            .unwrap_or(trimmed);
-        let opener = if stripped.starts_with("\"\"\"") {
-            Some("\"\"\"")
-        } else if stripped.starts_with("'''") {
-            Some("'''")
-        } else {
-            None
-        };
-        if let Some(q) = opener {
-            // Single-line docstring (closer on the same line, after
-            // the opener) — advance one line and we're done.
-            let body = &stripped[q.len()..];
-            if body.contains(q) {
+
+    fn continues(&self, i: usize) -> bool {
+        self.mask.line_entry_depth(i) + self.mask.line_bracket_delta(i) > 0
+            || self.text[i][..self.mask.line_code_end(i)].ends_with('\\')
+    }
+
+    fn starts_statement(&self, i: usize) -> bool {
+        !self.mask.line_starts_in_string(i) && (i == 0 || !self.continues(i - 1))
+    }
+
+    fn after_last_top_level_import(&self) -> Option<u32> {
+        let start = self.text.iter().enumerate().rev().find_map(|(i, line)| {
+            ((line.starts_with("import ") || line.starts_with("from ")) && self.starts_statement(i))
+                .then_some(i)
+        })?;
+        // Wait for the matching ')' or last backslash continuation. If
+        // the import is incomplete, insert above it instead of inside it.
+        let end = (start..self.text.len()).find(|&i| !self.continues(i));
+        Some(end.map_or(start, |i| i + 1) as u32)
+    }
+
+    /// Keep the shebang, comments and module docstring at the top.
+    fn after_preamble(&self) -> u32 {
+        let mut idx = 0;
+        while let Some(line) = self.text.get(idx) {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 idx += 1;
-            } else {
-                // Multi-line: walk forward until the closer.
+                continue;
+            }
+            let stripped = trimmed
+                .strip_prefix(['r', 'R', 'b', 'B', 'u', 'U'])
+                .unwrap_or(trimmed);
+            if stripped.starts_with(['"', '\'']) {
                 idx += 1;
-                while let Some(line) = lines.get(idx) {
+                while self.mask.line_starts_in_string(idx) {
                     idx += 1;
-                    if line.contains(q) {
-                        break;
-                    }
                 }
             }
+            break;
         }
+        idx as u32
     }
-    idx as u32
 }
 
 fn binding_kind_to_completion_kind(kind: BindingKind) -> CompletionItemKind {
@@ -3925,6 +3832,7 @@ pub fn compute_code_actions(
     diagnostics: &[Diagnostic],
 ) -> Vec<CodeActionOrCommand> {
     let mut actions: Vec<CodeActionOrCommand> = Vec::new();
+    let lines = std::cell::LazyCell::new(|| ImportLines::new(text));
     for diag in diagnostics {
         if !diagnostic_code_matches(diag, "tyc::unused_import") {
             continue;
@@ -3945,7 +3853,7 @@ pub fn compute_code_actions(
         let Some(name) = unused_import_name(diag) else {
             continue;
         };
-        let Some(line) = resolve_unused_import_line(text, diag.range.start.line, &name) else {
+        let Some(line) = resolve_unused_import_line(&lines, diag.range.start.line, &name) else {
             continue;
         };
         let line_range = whole_line_range(text, line);
@@ -3997,21 +3905,33 @@ fn unused_import_name(diag: &Diagnostic) -> Option<String> {
 /// single import binding `name`. Otherwise falls back to the unique line in
 /// the file that is — and returns `None` when there is no such line or more
 /// than one, so no edit is offered rather than a wrong one.
-fn resolve_unused_import_line(text: &str, hinted: u32, name: &str) -> Option<u32> {
-    let binds = |line: &str| is_safe_single_import_line(line) && import_line_binds(line, name);
-    if binds(nth_line_content(text, hinted)) {
+fn resolve_unused_import_line(lines: &ImportLines<'_>, hinted: u32, name: &str) -> Option<u32> {
+    let binds = |i: usize| {
+        lines.text.get(i).is_some_and(|line| {
+            is_safe_single_import_line(line)
+                && import_line_binds(line, name)
+                && lines.starts_statement(i)
+                && !lines.continues(i)
+        })
+    };
+    if binds(hinted as usize) {
         return Some(hinted);
     }
-    let mut found: Option<u32> = None;
-    for (i, line) in text.lines().enumerate() {
-        if binds(line) {
-            if found.is_some() {
-                return None; // ambiguous
-            }
-            found = Some(i as u32);
+    // A multi-name or continued import cannot safely be removed whole.
+    // Do not fall back to deleting a different import in another scope.
+    let i = hinted as usize;
+    if let Some(line) = lines.text.get(i) {
+        let trimmed = line.trim_start();
+        if !lines.starts_statement(i)
+            || ((trimmed.starts_with("import ") || trimmed.starts_with("from "))
+                && (!is_safe_single_import_line(trimmed) || lines.continues(i)))
+        {
+            return None;
         }
     }
-    found
+    let mut matches = (0..lines.text.len()).filter(|&i| binds(i));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first as u32)
 }
 
 /// True when `line` is an import statement that binds `name`.
@@ -4037,34 +3957,6 @@ fn import_line_binds(line: &str, name: &str) -> bool {
         // `import a.b.c` binds the root segment; `from m import x` binds `x`.
         None => bound.split('.').next().unwrap_or(bound).trim() == name,
     }
-}
-
-/// Extract the text content of `text`'s line `line` (0-indexed),
-/// without the trailing newline. Returns `""` if the line is out of
-/// range.
-fn nth_line_content(text: &str, line: u32) -> &str {
-    let mut current: u32 = 0;
-    let mut start: usize = 0;
-    let bytes = text.as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
-        if current == line {
-            // Find end of this line.
-            let end = bytes[i..]
-                .iter()
-                .position(|c| *c == b'\n')
-                .map(|p| i + p)
-                .unwrap_or(bytes.len());
-            return &text[start..end];
-        }
-        if *b == b'\n' {
-            current += 1;
-            start = i + 1;
-        }
-    }
-    if current == line {
-        return &text[start..];
-    }
-    ""
 }
 
 /// True when `line` is exactly one simple import statement: `import X`,
@@ -5731,7 +5623,7 @@ mod tests {
         )
         .unwrap();
 
-        let items = project_module_members(&src, "utils").expect("utils.ty must resolve");
+        let items = project_module_members(&src, "utils", |_| None).expect("utils.ty must resolve");
         let labels: std::collections::HashSet<String> =
             items.iter().map(|i| i.label.clone()).collect();
 
@@ -5763,7 +5655,8 @@ mod tests {
         )
         .unwrap();
 
-        let items = project_module_members(&src, "pkg").expect("pkg/__init__.ty must resolve");
+        let items =
+            project_module_members(&src, "pkg", |_| None).expect("pkg/__init__.ty must resolve");
         assert!(
             items.iter().any(|i| i.label == "greet"),
             "expected `greet` from pkg/__init__.ty"
@@ -5775,7 +5668,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
-        assert!(project_module_members(&src, "nope").is_none());
+        assert!(project_module_members(&src, "nope", |_| None).is_none());
     }
 
     #[test]
@@ -5858,6 +5751,27 @@ mod tests {
         assert_eq!(edit.range.start.line, 2);
         assert_eq!(edit.range.start.character, 0);
         assert_eq!(edit.new_text, "from utils import helper\n");
+    }
+
+    #[test]
+    fn auto_import_uses_whole_statements_and_skips_string_literals() {
+        for (src, expected) in [
+            (
+                "from math import (\n    pi,  # )\n    tau,\n)\nprint(x)\n",
+                4,
+            ),
+            ("from math import pi, \\\r\n    tau\r\nprint(x)\r\n", 2),
+            (
+                "import os\nlet s = \"\"\"Example:\nimport math\n\"\"\"\nprint(x)\n",
+                1,
+            ),
+            ("\"\"\"Example:\nfrom math import pi\n\"\"\"\nprint(x)\n", 3),
+            ("from math import (\n    pi,\n", 0),
+            ("'A short docstring'\nprint(x)\n", 1),
+        ] {
+            let range = auto_import_insertion_range(src);
+            assert_eq!(range.start, Position::new(expected, 0), "{src}");
+        }
     }
 
     #[test]
@@ -6515,6 +6429,62 @@ mod tests {
     /// The review's repro: a `?` on line 4 expands into four lines.
     const QUESTION_SRC: &str = "def p(s: str) -> Result[int, str]:\n    return Ok(1)\n\ndef g(s: str) -> Result[int, str]:\n    let a: int = p(s)?\n    return Ok(a)\n\nlet y: int = 3\nprint(y)\n";
 
+    #[test]
+    fn project_completion_includes_modules_containing_question_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("provider.ty"), QUESTION_SRC).unwrap();
+        let items = project_module_members(dir.path(), "provider", |_| None).unwrap();
+        assert!(items.iter().any(|item| item.label == "g"));
+        let mut index = ProjectIndex::default();
+        index.refresh(dir.path());
+        assert_eq!(index.by_name["g"][0].module, "provider");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn member_completion_and_definition_use_the_same_unsaved_module() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            tmp.path().join("typhon.toml"),
+            "[project]\nname=\"x\"\nsrc=\"src\"\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("provider.ty"), "let old: int = 3\n").unwrap();
+        let main = "import provider\nprint(provider.y)\n";
+        std::fs::write(src.join("main.ty"), main).unwrap();
+
+        let provider_uri = Uri::from_file_path(src.join("provider.ty")).unwrap();
+        let main_uri = Uri::from_file_path(src.join("main.ty")).unwrap();
+        let (mut to, mut from) = spawn_backend();
+        handshake(&mut to, &mut from, None).await;
+        did_open(&mut to, provider_uri.as_str(), QUESTION_SRC).await;
+        next_diagnostics(&mut from, provider_uri.as_str()).await;
+        did_open(&mut to, main_uri.as_str(), main).await;
+        next_diagnostics(&mut from, main_uri.as_str()).await;
+
+        let result = request(
+            &mut to,
+            &mut from,
+            101,
+            "textDocument/completion",
+            serde_json::json!({"textDocument":{"uri":main_uri.as_str()},
+                "position":{"line":1,"character":15}}),
+        )
+        .await;
+        let items = result.as_array().unwrap();
+        assert!(items.iter().any(|item| item["label"] == "y"), "{items:?}");
+        assert!(!items.iter().any(|item| item["label"] == "old"));
+
+        let target =
+            goto_definition_request(&mut to, &mut from, 102, main_uri.as_str(), 1, 15).await;
+        assert_eq!(target["uri"], provider_uri.as_str());
+        assert_eq!(
+            target["range"]["start"],
+            serde_json::json!({"line":7,"character":4})
+        );
+    }
+
     /// W4-07: hover below a line-expanding `?` names the identifier under the
     /// cursor, never a desugaring temporary or a neighbouring line's binding.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7069,11 +7039,15 @@ mod tests {
     }
 
     #[test]
-    fn percent_round_trip_preserves_spaces() {
-        let s = "/tmp/some dir/file.ty";
-        let enc = percent_encode(s);
-        assert!(enc.contains("%20"), "{enc}");
-        assert_eq!(percent_decode(&enc), s);
+    fn file_uris_round_trip_escaped_paths_and_match_the_editor_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("some dir").join("résumé #1.ty");
+        let uri = Uri::from_file_path(&path).unwrap();
+        assert!(uri.as_str().contains("%20"));
+        assert!(uri.as_str().contains("%23"));
+        assert_eq!(uri_to_path(&uri).as_deref(), Some(path.as_path()));
+        assert!(uri_matches_path(uri.as_str(), &path));
+        assert!(uri_str_to_path("untitled:example.ty").is_none());
     }
 
     // ── resolver integration ─────────────────────────────────────────────
@@ -7779,16 +7753,20 @@ def f() -> None:
         // import is the worst thing a "safe" quick-fix can do.
         let text = "import os\nimport json\n\ndef main() -> None:\n    print(os.name)\n";
 
+        let lines = ImportLines::new(text);
         // Diagnostic points at line 0 (`import os`) but names `json`: the
         // hint is stale, so the edit must target the real `import json` line.
-        assert_eq!(resolve_unused_import_line(text, 0, "json"), Some(1));
+        assert_eq!(resolve_unused_import_line(&lines, 0, "json"), Some(1));
         // A correct hint is used as-is.
-        assert_eq!(resolve_unused_import_line(text, 1, "json"), Some(1));
+        assert_eq!(resolve_unused_import_line(&lines, 1, "json"), Some(1));
         // A name that is not imported anywhere yields no edit at all.
-        assert_eq!(resolve_unused_import_line(text, 0, "sys"), None);
+        assert_eq!(resolve_unused_import_line(&lines, 0, "sys"), None);
         // Ambiguity yields no edit rather than a guess.
         let dupes = "import json\nimport json\n";
-        assert_eq!(resolve_unused_import_line(dupes, 5, "json"), None);
+        assert_eq!(
+            resolve_unused_import_line(&ImportLines::new(dupes), 5, "json"),
+            None
+        );
     }
 
     #[test]
@@ -7835,11 +7813,16 @@ def f() -> None:
     }
 
     #[test]
-    fn nth_line_content_handles_last_line_no_newline() {
-        let text = "first\nsecond";
-        assert_eq!(nth_line_content(text, 0), "first");
-        assert_eq!(nth_line_content(text, 1), "second");
-        assert_eq!(nth_line_content(text, 5), "");
+    fn code_action_never_removes_examples_inside_a_string() {
+        let u = uri("file:///tmp/foo.ty");
+        let text = "\"\"\"Example\nimport os\n\"\"\"\nimport os, sys\nprint(sys.version)\n";
+        let actions = compute_code_actions(&u, text, &[unused_import_diag(3, 7, 2)]);
+        assert!(actions.is_empty());
+        let text = "import os, sys\ndef f() -> str:\n    import os\n    return os.name\n";
+        let actions = compute_code_actions(&u, text, &[unused_import_diag(0, 7, 2)]);
+        assert!(actions.is_empty());
+        let lines = ImportLines::new("\"\"\"\nimport os\n\"\"\"\nimport os");
+        assert_eq!(resolve_unused_import_line(&lines, 9, "os"), Some(3));
     }
 
     #[test]

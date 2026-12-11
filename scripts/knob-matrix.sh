@@ -285,8 +285,10 @@ for name in "${NAMES[@]}"; do
 
     # ---- VM parity ---------------------------------------------------------
     if [ "$run_mode" = "both" ]; then
-        ( cd "$on" && "${env_pre[@]}" TYC_NO_INTROSPECT=1 timeout 60 \
-            "$TYC" run . </dev/null >vm.out 2>vm.err )
+        # A fallback must use the same interpreter and packages as the
+        # compiled leg, without syncing a fresh project environment.
+        ( cd "$on" && "${env_pre[@]}" TYC_NO_SYNC=1 TYC_NO_INTROSPECT=1 timeout 60 \
+            "$TYC" run --python "$PYTHON313" . </dev/null >vm.out 2>vm.err )
         vm_exit=$?
         if diff -q "$on/run.out" "$on/vm.out" >/dev/null && [ "$vm_exit" = "$got_exit" ]; then
             if [ "$vm_diverges" = "yes" ]; then

@@ -37,6 +37,7 @@ use std::process::{Command, Stdio};
 use tyc_diagnostics::TycError;
 use tyc_syntax::{
     ast_equiv::{compare_python_sources, AstComparison, CompareOptions},
+    lexer::TyphonKeyword,
     parse_module,
     preprocess::{
         expand_sugar, postprocess_full, preprocess, preprocess_opts, PreprocessOptions,
@@ -116,6 +117,34 @@ pub fn format_source(source: &str, path: &str) -> Result<FormatResult, TycError>
         ))
     })?;
 
+    // These statements lower to a freshly generated line, dropping
+    // comments and the spelling of a lazy import. Format the original
+    // text instead. In particular a blanked-out `pub *` must be put back
+    // BEFORE blank-line collapse, or multiple markers can share a line.
+    let original_lines: Vec<_> = source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(source)
+        .lines()
+        .collect();
+    let direct: std::collections::HashMap<_, _> = prep
+        .stripped
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.keyword,
+                TyphonKeyword::Newtype | TyphonKeyword::PubStar | TyphonKeyword::Unsafe
+            )
+        })
+        .map(|s| s.line_index)
+        .chain(prep.lazy_imports.iter().map(|li| li.line_index))
+        .filter_map(|i| original_lines.get(i).map(|&line| (i, line)))
+        .collect();
+    let marked = if direct.is_empty() {
+        marked
+    } else {
+        edit_lines(&marked, &direct, |_, original| Some((*original).to_owned()))
+    };
+
     // Step 3: normalise whitespace on the pre-processed source.
     //
     // Phase 0 normalisation rules:
@@ -123,6 +152,20 @@ pub fn format_source(source: &str, path: &str) -> Result<FormatResult, TycError>
     //   • Ensure the file ends with exactly one newline.
     //   • Expand tabs to 4 spaces.
     let (normalised, line_map) = normalise_whitespace_with_map(&marked);
+
+    // Higher-kinded parameters are erased even on otherwise plain class
+    // headers. Only protect lines where a marker actually disappeared,
+    // so e.g. a subscript `xs[_]` won't disable ruff for the whole file.
+    let mut hkt_headers = Vec::new();
+    if source.contains("[_]") {
+        for (i, (before, after)) in original_lines.iter().zip(marked.lines()).enumerate() {
+            if after.trim_start().starts_with("class ")
+                && before.matches("[_]").count() > after.matches("[_]").count()
+            {
+                hkt_headers.push(i);
+            }
+        }
+    }
 
     // Step 3b: (optional) pipe the pure-Python buffer through `ruff format`
     // when the binary is on $PATH AND the buffer contains nothing that the
@@ -141,6 +184,7 @@ pub fn format_source(source: &str, path: &str) -> Result<FormatResult, TycError>
         && prep.bodiless_def_lines.is_empty()
         && prep.optionals.is_empty()
         && prep.lazy_imports.is_empty()
+        && hkt_headers.is_empty()
         && !contains_typhon_only_tokens(&normalised);
     let mut ruff_ran = false;
     let after_ruff = match can_run_ruff.then(ruff_path).flatten() {
@@ -157,11 +201,11 @@ pub fn format_source(source: &str, path: &str) -> Result<FormatResult, TycError>
         None => normalised,
     };
 
-    // Step 4: post-process — restore let/mut keywords, `?` sugar, and lazy imports.
+    // Step 4: post-process — restore stripped keywords and `?` sugar.
     //
     // `normalise_whitespace` may shift line indices (3+ blank-line
     // collapse and PEP-8 blank-line insertion before top-level defs and
-    // classes). The stripped/optional/lazy_import line indices reference
+    // classes). The stripped keyword line indices reference
     // the *pre-normalisation* python_source, so translate them through
     // `line_map` before postprocess restores keywords. (B15 / R3.) If
     // ruff ran, line indices are guaranteed identical because the
@@ -172,23 +216,16 @@ pub fn format_source(source: &str, path: &str) -> Result<FormatResult, TycError>
     let translated_stripped: Vec<StrippedKeyword> = prep
         .stripped
         .iter()
+        // A directly formatted declaration already includes any `pub`.
+        .filter(|s| !direct.contains_key(&s.line_index))
         .map(|s| StrippedKeyword {
             line_index: translate(s.line_index),
             keyword: s.keyword,
         })
         .collect();
-    let translated_lazy: Vec<_> = prep
-        .lazy_imports
-        .iter()
-        .map(|li| tyc_syntax::preprocess::LazyImport {
-            line_index: translate(li.line_index),
-            alias: li.alias.clone(),
-            module: li.module.clone(),
-        })
-        .collect();
     // `?` sugar is restored from its marker character, not by column (the
     // optionals list is deliberately empty here — see step 2b).
-    let output = postprocess_full(&after_ruff, &translated_stripped, &[], &translated_lazy);
+    let output = postprocess_full(&after_ruff, &translated_stripped, &[], &[]);
     let output = output.replace(marker, "?");
 
     // Step 4b: repair the builtin-extend restoration.
@@ -226,16 +263,21 @@ pub fn format_source(source: &str, path: &str) -> Result<FormatResult, TycError>
     // exactly as the keyword restoration above does. This keeps the
     // body — which is plain Python and round-trips fine — formatted,
     // while the header survives byte-for-byte (modulo whitespace).
-    let original_lines: Vec<&str> = source.lines().collect();
     let output =
         restore_impl_extend_headers_verbatim(&output, &prep.stripped, &original_lines, &translate);
 
-    // Step 4d: undo the two lowerings `postprocess_full` does not reverse
+    // Step 4d: undo the lowerings `postprocess_full` does not reverse
     // (W7-12). A one-line `enum Small: A; B` came back as
     // `enum Small: A = enum.auto(); B = enum.auto()`, and a declaration-only
     // `def area(self) -> float` (an `interface` method) came back with the
     // `: ...` the preprocessor appended for the Python parser.
-    let output = restore_enum_one_liners(&output, &prep.stripped, &original_lines, &translate);
+    let output = restore_declarations(
+        &output,
+        &prep.stripped,
+        &hkt_headers,
+        &original_lines,
+        &translate,
+    );
     let output = strip_appended_ellipses(&output, &prep.bodiless_def_lines, &translate);
 
     // Step 5: self-check — refuse to hand back a different program.
@@ -468,8 +510,6 @@ fn restore_impl_extend_headers_verbatim(
     original_lines: &[&str],
     translate: &impl Fn(usize) -> usize,
 ) -> String {
-    use tyc_syntax::lexer::TyphonKeyword;
-
     // Collect (output_line_index -> tidied original header) for every
     // impl/extend header. Skip anything that doesn't resolve to a real
     // original line so a stale index can never panic or corrupt output.
@@ -538,33 +578,26 @@ fn edit_lines<T>(
     out
 }
 
-/// Put back the user's text for every one-line `enum NAME: A; B` header.
-/// The preprocessor turns each bare member on the header line into
-/// `A = enum.auto()`, and `postprocess_full` restores only the `enum`
-/// keyword. A member the user wrote as `A = enum.auto()` is
-/// indistinguishable from a generated one, so the original line (tidied
-/// like every other line) is spliced back rather than the members edited.
-fn restore_enum_one_liners(
+/// A generated `= enum.auto()` survives postprocessing on one-line enums
+/// and on bare members followed by a comment. Higher-kinded parameters
+/// also lose their `[_]` marker. Both changes pass the lowered AST check.
+fn restore_declarations(
     output: &str,
     stripped: &[StrippedKeyword],
+    hkt_headers: &[usize],
     original_lines: &[&str],
     translate: &impl Fn(usize) -> usize,
 ) -> String {
-    use tyc_syntax::lexer::TyphonKeyword;
-
-    let targets: std::collections::HashMap<usize, String> = stripped
+    let targets: std::collections::HashMap<usize, &str> = stripped
         .iter()
         .filter(|s| matches!(s.keyword, TyphonKeyword::Enum))
-        .filter_map(|s| {
-            let orig = original_lines.get(s.line_index)?;
-            orig.trim_start()
-                .starts_with("enum ")
-                .then(|| (translate(s.line_index), tidy_header_line(orig)))
-        })
+        .map(|s| s.line_index)
+        .chain(hkt_headers.iter().copied())
+        .filter_map(|i| original_lines.get(i).map(|&orig| (translate(i), orig)))
         .collect();
     edit_lines(output, &targets, |line, original| {
-        let rest = line.trim_start();
-        (rest.starts_with("enum ") && rest.contains("= enum.auto()")).then(|| original.clone())
+        (line.contains("= enum.auto()") || original.contains("[_]"))
+            .then(|| tidy_header_line(original))
     })
 }
 
@@ -2940,6 +2973,69 @@ def run() -> Result[int, str]:
         let src = "enum Small: A; B\n\n\nenum Mixed: X = enum.auto(); Y  # note\n\n\nprint(Small.A, Mixed.Y)\n";
         assert_eq!(fmt_without_ruff(src), src);
         assert_eq!(fmt_without_ruff(&fmt_without_ruff(src)), src);
+    }
+
+    #[test]
+    fn public_enums_and_commented_members_keep_their_spelling() {
+        let src = concat!(
+            "pub enum Sizes: S; M  # sizes\n",
+            "\n\n",
+            "enum Day:\n",
+            "    Monday  # first day\n",
+            "    Tuesday = enum.auto() # explicit\n",
+            "    Wednesday # middle\n",
+        );
+        assert_eq!(fmt_without_ruff(src), src);
+    }
+
+    #[test]
+    fn declarations_preserve_comments_and_lazy_import_forms() {
+        let src = concat!(
+            "lazy import json  # noqa\n",
+            "lazy import math as m # math\n",
+            "lazy import np=numpy # arrays\n",
+            "pub newtype Id=int # external ID\n",
+            "\n\n\n",
+            "pub * # re-export\n",
+            "pub * # another marker",
+        );
+        let expected = concat!(
+            "lazy import json # noqa\n",
+            "lazy import math as m # math\n",
+            "lazy import np = numpy # arrays\n",
+            "pub newtype Id = int # external ID\n",
+            "\n\n",
+            "pub * # re-export\n",
+            "pub * # another marker\n",
+        );
+        assert_eq!(fmt_without_ruff(src), expected);
+        assert_eq!(fmt_without_ruff(expected), expected);
+    }
+
+    #[test]
+    fn unsafe_boundary_keeps_its_explanation() {
+        let src = "def read() -> None:\n    unsafe: # untyped library\n        read_external()\n";
+        assert_eq!(fmt_without_ruff(src), src);
+    }
+
+    #[test]
+    fn higher_kinded_markers_survive_blank_line_insertion() {
+        let src = concat!(
+            "class Pair[F[_], A]:\n    value:F[A]\n",
+            "pub class! Both[F[_], G[_]](object):\n    pass\n",
+            "interface Functor[F[_]]:\n    def identity[A](self, a:F[A]) -> F[A]\n",
+        );
+        let out = fmt_without_ruff(src);
+        assert!(
+            out.contains("class Pair[F[_], A]:\n    value: F[A]\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n\n\npub class! Both[F[_], G[_]](object):"),
+            "{out}"
+        );
+        assert!(out.contains("\n\n\ninterface Functor[F[_]]:"), "{out}");
+        assert_eq!(fmt_without_ruff(&out), out);
     }
 
     #[test]

@@ -25,7 +25,11 @@ pub(super) fn callback_result(c: &mut Checker, callback: &Expr, params: Vec<Type
     }
 }
 
-pub(super) fn contract(c: &mut Checker, call: &ruff_python_ast::ExprCall) -> Option<Type> {
+pub(super) fn contract(
+    c: &mut Checker,
+    call: &ruff_python_ast::ExprCall,
+    expected: Option<&Type>,
+) -> Option<Type> {
     let Expr::Attribute(attr) = call.func.as_ref() else {
         return None;
     };
@@ -97,11 +101,21 @@ pub(super) fn contract(c: &mut Checker, call: &ruff_python_ast::ExprCall) -> Opt
             ));
         }
         c.inside_await += 1;
+        let mut unpacked_gather = false;
         let mut results: Vec<Type> = call
             .arguments
             .args
             .iter()
             .map(|arg| {
+                if name == "gather" {
+                    if let Expr::Starred(star) = arg {
+                        unpacked_gather = true;
+                        let tasks = infer_expr(c, &star.value);
+                        return iterable_element_type(&c.unwrap_alias(&tasks))
+                            .and_then(|task| unwrap_awaitable(&task, &c.classes))
+                            .unwrap_or(Type::Unknown);
+                    }
+                }
                 let ty = infer_expr(c, arg);
                 if spawn
                     && c.unsafe_depth == 0
@@ -172,10 +186,21 @@ pub(super) fn contract(c: &mut Checker, call: &ruff_python_ast::ExprCall) -> Opt
                 *result = Type::union_of(vec![result.clone(), Type::Class("Exception".into())]);
             }
         }
-        return Some(Type::Generic(
-            "Coroutine".into(),
-            vec![Type::Generic("tuple".into(), results)],
-        ));
+        // With an unpacked iterable the number of results is not the
+        // number of syntactic arguments. Model the returned list directly,
+        // keeping the per-position types for fixed calls used by gather:.
+        let output = if unpacked_gather {
+            let hint = container_expectation(c, expected, "list", 1);
+            let element = widen_fresh_element(
+                c,
+                Type::union_of(results),
+                hint.as_ref().and_then(|args| args.first()),
+            );
+            Type::Generic("list".into(), vec![element])
+        } else {
+            Type::Generic("tuple".into(), results)
+        };
+        return Some(Type::Generic("Coroutine".into(), vec![output]));
     }
     let recv = if matches!(&recv,Type::Generic(h,_) if matches!(h.as_str(),"Ok"|"Err"|"Result")) {
         infer_expr(c, &attr.value)

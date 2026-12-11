@@ -82,12 +82,10 @@ pub struct BuildArgs {
     #[arg(short = 'O', long = "optimise", visible_alias = "optimize")]
     pub optimise: bool,
 
-    /// Report diagnostics under this name instead of the file they came
-    /// from. `tyc run --compile <file>` stages the script into a temp
-    /// scaffold, so without it the user is pointed at
-    /// `/tmp/tyc-script-…/src/main.ty` rather than their own file.
+    /// Map staged paths relative to src/ back to the original script and
+    /// its imports for diagnostics and tracebacks.
     #[arg(skip)]
-    pub source_label: Option<String>,
+    pub source_label: Option<HashMap<PathBuf, PathBuf>>,
 }
 
 pub fn run(args: BuildArgs) -> Result<()> {
@@ -662,29 +660,33 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
     let project_shapes = std::sync::Arc::new(project_shapes);
 
     for (path, source) in &sources {
-        let file_diags = check_file_with_imports(
+        let mut file_diags = check_file_with_imports(
             &mut db,
             path.to_string_lossy().into_owned(),
             source.clone(),
             &project_shapes,
         );
-        all_phase1_diags.extend(file_diags);
-        all_phase1_diags.extend(crate::commands::check::check_source_hygiene(
+        file_diags.extend(crate::commands::check::check_source_hygiene(
             &path.to_string_lossy(),
             source,
         ));
-        all_phase1_diags.extend(crate::commands::check::check_target_syntax(
+        file_diags.extend(crate::commands::check::check_target_syntax(
             &path.to_string_lossy(),
             source,
             &config.python.target,
         ));
+        if let Some(label) = args
+            .source_label
+            .as_ref()
+            .and_then(|labels| labels.get(path.strip_prefix(&src_dir).ok()?))
+        {
+            file_diags.rename_source(&label.to_string_lossy());
+        }
+        all_phase1_diags.extend(file_diags);
     }
 
     // Apply strictness rules (e.g. promote unused-import warnings to errors).
-    let mut all_phase1_diags = apply_strictness(all_phase1_diags, &config);
-    if let Some(label) = &args.source_label {
-        all_phase1_diags.rename_source(label);
-    }
+    let all_phase1_diags = apply_strictness(all_phase1_diags, &config);
 
     // Emit warnings even when there are no errors so they are always visible.
     for warn in all_phase1_diags.warnings() {
@@ -763,6 +765,13 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         if !is_selected(path) {
             continue;
         }
+        // Diagnostics refer to the original file even after the type-check
+        // phase. Resolution and output paths still use the staged layout.
+        let source_path = args
+            .source_label
+            .as_ref()
+            .and_then(|labels| labels.get(path.strip_prefix(&src_dir).ok()?))
+            .unwrap_or(path);
         // Expand Typhon syntactic sugar in order:
         //   1. `gather:` blocks lower to `asyncio.TaskGroup` / `asyncio.gather`,
         //   2. `go f(x)` lowers to `typhon_runtime.tasks.spawn(...)`,
@@ -847,7 +856,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
                 for &line_idx in &prep.pub_star_lines {
                     let offset = line_offset(&expanded, line_idx);
                     let advice = TycError::pub_star_outside_init(
-                        path.to_string_lossy().into_owned(),
+                        source_path.to_string_lossy().into_owned(),
                         expanded.clone(),
                         offset,
                         5,
@@ -919,7 +928,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
                                 name.clone(),
                                 prev.clone(),
                                 sibling.clone(),
-                                path.to_string_lossy().into_owned(),
+                                source_path.to_string_lossy().into_owned(),
                                 expanded.clone(),
                                 marker_offset,
                                 5,
@@ -1036,14 +1045,14 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
 
         let module = tyc_syntax::parse_module(&prep.python_source)
             .map(|p| p.into_syntax())
-            .map_err(|e| miette!("parse error in '{}': {e}", path.display()))?;
+            .map_err(|e| miette!("parse error in '{}': {e}", source_path.display()))?;
 
         // Evaluate all `comptime` bindings and substitute their literals into
         // the AST before desugaring. `comptime def` functions registered by
         // the preprocessor are dispatchable from the binding RHSs.
         let (comptime_values, mut comptime_diags) = evaluate_comptime_in_source(
             &module,
-            &path.display().to_string(),
+            &source_path.display().to_string(),
             &prep.python_source,
             &prep.comptime_bindings,
             &prep.comptime_functions,
@@ -1066,7 +1075,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
 
         if comptime_diags.has_errors() {
             // Anchored in the preprocessed buffer; point them at the `.ty`.
-            let ty_name = path.display().to_string();
+            let ty_name = source_path.display().to_string();
             comptime_diags.remap_lines(&prep.python_source, &preprocessed_to_ty, &ty_name, source);
             for err in comptime_diags.errors() {
                 eprintln!("{:?}", miette::Report::new_boxed(Box::new(err.clone())));
@@ -1074,7 +1083,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             return Err(miette!(
                 "{} comptime error(s) in '{}'",
                 comptime_diags.error_count(),
-                path.display()
+                source_path.display()
             ));
         }
 
@@ -1096,7 +1105,8 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             config.strictness.auto_memoise.unwrap_or(false),
             &frozen_class_names,
         );
-        let purity_diags = purity_diagnostics(&purity_findings, &path.to_string_lossy(), source);
+        let purity_diags =
+            purity_diagnostics(&purity_findings, &source_path.to_string_lossy(), source);
         if purity_diags.has_errors() {
             for err in purity_diags.errors() {
                 eprintln!("{:?}", miette::Report::new_boxed(Box::new(err.clone())));
@@ -1104,7 +1114,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             return Err(miette!(
                 "{} purity error(s) in '{}'",
                 purity_diags.error_count(),
-                path.display()
+                source_path.display()
             ));
         }
         // An explicit `@memo` / `@pure(memo=True)` is honoured once nothing
@@ -1180,7 +1190,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
                     .max(1);
                 let advice = TycError::auto_gather_missed(
                     missed.missing_callee,
-                    path.to_string_lossy().into_owned(),
+                    source_path.to_string_lossy().into_owned(),
                     &prep.python_source,
                     offset,
                     length,
@@ -1233,7 +1243,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             // use, so the three surfaces never drift.
             for advice in tyc_analyse::gather_opportunity_diagnostics(
                 &module,
-                &path.to_string_lossy(),
+                &source_path.to_string_lossy(),
                 &prep.python_source,
             )
             .warnings()
@@ -1258,7 +1268,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             };
             for advice in tyc_analyse::perf_diagnostics(
                 &module,
-                &path.to_string_lossy(),
+                &source_path.to_string_lossy(),
                 &prep.python_source,
                 &perf_ctx,
             )
@@ -1279,7 +1289,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         if config.strictness.suggest_parallel && config.python.free_threaded {
             for advice in shared_mut_across_tasks_diagnostics(
                 &module,
-                &path.to_string_lossy(),
+                &source_path.to_string_lossy(),
                 &prep.python_source,
             )
             .warnings()
@@ -1293,7 +1303,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
                 .collect();
             for advice in parallel_opportunity_diagnostics(
                 &module,
-                &path.to_string_lossy(),
+                &source_path.to_string_lossy(),
                 &prep.python_source,
                 &pure_names,
                 config.strictness.parallel_min_size,
@@ -1664,20 +1674,18 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             .join(".sourcemaps")
             .join(rel)
             .with_extension("py.map");
-        // The remapper joins this with the source root, so the *absolute*
-        // form of a `source_label` (a script staged by `tyc run --compile
-        // <file>`) wins outright and the traceback names the user's own
-        // file rather than the scaffold's copy of it.
-        let source_rel = escape_json_path(&match &args.source_label {
-            Some(label) => std::path::Path::new(label)
+        // An absolute path overrides the temporary scaffold's source root.
+        let source_rel = escape_json_path(&match args
+            .source_label
+            .as_ref()
+            .and_then(|labels| labels.get(rel))
+        {
+            Some(label) => label
                 .canonicalize()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| label.clone()),
-            None => path
-                .strip_prefix(&src_dir)
-                .unwrap_or(path)
+                .unwrap_or_else(|_| label.clone())
                 .display()
                 .to_string(),
+            None => rel.display().to_string(),
         });
         let map_body = build_source_map_v2(
             &source_rel,
@@ -2739,7 +2747,7 @@ fn replace_line(source: &str, line_idx: usize, replacement: &str) -> String {
 /// statement list (recursing into every nested body). Only the single-dot
 /// form with a named module is touched: `from . import x` and any deeper
 /// `..` form addresses a package this layout does not have.
-fn flatten_root_relative_imports(body: &mut [ruff_python_ast::Stmt]) {
+pub(super) fn flatten_root_relative_imports(body: &mut [ruff_python_ast::Stmt]) {
     use ruff_python_ast::Stmt;
     for stmt in body.iter_mut() {
         match stmt {

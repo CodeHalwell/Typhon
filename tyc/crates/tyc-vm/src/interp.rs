@@ -2068,7 +2068,12 @@ impl Interpreter {
         for stmt in &c.body {
             match stmt {
                 Stmt::FunctionDef(f) => {
-                    let func = self.build_function(f, &body_env)?;
+                    let mut func = self.build_function(f, &body_env)?;
+                    // Store this on the function so inherited calls bind the
+                    // class it was read through, just like @classmethod.
+                    if !func.is_static && tyc_syntax::is_implicit_classmethod(f.name.as_str()) {
+                        func.is_classmethod = true;
+                    }
                     // `@prop.setter` / `@prop.deleter` register the decorated
                     // function as the property's setter/deleter (under a
                     // sentinel class-attr key) rather than overriding the
@@ -4207,74 +4212,7 @@ impl Interpreter {
                                 if let (true, Value::Str(sv)) = (lone, &v) {
                                     lone_str = Some(sv.clone());
                                 }
-                                // PEP 501 self-documenting `=` debug
-                                // specifier: `f"{val=}"` emits the verbatim
-                                // source text (the expression, `=`, and any
-                                // surrounding whitespace, stored on
-                                // `debug_text`) before the value. With no
-                                // explicit conversion or format spec the
-                                // value renders via `repr`, matching CPython.
-                                let has_debug = interp.debug_text.is_some();
-                                if let Some(dt) = &interp.debug_text {
-                                    out.push_str(dt.as_str());
-                                }
-                                let s = match interp.conversion {
-                                    ast::ConversionFlag::Repr => self.repr_of(&v)?,
-                                    ast::ConversionFlag::Ascii => {
-                                        crate::builtins::ascii_repr(&self.repr_of(&v)?)
-                                    }
-                                    ast::ConversionFlag::Str => self.str_of(&v)?,
-                                    ast::ConversionFlag::None => {
-                                        if has_debug && interp.format_spec.is_none() {
-                                            self.repr_of(&v)?
-                                        } else if interp.format_spec.is_some() {
-                                            self.format_default(&v, "x")?
-                                        } else {
-                                            self.str_of(&v)?
-                                        }
-                                    }
-                                };
-                                // Format spec. A user instance defining
-                                // `__format__(self, spec)` controls its own
-                                // formatting (`f"{temp:F}"`); otherwise fall
-                                // back to the builtin width/precision engine.
-                                // An explicit conversion (`!r`/`!s`/`!a`) wins:
-                                // CPython converts to the string `s` first and
-                                // formats *that*, so `__format__` must not run.
-                                let has_conversion =
-                                    !matches!(interp.conversion, ast::ConversionFlag::None);
-                                if let Some(spec) = &interp.format_spec {
-                                    let spec_str = self.format_spec_text(spec, env)?;
-                                    let user_formatted = if has_conversion {
-                                        None
-                                    } else {
-                                        self.try_user_format(&v, &spec_str)?
-                                    };
-                                    if let Some(formatted) = user_formatted {
-                                        out.push_str(&formatted);
-                                    } else if has_conversion {
-                                        // `f"{True!s:<8}"` formats the string
-                                        // the conversion produced.
-                                        let converted = Value::Str(Rc::new(s.clone()));
-                                        out.push_str(&format_with_spec(&converted, &s, &spec_str)?);
-                                    } else {
-                                        out.push_str(&format_with_spec(&v, &s, &spec_str)?);
-                                    }
-                                } else {
-                                    // No format spec. `f"{obj}"` (no
-                                    // conversion, no debug `=`) calls
-                                    // `obj.__format__("")` in CPython — try
-                                    // that before falling back to `s` (str).
-                                    let user_formatted = if has_conversion || has_debug {
-                                        None
-                                    } else {
-                                        self.try_user_format(&v, "")?
-                                    };
-                                    match user_formatted {
-                                        Some(formatted) => out.push_str(&formatted),
-                                        None => out.push_str(&s),
-                                    }
-                                }
+                                self.write_interpolation(interp, &v, env, &mut out)?;
                             }
                         }
                     }
@@ -4336,6 +4274,57 @@ impl Interpreter {
         Ok(None)
     }
 
+    /// Nested replacement fields have the same conversion, debug text,
+    /// and formatting rules as top-level fields, e.g. `f"{7:{3:02}}"`.
+    fn write_interpolation(
+        &mut self,
+        field: &ast::InterpolatedElement,
+        value: &Value,
+        env: &EnvRef,
+        out: &mut String,
+    ) -> Result<(), Unwind> {
+        if let Some(debug) = &field.debug_text {
+            out.push_str(debug.as_str());
+        }
+        // An explicit conversion formats the resulting string. A bare
+        // debug field (no conversion or spec) implies repr.
+        let converted = match field.conversion {
+            ast::ConversionFlag::Repr => Some(self.repr_of(value)?),
+            ast::ConversionFlag::Ascii => Some(crate::builtins::ascii_repr(&self.repr_of(value)?)),
+            ast::ConversionFlag::Str => Some(self.str_of(value)?),
+            ast::ConversionFlag::None
+                if field.debug_text.is_some() && field.format_spec.is_none() =>
+            {
+                Some(self.repr_of(value)?)
+            }
+            ast::ConversionFlag::None => None,
+        };
+        let spec = match &field.format_spec {
+            Some(spec) => self.format_spec_text(spec, env)?,
+            None => String::new(),
+        };
+        if let Some(text) = converted {
+            if spec.is_empty() {
+                out.push_str(&text);
+            } else {
+                let text = Rc::new(text);
+                out.push_str(&format_with_spec(&Value::Str(text.clone()), &text, &spec)?);
+            }
+        } else if let Some(formatted) = self.try_user_format(value, &spec)? {
+            // A custom __format__ runs even for an empty spec and should
+            // never invoke __str__ as a side effect of preparing a fallback.
+            out.push_str(&formatted);
+        } else {
+            let default = self.format_default(value, &spec)?;
+            if spec.is_empty() {
+                out.push_str(&default);
+            } else {
+                out.push_str(&format_with_spec(value, &default, &spec)?);
+            }
+        }
+        Ok(())
+    }
+
     fn format_spec_text(
         &mut self,
         spec: &ast::InterpolatedStringFormatSpec,
@@ -4347,7 +4336,7 @@ impl Interpreter {
                 InterpolatedStringElement::Literal(lit) => out.push_str(&lit.value),
                 InterpolatedStringElement::Interpolation(interp) => {
                     let v = self.eval_expr(&interp.expression, env)?;
-                    out.push_str(&v.py_str());
+                    self.write_interpolation(interp, &v, env, &mut out)?;
                 }
             }
         }
@@ -4855,9 +4844,8 @@ impl Interpreter {
         })
     }
 
-    /// Total ordering honouring a user `__lt__` / `__eq__` on instances (used
-    /// by `list.sort` / `sorted` / `min` / `max` so custom comparison dunders
-    /// take effect).
+    /// Total ordering honouring a user `__lt__` / `__eq__` on instances
+    /// for the heapq helpers. Use `cmp_op` for individual comparisons.
     pub fn value_cmp(&mut self, a: &Value, b: &Value) -> Result<std::cmp::Ordering, Unwind> {
         use std::cmp::Ordering;
         if matches!(a, Value::Instance(_)) || matches!(b, Value::Instance(_)) {
@@ -9340,13 +9328,13 @@ impl Interpreter {
                             move |i, _a| iter_reduce(i, &target),
                         ))))
                     }
-                    ("__setstate__", _) if iter_is_positioned(value) => {
+                    ("__setstate__", _) if iter_has_setstate(value) => {
                         let target = value.clone();
                         Ok(Value::Native(Rc::new(NativeFn::new(
                             "__setstate__",
-                            move |_i, args| {
+                            move |i, args| {
                                 let state = args.into_iter().next().unwrap_or(Value::None);
-                                iter_setstate(&target, &state)
+                                iter_setstate(i, &target, &state)
                             },
                         ))))
                     }
@@ -10113,7 +10101,7 @@ impl Interpreter {
         // handles we need and drop the borrow *before* recursing.
         enum Recurse {
             Enumerate(Rc<RefCell<IterState>>),
-            Zip(Vec<Rc<RefCell<IterState>>>),
+            Zip(Vec<Rc<RefCell<IterState>>>, bool),
             Map(Value, Rc<RefCell<IterState>>, bool),
             Filter(Value, Rc<RefCell<IterState>>),
             Generator(Rc<RefCell<GeneratorState>>),
@@ -10289,7 +10277,7 @@ impl Interpreter {
                     };
                 }
                 IterState::Enumerate { inner, .. } => Recurse::Enumerate(inner.clone()),
-                IterState::Zip { inners } => Recurse::Zip(inners.clone()),
+                IterState::Zip { inners, strict } => Recurse::Zip(inners.clone(), *strict),
                 IterState::Map { func, inner, star } => {
                     Recurse::Map(func.clone(), inner.clone(), *star)
                 }
@@ -10336,7 +10324,7 @@ impl Interpreter {
                 }
                 None => Ok(None),
             },
-            Recurse::Zip(inners) => {
+            Recurse::Zip(inners, strict) => {
                 // `zip()` with no iterables is exhausted immediately in CPython.
                 // Without this guard the loop below is vacuously satisfied and
                 // yields `()` forever — `list(zip())` then grows until the
@@ -10345,10 +10333,33 @@ impl Interpreter {
                     return Ok(None);
                 }
                 let mut out = Vec::with_capacity(inners.len());
-                for i in &inners {
-                    match self.iter_next(&Value::Iter(i.clone()))? {
+                // Strict zip checks lengths one row at a time. If the first
+                // column ends, probe the rest only until an extra item turns
+                // up. Later columns ending early need no further probes.
+                let mismatch = |index: usize, relation: &str| {
+                    let others = if index == 1 {
+                        " 1".to_owned()
+                    } else {
+                        format!("s 1-{index}")
+                    };
+                    value_error(format!(
+                        "zip() argument {} is {relation} than argument{others}",
+                        index + 1
+                    ))
+                };
+                for (index, inner) in inners.iter().enumerate() {
+                    match self.iter_next(&Value::Iter(inner.clone()))? {
                         Some(v) => out.push(v),
-                        None => return Ok(None),
+                        None if !strict => return Ok(None),
+                        None if index != 0 => return Err(mismatch(index, "shorter")),
+                        None => {
+                            for (index, other) in inners.iter().enumerate().skip(1) {
+                                if self.iter_next(&Value::Iter(other.clone()))?.is_some() {
+                                    return Err(mismatch(index, "longer"));
+                                }
+                            }
+                            return Ok(None);
+                        }
                     }
                 }
                 Ok(Some(Value::Tuple(Rc::new(out))))
@@ -13944,14 +13955,14 @@ fn iter_reduce(interp: &mut Interpreter, target: &Value) -> Result<Value, Unwind
             "enumerate",
             vec![Value::Iter(inner.clone()), Value::Int(VmInt::from(*index))],
         ),
-        IterState::Zip { inners } => {
+        IterState::Zip { inners, .. } => {
             Plan::Wrap("zip", inners.iter().cloned().map(Value::Iter).collect())
         }
         IterState::Map { func, inner, star } => {
             let mut args = vec![func.clone()];
             if *star {
                 match &*inner.borrow() {
-                    IterState::Zip { inners } => {
+                    IterState::Zip { inners, .. } => {
                         args.extend(inners.iter().cloned().map(Value::Iter));
                     }
                     _ => args.push(Value::Iter(inner.clone())),
@@ -14038,7 +14049,13 @@ fn iter_reduce(interp: &mut Interpreter, target: &Value) -> Result<Value, Unwind
                 Value::Tuple(Rc::new(vec![Value::List(Rc::new(RefCell::new(rest)))])),
             ]
         }
-        Plan::Wrap(ctor, args) => vec![builtin(interp, ctor)?, Value::Tuple(Rc::new(args))],
+        Plan::Wrap(ctor, args) => {
+            let mut parts = vec![builtin(interp, ctor)?, Value::Tuple(Rc::new(args))];
+            if matches!(&*it.borrow(), IterState::Zip { strict: true, .. }) {
+                parts.push(Value::Bool(true));
+            }
+            parts
+        }
         Plan::Refuse(kind) => {
             return Err(type_error(format!("cannot pickle '{kind}' object")));
         }
@@ -14046,9 +14063,8 @@ fn iter_reduce(interp: &mut Interpreter, target: &Value) -> Result<Value, Unwind
     Ok(Value::Tuple(Rc::new(parts)))
 }
 
-/// The iterators CPython gives a `__setstate__`: the ones that resume at an
-/// index into a sequence. Dict, set and generator iterators have none.
-fn iter_is_positioned(target: &Value) -> bool {
+/// Sequence iterators restore their position and zip restores its strict flag.
+fn iter_has_setstate(target: &Value) -> bool {
     let Value::Iter(it) = target else {
         return false;
     };
@@ -14059,15 +14075,21 @@ fn iter_is_positioned(target: &Value) -> bool {
             | IterState::Str { .. }
             | IterState::SeqIter { .. }
             | IterState::ListRev { .. }
+            | IterState::Zip { .. }
     )
 }
 
-/// `it.__setstate__(index)` for a positioned builtin iterator, clamped
-/// as CPython clamps it.
-fn iter_setstate(target: &Value, state: &Value) -> Result<Value, Unwind> {
+fn iter_setstate(interp: &mut Interpreter, target: &Value, state: &Value) -> Result<Value, Unwind> {
     let Value::Iter(it) = target else {
         return Ok(Value::None);
     };
+    if matches!(&*it.borrow(), IterState::Zip { .. }) {
+        let flag = interp.is_truthy(state)?;
+        if let IterState::Zip { strict, .. } = &mut *it.borrow_mut() {
+            *strict = flag;
+        }
+        return Ok(Value::None);
+    }
     let Value::Int(i) = state else {
         return Err(type_error("an integer is required"));
     };

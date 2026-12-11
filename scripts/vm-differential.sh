@@ -39,8 +39,8 @@
 # (an environment fact), while `vacuous-runtime` means the program
 # type-checked, built, and then crashed *the same way* on both surfaces —
 # the VM is a faithful drop-in there and the accepted program is the problem.
-# Every current `vacuous-runtime` unit is a reproduction of a limitation
-# already listed in docs/beta-readiness-review-2026-09-01.md.
+# The stdlib-only valid corpus must actually run. Matching failures,
+# even after partial output, and incomparable units fail that gate.
 #
 # Everything is network-free (TYC_NO_SYNC / TYC_NO_INTROSPECT) and needs only
 # bash, coreutils, a release `tyc`, and python3.13.
@@ -662,6 +662,20 @@ N_FIXED=$(wc -l < "$FIXED" | tr -d ' ')
 N_UNVER=$(wc -l < "$UNVERIFIABLE" | tr -d ' ')
 
 status="$DECL_STATUS"
+
+# A matching failure is useful information for a stress probe but never a
+# successful run of a known-good library. Leave actual disagreements to
+# the divergence baseline below.
+if [ "$SCOPE" = "valid" ]; then
+    INVALID="$SCRATCH/invalid-runs.tsv"
+    awk -F'\t' '$1 != "diverge" && ($1 != "ok" || $3 != "exit=0")' "$RESULTS" > "$INVALID"
+    if [ -s "$INVALID" ]; then
+        status=1
+        echo "FAIL: valid programs must run successfully on both sides:"
+        sed 's/^/  ! /' "$INVALID"
+        echo
+    fi
+fi
 
 # An emitted `.py` CPython cannot compile is an EMITTER bug, and is never
 # baselined: the whole contract is that every `.ty` emits valid Python.

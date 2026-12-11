@@ -45,9 +45,8 @@ const DEFAULT_PYTHON: &str = "python3";
 /// Arguments for `tyc run`.
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Project directory, or a single `.ty` source file when using the VM
-    /// (the default). For `--compile` mode this is always the project
-    /// directory.
+    /// Project directory or a single .ty script. Compiled scripts use a
+    /// temporary project containing their local Typhon imports.
     #[arg(value_name = "PATH", default_value = ".")]
     pub path: PathBuf,
 
@@ -93,7 +92,8 @@ pub struct RunArgs {
     /// `ModuleNotFoundError` when the program imports a module the VM does
     /// not model, instead of transparently building and running it under
     /// CPython. Use this to keep a run hermetic, or to find out whether the
-    /// VM covers a program's imports.
+    /// VM covers a program's imports. The VM's model shim does not perform
+    /// Pydantic validation.
     #[arg(long, conflicts_with = "compile")]
     pub no_fallback: bool,
 
@@ -115,7 +115,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     // this shape outright; the scaffold makes it just work.
     let mut _scaffold_guard: Option<TempDir> = None;
     let mut scaffold_no_sync = false;
-    let mut source_label: Option<String> = None;
+    let mut source_label = None;
     if args.path.is_file() {
         if args.no_build {
             return Err(miette!(
@@ -132,27 +132,42 @@ pub fn run(args: RunArgs) -> Result<()> {
             .prefix("tyc-script-")
             .tempdir()
             .map_err(|e| miette!("cannot create temp scaffold: {e}"))?;
-        std::fs::create_dir_all(scaffold.path().join("src"))
+        let src = scaffold.path().join("src");
+        std::fs::create_dir_all(&src)
             .map_err(|e| miette!("cannot create temp scaffold src/: {e}"))?;
-        std::fs::copy(&src_file, scaffold.path().join("src").join("main.ty"))
+        let mut labels = std::collections::HashMap::new();
+        let dir = src_file.parent().expect("a canonical file has a parent");
+        for sibling in script_imports(&src_file)? {
+            let rel = sibling.strip_prefix(dir).map_err(|_| {
+                miette!(
+                    "cannot stage '{}' outside the script directory",
+                    sibling.display()
+                )
+            })?;
+            let target = src.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| miette!("cannot create '{}': {e}", parent.display()))?;
+            }
+            std::fs::copy(&sibling, target)
+                .map_err(|e| miette!("cannot stage '{}': {e}", sibling.display()))?;
+            labels.insert(rel.to_path_buf(), sibling);
+        }
+        // A script may itself import main.ty. Pick a free entry name after
+        // copying the imports, otherwise one file silently replaces the other.
+        let mut entry = PathBuf::from("main.ty");
+        let mut n = 0;
+        while src.join(&entry).exists() {
+            n += 1;
+            entry = PathBuf::from(format!("_tyc_script_{n}.ty"));
+        }
+        if args.entry == std::path::Path::new("main.py") {
+            args.entry = entry.with_extension("py");
+        }
+        std::fs::copy(&src_file, src.join(&entry))
             .map_err(|e| miette!("cannot stage '{}': {}", src_file.display(), e))?;
-        // The modules the script imports from beside itself come too — the
-        // VM loads them on demand, so a compiled run that omitted them would
-        // fail on an import the VM resolves.
-        for sibling in sibling_modules(&src_file) {
-            let Some(name) = sibling.file_name() else {
-                continue;
-            };
-            std::fs::copy(&sibling, scaffold.path().join("src").join(name))
-                .map_err(|e| miette!("cannot stage '{}': {}", sibling.display(), e))?;
-        }
-        // An adjacent package comes too, shape intact.
-        for package in sibling_packages(&src_file) {
-            let Some(name) = package.file_name() else {
-                continue;
-            };
-            stage_package(&package, &scaffold.path().join("src").join(name))?;
-        }
+        labels.insert(entry, args.path.clone());
+        source_label = Some(labels);
         let name = src_file
             .file_stem()
             .and_then(|n| n.to_str())
@@ -169,9 +184,6 @@ pub fn run(args: RunArgs) -> Result<()> {
             ),
         )
         .map_err(|e| miette!("cannot write temp typhon.toml: {e}"))?;
-        // Diagnostics from the build must name the file the user ran, not
-        // the staged copy inside the scaffold.
-        source_label = Some(args.path.display().to_string());
         args.path = scaffold.path().to_path_buf();
         args.temp = true;
         scaffold_no_sync = true;
@@ -242,11 +254,11 @@ pub fn run(args: RunArgs) -> Result<()> {
             },
             no_format: false,
             check: false,
-            // Single-file scaffolds have no dependencies — skip `uv sync`.
+            // A standalone script uses the selected interpreter's packages.
             no_sync: scaffold_no_sync,
             with_ty: false,
             optimise: false,
-            source_label: source_label.clone(),
+            source_label,
         })?;
     }
 
@@ -460,10 +472,15 @@ fn run_vm(args: RunArgs) -> Result<()> {
                 .push("`[optimise] lazy-imports = \"all\"`".to_owned());
         }
         if let Some(missing) = missing {
+            let hint = if missing.iter().any(|m| m == PYDANTIC_VALIDATION) {
+                "The VM alone does not validate model inputs."
+            } else {
+                "Pass `--no-fallback` to require the VM."
+            };
             eprintln!(
                 "note: `{}` {} not modelled by the in-process VM — running via \
                  `--compile` (build + CPython) so the program behaves as it \
-                 does after `tyc build`. Pass `--no-fallback` to require the VM.",
+                 does after `tyc build`. {hint}",
                 missing.join("`, `"),
                 if missing.len() == 1 { "is" } else { "are" },
             );
@@ -483,6 +500,8 @@ fn run_vm(args: RunArgs) -> Result<()> {
     let code = tyc_vm::run_file(&entry, &args.script_args).map_err(|e| miette!("{e}"))?;
     std::process::exit(code);
 }
+
+const PYDANTIC_VALIDATION: &str = "Pydantic model validation";
 
 /// Modules the program imports, and `module.attr` names it reads, that the
 /// VM cannot serve — or `None` when every import is either VM-modelled or a
@@ -505,30 +524,23 @@ fn unmodelled_references(path: &std::path::Path, entry: &std::path::Path) -> Opt
             files.push(p);
         }
     }
-    // A bare file outside a project has only itself in scope, but the VM
-    // still loads `.ty` modules sitting beside it. Without them here, a
-    // `from helper import …` looked like an unmodelled external module and
-    // sent a perfectly runnable program down the compiled path — which then
-    // failed, since the scaffold stages only the entry.
-    for sibling in sibling_modules(entry) {
-        if !files.contains(&sibling) {
-            files.push(sibling);
-        }
-    }
-    // A sibling `.ty` is a module of this project, not an external import.
-    let project_roots: std::collections::HashSet<String> = files
+    // Keep submodules out of the set of top-level module names.
+    let mut project_roots: std::collections::HashSet<String> = files
         .iter()
         .filter_map(|f| f.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
         .collect();
-    // An adjacent *package* is local too, but the VM will load every module
-    // in it — so its files are scanned as well. They are added after
-    // `project_roots` is computed, so a submodule's name does not start
-    // standing in for a top-level import.
-    for package in sibling_packages(entry) {
-        for file in crate::commands::util::collect_ty_files(&package).unwrap_or_default() {
-            if !files.contains(&file) {
-                files.push(file);
+    let imports = match script_imports(entry) {
+        Ok(files) => files,
+        Err(e) => return Some(vec![e.to_string()]),
+    };
+    for file in imports {
+        if file.parent() == entry.parent() {
+            if let Some(stem) = file.file_stem().and_then(|s| s.to_str()) {
+                project_roots.insert(stem.to_owned());
             }
+        }
+        if !files.contains(&file) {
+            files.push(file);
         }
     }
     let mut missing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -573,6 +585,12 @@ fn unmodelled_references(path: &std::path::Path, entry: &std::path::Path) -> Opt
             missing.insert("open() without `encoding=` on a non-UTF-8 locale".into());
         }
         for root in tyc_resolve::collect_imported_roots(&module) {
+            // This also catches aliased imports of BaseModel. Implicit
+            // Pydantic imports from `model` are detected in AttributeScan.
+            if root == "pydantic" && !project_roots.contains(&root) {
+                missing.insert(PYDANTIC_VALIDATION.to_owned());
+                continue;
+            }
             if root == "re" {
                 missing.insert("re (Python regular-expression semantics)".into());
                 continue;
@@ -597,33 +615,42 @@ fn unmodelled_references(path: &std::path::Path, entry: &std::path::Path) -> Opt
     }
 }
 
-/// The `.ty` files beside `entry` that the program reaches by import,
-/// transitively — the modules the VM would load on demand.
-///
-/// Only plain siblings resolve here (`from helper import x` →
-/// `<entry dir>/helper.ty`); a package directory is recognised separately by
-/// its `__init__.ty`, and a project invocation has already widened to the
-/// whole `src` tree.
-fn sibling_modules(entry: &std::path::Path) -> Vec<PathBuf> {
+/// Local sources needed by a standalone script, shared by fallback detection
+/// and staging. A package can import another top-level module or package.
+/// Visit each root once, even when imports form a cycle.
+fn script_imports(entry: &std::path::Path) -> Result<Vec<PathBuf>> {
     let Some(dir) = entry.parent() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-    let mut queue: Vec<PathBuf> = vec![entry.to_path_buf()];
+    let mut roots = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    let mut queue = vec![entry.to_path_buf()];
     while let Some(file) = queue.pop() {
-        for root in imported_roots(&file).unwrap_or_default() {
-            let candidate = dir.join(format!("{root}.ty"));
-            if candidate.is_file() && seen.insert(candidate.clone()) {
-                queue.push(candidate);
+        let Some(mut module) = parse_for_scan(&file) else {
+            continue;
+        };
+        // Stage the same flat-root siblings that build will import by
+        // absolute name. Inside packages, a relative name stays local.
+        if file.parent() == Some(dir) {
+            super::build::flatten_root_relative_imports(&mut module.body);
+        }
+        for root in tyc_resolve::collect_imported_roots(&module) {
+            if !roots.insert(root.clone()) {
+                continue;
             }
+            let start = files.len();
+            let module = dir.join(format!("{root}.ty"));
+            if module.is_file() {
+                files.push(module);
+            }
+            let package = dir.join(root);
+            if package.join("__init__.ty").is_file() {
+                files.extend(crate::commands::util::collect_ty_files(&package)?);
+            }
+            queue.extend(files[start..].iter().filter(|p| *p != entry).cloned());
         }
     }
-    seen.into_iter().collect()
-}
-
-/// The import roots `file` names, or `None` when it cannot be read or parsed.
-fn imported_roots(file: &std::path::Path) -> Option<std::collections::BTreeSet<String>> {
-    parse_for_scan(file).map(|module| tyc_resolve::collect_imported_roots(&module))
+    Ok(files)
 }
 
 /// `file` parsed for the pre-run scans, or `None` when it cannot be read or
@@ -1238,6 +1265,11 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for AttributeScan {
             Stmt::ClassDef(c) => {
                 self.shadowed.insert(c.name.as_str().to_owned());
                 self.program_bound.insert(c.name.as_str().to_owned());
+                // Direct construction validates too. Waiting for a call to
+                // model_validate would miss constructors and imported aliases.
+                if tyc_desugar::class_inherits_basemodel(c) {
+                    self.class_features.insert(PYDANTIC_VALIDATION.to_owned());
+                }
                 // The VM honours only `ABCMeta` (and the default `type`); any
                 // other metaclass's `__call__` / `__new__` is never consulted.
                 // A program-defined class spelt `ABCMeta` is checked once
@@ -1430,63 +1462,6 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for AttributeScan {
     }
 }
 
-/// Package directories beside `entry` that the program reaches by import — a
-/// `<root>/__init__.ty` next to it, or next to one of its siblings.
-///
-/// The VM loads these on demand exactly as it loads a plain sibling, so the
-/// unmodelled-import scan has to look inside them (a package importing
-/// `sqlite3` must send the program down the compiled path, not into a VM
-/// that dies on it) and the scaffold has to stage them.
-fn sibling_packages(entry: &std::path::Path) -> Vec<PathBuf> {
-    let Some(dir) = entry.parent() else {
-        return Vec::new();
-    };
-    let mut sources: Vec<PathBuf> = vec![entry.to_path_buf()];
-    sources.extend(sibling_modules(entry));
-    let mut packages: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-    for file in sources {
-        for root in imported_roots(&file).unwrap_or_default() {
-            let candidate = dir.join(&root);
-            if candidate.join("__init__.ty").is_file() {
-                packages.insert(candidate);
-            }
-        }
-    }
-    packages.into_iter().collect()
-}
-
-/// Copy a package's `.ty` sources into the temp scaffold, preserving shape.
-fn stage_package(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(to).map_err(|e| miette!("cannot create '{}': {e}", to.display()))?;
-    let entries =
-        std::fs::read_dir(from).map_err(|e| miette!("cannot read '{}': {e}", from.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let target = to.join(entry.file_name());
-        if path.is_dir() {
-            stage_package(&path, &target)?;
-        } else if path.extension().is_some_and(|e| e == "ty") {
-            std::fs::copy(&path, &target)
-                .map_err(|e| miette!("cannot stage '{}': {e}", path.display()))?;
-        }
-    }
-    Ok(())
-}
-
-/// Decide which path(s) the pre-run `tyc check` should cover.
-///
-/// The VM loads sibling modules from the project source root, so the
-/// gating check must resolve the *same* module graph the VM will execute.
-/// Checking the entry file in isolation made every `from sibling import …`
-/// trip `tyc::unknown_module`, and the unresolved imports cascaded into
-/// false errors that blocked execution (e.g. an exhaustive `match` over an
-/// imported sealed union degrading to `tyc::missing_return`) — even when
-/// `tyc check src/` was green.
-///
-/// When the entry lives inside the configured `[project] src` tree we check
-/// that whole tree (matching `tyc check src/`). For a bare single-file
-/// invocation with no surrounding project — or an entry outside the src
-/// tree — we keep checking just the entry file.
 /// The `[python] target` of the project `entry` belongs to, if any.
 fn vm_python_target(entry: &std::path::Path) -> Option<(u8, u8)> {
     let dir = entry.canonicalize().ok()?.parent()?.to_path_buf();
@@ -1517,6 +1492,20 @@ pub(crate) fn apply_runtime_env(cmd: &mut Command, project_root: &std::path::Pat
     }
 }
 
+/// Decide which path(s) the pre-run `tyc check` should cover.
+///
+/// The VM loads sibling modules from the project source root, so the
+/// gating check must resolve the *same* module graph the VM will execute.
+/// Checking the entry file in isolation made every `from sibling import …`
+/// trip `tyc::unknown_module`, and the unresolved imports cascaded into
+/// false errors that blocked execution (e.g. an exhaustive `match` over an
+/// imported sealed union degrading to `tyc::missing_return`) — even when
+/// `tyc check src/` was green.
+///
+/// When the entry lives inside the configured `[project] src` tree we check
+/// that whole tree (matching `tyc check src/`). For a bare single-file
+/// invocation with no surrounding project — or an entry outside the src
+/// tree — we keep checking just the entry file.
 fn vm_check_scope(path: &std::path::Path, entry: &std::path::Path) -> Vec<PathBuf> {
     let probe = if path.is_dir() {
         path.canonicalize().ok()
@@ -1629,6 +1618,28 @@ mod tests {
         let entry = dir.path().join("probe.ty");
         std::fs::write(&entry, source).unwrap();
         unmodelled_references(&entry, &entry)
+    }
+
+    #[test]
+    fn model_declarations_and_aliased_imports_require_pydantic_validation() {
+        for source in [
+            "model User:\n    age: int\n",
+            "pub model User:\n    age: int\n",
+            "class User(BaseModel):\n    age: int\n",
+            "from pydantic import BaseModel as Base\nclass User(Base):\n    age: int\n",
+            "import pydantic as pd\nclass User(pd.BaseModel):\n    age: int\n",
+        ] {
+            let reasons = scan_source(source).unwrap_or_default();
+            assert!(
+                reasons.iter().any(|r| r == PYDANTIC_VALIDATION),
+                "{source} {reasons:?}"
+            );
+        }
+        assert_eq!(
+            scan_source("# model User:\nprint('class User(BaseModel):')\n"),
+            None
+        );
+        assert_eq!(scan_source("class User:\n    age: int\n"), None);
     }
 
     #[test]

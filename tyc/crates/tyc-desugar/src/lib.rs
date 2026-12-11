@@ -24,7 +24,7 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::{
     self as ast, Alias, Arguments, AtomicNodeIndex, Decorator, ExceptHandler, Expr, ExprAttribute,
     ExprBooleanLiteral, ExprCall, ExprContext, ExprName, ExprStringLiteral, Identifier, Keyword,
-    ModModule, Parameter, ParameterWithDefault, Parameters, Pattern, Stmt, StmtAssign, StmtImport,
+    ModModule, Parameter, ParameterWithDefault, Parameters, Stmt, StmtAssign, StmtImport,
     StmtImportFrom, StringLiteral, StringLiteralFlags, StringLiteralValue,
 };
 use ruff_text_size::TextRange;
@@ -168,41 +168,23 @@ pub fn desugar_module_with(module: &ModModule, options: DesugarOptions) -> Desug
     // exceptions are reported against `.ty` source automatically. Done before
     // the runtime-need detection below so the injected import flags the
     // typhon_runtime package for emission.
-    let injected_traceback =
-        options.traceback_remap && inject_traceback_install(&mut desugared_mod.body);
+    if options.traceback_remap {
+        inject_traceback_install(&mut desugared_mod.body);
+    }
 
-    let has_result_usage = stmts_use_result_names(&module.body);
-    let has_any_runtime_import = has_any_typhon_runtime_import(&module.body);
-    let import_covers_all = typhon_runtime_import_covers_all(&module.body);
-    // Detect `typhon_runtime.tasks.spawn(...)` (lowered `go`) and
-    // `typhon_runtime.lazy.lazy_import(...)` / `typhon_runtime.lazy.lazy_val(...)`
-    // (lowered `lazy import` / `lazy val`) calls so we know to import
-    // the runtime as a module and emit the helper file.
-    let has_runtime_qualified = expr_tree_uses_runtime_attribute(&desugared_mod.body);
-    // The build must write `typhon_runtime.py` whenever the emitted
-    // module will reference it — either because we detected an Ok/
-    // Err/Result name, because the user explicitly imported it, or
-    // because a `go`/`lazy` lowering produced a qualified reference.
-    // Freeze references will need the runtime helper too — set the
-    // flag here so `tyc build` emits the typhon_runtime/ package even
-    // when no other runtime feature is used.
-    let needs_freeze_runtime = stmts_use_freeze_call(&desugared_mod.body);
-    // `try_result(...)` is the exception→Result bridging combinator; its use
-    // pulls in `from typhon_runtime import try_result` (and the runtime
-    // package) independently of the `Ok`/`Err`/`Result` family import.
-    let needs_try_result = stmts_use_try_result(&desugared_mod.body);
-    let needs_typhon_runtime = has_result_usage
-        || has_any_runtime_import
-        || has_runtime_qualified
-        || needs_freeze_runtime
-        || needs_try_result
-        || injected_traceback;
-    // Only skip injection when an existing `from typhon_runtime
-    // import …` already covers all three names. A partial import
-    // (e.g. just `Ok`) would leave `Err`/`Result` undefined, so we
-    // still inject. A bare `import typhon_runtime` doesn't bring
-    // `Ok`/`Err`/`Result` into scope, so we also still inject.
-    let inject_result_import = has_result_usage && !import_covers_all;
+    let mut helpers = HelperUsage::default();
+    ast::visitor::walk_body(&mut helpers, &desugared_mod.body);
+    let needs_typhon_runtime = helpers.runtime_import
+        || helpers.runtime_module
+        || helpers.result
+        || helpers.try_result
+        || helpers.freeze;
+
+    // A partial import (e.g. just `Ok`) leaves `Err`/`Result` undefined.
+    let inject_result_import = helpers.result
+        && !["Ok", "Err", "Result"]
+            .iter()
+            .all(|name| imports_runtime_name(&desugared_mod.body, name));
 
     // Inject pydantic imports for any class that inherits from BaseModel
     // (produced by the `model` keyword preprocessor).  Track BaseModel and
@@ -236,17 +218,16 @@ pub fn desugar_module_with(module: &ModModule, options: DesugarOptions) -> Desug
     // — ensure `from typhon_runtime.freeze import deep_freeze as
     // __typhon_freeze__` is in scope and the typhon_runtime package
     // gets emitted alongside the output.
-    let needs_freeze = stmts_use_freeze_call(&desugared_mod.body);
-    let inject_freeze = needs_freeze && !has_freeze_import(&desugared_mod.body);
+    let inject_freeze = helpers.freeze && !has_freeze_import(&desugared_mod.body);
 
     // `from typhon_runtime import try_result` — injected only when the
     // combinator is used and not already imported.
-    let inject_try_result = needs_try_result && !has_try_result_import(&desugared_mod.body);
+    let inject_try_result =
+        helpers.try_result && !imports_runtime_name(&desugared_mod.body, "try_result");
 
     // `gather:` lowers to `asyncio.TaskGroup` and best-effort to
     // `asyncio.gather(...)` — ensure `import asyncio` is in scope.
-    let needs_asyncio = stmts_use_asyncio_qualified(&desugared_mod.body);
-    let inject_asyncio = needs_asyncio && !has_asyncio_import(&desugared_mod.body);
+    let inject_asyncio = helpers.asyncio && !has_asyncio_import(&desugared_mod.body);
 
     // `enum Name:` lowers to `class Name(enum.Enum):` with members assigned
     // `enum.auto()` — ensure `import enum` is in scope.
@@ -257,7 +238,7 @@ pub fn desugar_module_with(module: &ModModule, options: DesugarOptions) -> Desug
     // `typhon_runtime.lazy.…` — ensure a bare `import typhon_runtime`
     // is in scope when the user hasn't already arranged one.
     let inject_runtime_module =
-        has_runtime_qualified && !has_bare_typhon_runtime_import(&desugared_mod.body);
+        helpers.runtime_module && !has_bare_typhon_runtime_import(&desugared_mod.body);
 
     let mut body = desugared_mod.body;
     let insert_at = import_insert_pos(&body);
@@ -356,337 +337,62 @@ pub fn desugar_module_with(module: &ModModule, options: DesugarOptions) -> Desug
 
 // ── Runtime-name detection ─────────────────────────────────────────────────────
 
-/// Return `true` if any statement in `stmts` (or its nested bodies) references
-/// the identifiers `Ok`, `Err`, or `Result` — gates injection of
-/// `from typhon_runtime import Ok, Err, Result`.
-fn stmts_use_result_names(stmts: &[Stmt]) -> bool {
-    stmts_reference_names(stmts, &["Ok", "Err", "Result"])
+/// Collect helper references in one walk of the tree that will be emitted.
+/// Ruff's visitor includes nested suites, patterns, parameter defaults, type
+/// bounds and the expressions inside f-string and t-string format specs.
+/// Missing any of these can leave a checked program without an import.
+#[derive(Default)]
+struct HelperUsage {
+    result: bool,
+    try_result: bool,
+    freeze: bool,
+    asyncio: bool,
+    runtime_module: bool,
+    runtime_import: bool,
 }
 
-/// Return `true` if any statement references `try_result`, the exception→
-/// `Result` bridging combinator. Gates an independent
-/// `from typhon_runtime import try_result` injection so a module that only
-/// uses `try_result` (never a bare `Ok`/`Err`) still gets the import.
-fn stmts_use_try_result(stmts: &[Stmt]) -> bool {
-    stmts_reference_names(stmts, &["try_result"])
-}
-
-/// Generic structural walk: `true` when any statement (or a nested body)
-/// references one of the bare identifiers in `names`. Shared by the
-/// `Ok`/`Err`/`Result` and `try_result` runtime-import injectors so both
-/// traverse the full statement/expression grammar identically.
-fn stmts_reference_names(stmts: &[Stmt], names: &[&str]) -> bool {
-    stmts.iter().any(|s| stmt_references_names(s, names))
-}
-
-fn stmt_references_names(stmt: &Stmt, names: &[&str]) -> bool {
-    match stmt {
-        Stmt::FunctionDef(f) => {
-            f.returns
-                .as_ref()
-                .is_some_and(|r| expr_references_names(r, names))
-                || parameters_reference_names(&f.parameters, names)
-                || f.decorator_list
+impl ast::visitor::Visitor<'_> for HelperUsage {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        // A function-local import still requires the runtime package on
+        // disk, even though it does not bind a name at module scope.
+        match stmt {
+            Stmt::Import(i) => {
+                self.runtime_import |= i
+                    .names
                     .iter()
-                    .any(|d| expr_references_names(&d.expression, names))
-                || stmts_reference_names(&f.body, names)
-        }
-        Stmt::ClassDef(c) => {
-            c.decorator_list
-                .iter()
-                .any(|d| expr_references_names(&d.expression, names))
-                || c.bases().iter().any(|b| expr_references_names(b, names))
-                || c.keywords()
-                    .iter()
-                    .any(|k| expr_references_names(&k.value, names))
-                || stmts_reference_names(&c.body, names)
-        }
-        Stmt::AnnAssign(a) => {
-            expr_references_names(&a.annotation, names)
-                || a.value
-                    .as_ref()
-                    .is_some_and(|v| expr_references_names(v, names))
-                || expr_references_names(&a.target, names)
-        }
-        Stmt::Assign(a) => {
-            expr_references_names(&a.value, names)
-                || a.targets.iter().any(|t| expr_references_names(t, names))
-        }
-        Stmt::AugAssign(a) => {
-            expr_references_names(&a.target, names) || expr_references_names(&a.value, names)
-        }
-        Stmt::Return(r) => r
-            .value
-            .as_ref()
-            .is_some_and(|v| expr_references_names(v, names)),
-        Stmt::Expr(e) => expr_references_names(&e.value, names),
-        Stmt::If(i) => {
-            expr_references_names(&i.test, names)
-                || stmts_reference_names(&i.body, names)
-                || i.elif_else_clauses.iter().any(|c| {
-                    c.test
-                        .as_ref()
-                        .is_some_and(|t| expr_references_names(t, names))
-                        || stmts_reference_names(&c.body, names)
-                })
-        }
-        Stmt::While(w) => {
-            expr_references_names(&w.test, names)
-                || stmts_reference_names(&w.body, names)
-                || stmts_reference_names(&w.orelse, names)
-        }
-        Stmt::For(f) => {
-            expr_references_names(&f.target, names)
-                || expr_references_names(&f.iter, names)
-                || stmts_reference_names(&f.body, names)
-                || stmts_reference_names(&f.orelse, names)
-        }
-        Stmt::With(w) => {
-            w.items.iter().any(|item| {
-                expr_references_names(&item.context_expr, names)
-                    || item
-                        .optional_vars
-                        .as_ref()
-                        .is_some_and(|v| expr_references_names(v, names))
-            }) || stmts_reference_names(&w.body, names)
-        }
-        Stmt::Try(t) => {
-            stmts_reference_names(&t.body, names)
-                || t.handlers.iter().any(|handler| {
-                    let ExceptHandler::ExceptHandler(h) = handler;
-                    h.type_
-                        .as_ref()
-                        .is_some_and(|ty| expr_references_names(ty, names))
-                        || stmts_reference_names(&h.body, names)
-                })
-                || stmts_reference_names(&t.orelse, names)
-                || stmts_reference_names(&t.finalbody, names)
-        }
-        Stmt::Match(m) => {
-            expr_references_names(&m.subject, names)
-                || m.cases.iter().any(|case| {
-                    case.guard
-                        .as_ref()
-                        .is_some_and(|g| expr_references_names(g, names))
-                        || pattern_references_names(&case.pattern, names)
-                        || stmts_reference_names(&case.body, names)
-                })
-        }
-        Stmt::Raise(r) => {
-            r.exc
-                .as_ref()
-                .is_some_and(|e| expr_references_names(e, names))
-                || r.cause
-                    .as_ref()
-                    .is_some_and(|c| expr_references_names(c, names))
-        }
-        Stmt::Assert(a) => {
-            expr_references_names(&a.test, names)
-                || a.msg
-                    .as_ref()
-                    .is_some_and(|m| expr_references_names(m, names))
-        }
-        Stmt::Delete(d) => d.targets.iter().any(|t| expr_references_names(t, names)),
-        Stmt::TypeAlias(t) => {
-            expr_references_names(&t.name, names) || expr_references_names(&t.value, names)
-        }
-        _ => false,
-    }
-}
-
-fn parameters_reference_names(params: &Parameters, names: &[&str]) -> bool {
-    let plain_param = |p: &Parameter| {
-        p.annotation
-            .as_ref()
-            .is_some_and(|a| expr_references_names(a, names))
-    };
-    let with_default = |p: &ParameterWithDefault| {
-        plain_param(&p.parameter)
-            || p.default
-                .as_ref()
-                .is_some_and(|d| expr_references_names(d, names))
-    };
-    params.posonlyargs.iter().any(with_default)
-        || params.args.iter().any(with_default)
-        || params.kwonlyargs.iter().any(with_default)
-        || params.vararg.as_ref().is_some_and(|a| plain_param(a))
-        || params.kwarg.as_ref().is_some_and(|a| plain_param(a))
-}
-
-/// Walks every sub-pattern in `pattern`, returning `true` when any
-/// `case Ok(...)` / `case Err(...)` / `case Result(...)` reference is
-/// found.  Without this, a file that only ever matches on a `Result`
-/// (never constructs one or returns one) would skip the auto-import
-/// injection and the emitted Python would `NameError` at runtime.
-fn pattern_references_names(pattern: &Pattern, names: &[&str]) -> bool {
-    match pattern {
-        Pattern::MatchValue(ast::PatternMatchValue { value, .. }) => {
-            expr_references_names(value, names)
-        }
-        Pattern::MatchSingleton(_) => false,
-        Pattern::MatchSequence(ast::PatternMatchSequence { patterns, .. }) => {
-            patterns.iter().any(|p| pattern_references_names(p, names))
-        }
-        Pattern::MatchMapping(ast::PatternMatchMapping { keys, patterns, .. }) => {
-            keys.iter().any(|k| expr_references_names(k, names))
-                || patterns.iter().any(|p| pattern_references_names(p, names))
-        }
-        Pattern::MatchClass(ast::PatternMatchClass { cls, arguments, .. }) => {
-            expr_references_names(cls, names)
-                || arguments
-                    .patterns
-                    .iter()
-                    .any(|p| pattern_references_names(p, names))
-                || arguments
-                    .keywords
-                    .iter()
-                    .any(|kw| pattern_references_names(&kw.pattern, names))
-        }
-        Pattern::MatchStar(_) => false,
-        Pattern::MatchAs(ast::PatternMatchAs { pattern, .. }) => pattern
-            .as_ref()
-            .is_some_and(|p| pattern_references_names(p, names)),
-        Pattern::MatchOr(ast::PatternMatchOr { patterns, .. }) => {
-            patterns.iter().any(|p| pattern_references_names(p, names))
-        }
-    }
-}
-
-fn expr_references_names(expr: &Expr, names: &[&str]) -> bool {
-    match expr {
-        Expr::Name(n) => names.contains(&n.id.as_str()),
-        Expr::Call(c) => {
-            expr_references_names(&c.func, names)
-                || c.arguments
-                    .args
-                    .iter()
-                    .any(|a| expr_references_names(a, names))
-                || c.arguments
-                    .keywords
-                    .iter()
-                    .any(|k| expr_references_names(&k.value, names))
-        }
-        Expr::Subscript(s) => {
-            expr_references_names(&s.value, names) || expr_references_names(&s.slice, names)
-        }
-        Expr::BinOp(b) => {
-            expr_references_names(&b.left, names) || expr_references_names(&b.right, names)
-        }
-        Expr::BoolOp(b) => b.values.iter().any(|v| expr_references_names(v, names)),
-        Expr::UnaryOp(u) => expr_references_names(&u.operand, names),
-        Expr::Named(n) => {
-            expr_references_names(&n.target, names) || expr_references_names(&n.value, names)
-        }
-        Expr::Compare(c) => {
-            expr_references_names(&c.left, names)
-                || c.comparators
-                    .iter()
-                    .any(|cc| expr_references_names(cc, names))
-        }
-        Expr::Lambda(l) => {
-            // Also inspect parameter defaults (`lambda x=Ok(1): x`) — a name
-            // referenced only there must still trigger the runtime-import
-            // injection, or the emitted Python would `NameError` at runtime.
-            l.parameters
-                .as_ref()
-                .is_some_and(|p| parameters_reference_names(p, names))
-                || expr_references_names(&l.body, names)
-        }
-        Expr::If(i) => {
-            expr_references_names(&i.test, names)
-                || expr_references_names(&i.body, names)
-                || expr_references_names(&i.orelse, names)
-        }
-        Expr::Tuple(t) => t.elts.iter().any(|e| expr_references_names(e, names)),
-        Expr::List(l) => l.elts.iter().any(|e| expr_references_names(e, names)),
-        Expr::Set(s) => s.elts.iter().any(|e| expr_references_names(e, names)),
-        Expr::Dict(d) => d.items.iter().any(|item| {
-            item.key
-                .as_ref()
-                .is_some_and(|k| expr_references_names(k, names))
-                || expr_references_names(&item.value, names)
-        }),
-        Expr::ListComp(c) => {
-            expr_references_names(&c.elt, names)
-                || c.generators
-                    .iter()
-                    .any(|g| comprehension_references_names(g, names))
-        }
-        Expr::SetComp(c) => {
-            expr_references_names(&c.elt, names)
-                || c.generators
-                    .iter()
-                    .any(|g| comprehension_references_names(g, names))
-        }
-        Expr::Generator(g) => {
-            expr_references_names(&g.elt, names)
-                || g.generators
-                    .iter()
-                    .any(|gen| comprehension_references_names(gen, names))
-        }
-        Expr::DictComp(d) => {
-            d.key
-                .as_ref()
-                .is_some_and(|k| expr_references_names(k, names))
-                || expr_references_names(&d.value, names)
-                || d.generators
-                    .iter()
-                    .any(|g| comprehension_references_names(g, names))
-        }
-        Expr::Await(a) => expr_references_names(&a.value, names),
-        Expr::Yield(y) => y
-            .value
-            .as_ref()
-            .is_some_and(|v| expr_references_names(v, names)),
-        Expr::YieldFrom(y) => expr_references_names(&y.value, names),
-        Expr::Starred(s) => expr_references_names(&s.value, names),
-        Expr::Slice(s) => {
-            s.lower
-                .as_ref()
-                .is_some_and(|e| expr_references_names(e, names))
-                || s.upper
-                    .as_ref()
-                    .is_some_and(|e| expr_references_names(e, names))
-                || s.step
-                    .as_ref()
-                    .is_some_and(|e| expr_references_names(e, names))
-        }
-        Expr::FString(f) => f.value.elements().any(|el| match el {
-            ruff_python_ast::InterpolatedStringElement::Interpolation(i) => {
-                expr_references_names(&i.expression, names)
+                    .any(|a| is_typhon_runtime_module(a.name.as_str()));
             }
-            ruff_python_ast::InterpolatedStringElement::Literal(_) => false,
-        }),
-        Expr::Attribute(a) => expr_references_names(&a.value, names),
-        // Leaf nodes that cannot contain the target names: literals, etc.
-        _ => false,
+            Stmt::ImportFrom(i) if i.level == 0 => {
+                self.runtime_import |= i
+                    .module
+                    .as_ref()
+                    .is_some_and(|m| is_typhon_runtime_module(m.as_str()));
+            }
+            _ => {}
+        }
+        ast::visitor::walk_stmt(self, stmt);
     }
-}
 
-fn comprehension_references_names(gen: &ruff_python_ast::Comprehension, names: &[&str]) -> bool {
-    expr_references_names(&gen.target, names)
-        || expr_references_names(&gen.iter, names)
-        || gen.ifs.iter().any(|i| expr_references_names(i, names))
-}
-
-/// Return `true` if `body` contains any reference to the `typhon_runtime`
-/// module — either `import typhon_runtime` or `from typhon_runtime import …`.
-/// When true, the build must still write the runtime helper file even if
-/// no Ok/Err/Result names appear directly in expressions (the user may be
-/// calling `typhon_runtime.Ok(...)` via the bare-import / qualified style).
-fn has_any_typhon_runtime_import(body: &[Stmt]) -> bool {
-    body.iter().any(|stmt| match stmt {
-        Stmt::Import(imp) => imp
-            .names
-            .iter()
-            .any(|a| is_typhon_runtime_module(a.name.as_str())),
-        Stmt::ImportFrom(imp) => imp
-            .module
-            .as_ref()
-            .map(|m| is_typhon_runtime_module(m.as_str()))
-            .unwrap_or(false),
-        _ => false,
-    })
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Name(n) if n.ctx.is_load() => match n.id.as_str() {
+                "Ok" | "Err" | "Result" => self.result = true,
+                "try_result" => self.try_result = true,
+                "__typhon_freeze__" => self.freeze = true,
+                _ => {}
+            },
+            // The go and gather lowerings use qualified names. A bare
+            // reference alone must not introduce a module binding.
+            Expr::Attribute(a) => {
+                if let Expr::Name(n) = a.value.as_ref() {
+                    self.asyncio |= n.id.as_str() == "asyncio";
+                    self.runtime_module |= n.id.as_str() == "typhon_runtime";
+                }
+            }
+            _ => {}
+        }
+        ast::visitor::walk_expr(self, expr);
+    }
 }
 
 /// True when `name` refers to the `typhon_runtime` package or one of its
@@ -700,30 +406,23 @@ fn is_typhon_runtime_module(name: &str) -> bool {
     name == "typhon_runtime" || name.starts_with("typhon_runtime.")
 }
 
-/// Return `true` if an existing `from typhon_runtime import …` already brings
-/// all three runtime names (`Ok`, `Err`, `Result`) into scope. Used to skip
-/// injection only when the user-provided import is complete; partial imports
-/// (e.g. just `Ok`) still need injection so the missing names resolve.
-fn typhon_runtime_import_covers_all(body: &[Stmt]) -> bool {
-    body.iter().any(|stmt| match stmt {
-        Stmt::ImportFrom(imp)
-            if imp.module.as_ref().map(|m| m.as_str()) == Some("typhon_runtime") =>
-        {
-            let mut ok = false;
-            let mut err = false;
-            let mut result = false;
-            for alias in &imp.names {
-                match alias.name.as_str() {
-                    "Ok" => ok = true,
-                    "Err" => err = true,
-                    "Result" => result = true,
-                    "*" => return true,
-                    _ => {}
-                }
-            }
-            ok && err && result
-        }
-        _ => false,
+/// Only an absolute import that preserves the original name satisfies a
+/// generated reference. `from typhon_runtime import Ok as success` leaves
+/// `Ok` unbound, for example.
+fn imports_runtime_name(body: &[Stmt], name: &str) -> bool {
+    body.iter().any(|stmt| {
+        let Stmt::ImportFrom(i) = stmt else {
+            return false;
+        };
+        i.level == 0
+            && i.module
+                .as_ref()
+                .is_some_and(|m| m.as_str() == "typhon_runtime")
+            && i.names.iter().any(|a| {
+                a.name.as_str() == "*"
+                    || (a.name.as_str() == name
+                        && a.asname.as_ref().is_none_or(|n| n.as_str() == name))
+            })
     })
 }
 
@@ -1225,18 +924,6 @@ fn make_try_result_import() -> Stmt {
     })
 }
 
-/// Return `true` if an existing `from typhon_runtime import …` already brings
-/// `try_result` into scope, so the injector doesn't duplicate it.
-fn has_try_result_import(body: &[Stmt]) -> bool {
-    body.iter().any(|stmt| match stmt {
-        Stmt::ImportFrom(i) => {
-            i.module.as_ref().map(|m| m.as_str()) == Some("typhon_runtime")
-                && i.names.iter().any(|a| a.name.as_str() == "try_result")
-        }
-        _ => false,
-    })
-}
-
 /// Build the two statements injected at the top of the entry module's
 /// `if __name__ == "__main__":` block when `[emit] traceback-remap` is on:
 ///
@@ -1308,16 +995,15 @@ fn is_main_guard(test: &Expr) -> bool {
 }
 
 /// Inject the traceback-installer statements at the top of the first
-/// top-level `if __name__ == "__main__":` block. Returns `true` when an
-/// injection was made (so the caller flags `needs_typhon_runtime`).
-fn inject_traceback_install(body: &mut Vec<Stmt>) -> bool {
+/// top-level `if __name__ == "__main__":` block.
+fn inject_traceback_install(body: &mut Vec<Stmt>) {
     for stmt in body.iter_mut() {
         if let Stmt::If(if_stmt) = stmt {
             if is_main_guard(&if_stmt.test) {
                 let mut stmts = make_traceback_install_stmts();
                 stmts.append(&mut if_stmt.body);
                 if_stmt.body = stmts;
-                return true;
+                return;
             }
         }
     }
@@ -1340,7 +1026,6 @@ fn inject_traceback_install(body: &mut Vec<Stmt>) -> bool {
         elif_else_clauses: vec![],
     });
     body.insert(at, guard);
-    true
 }
 
 /// `[optimise] lazy-imports = "all"`: insert
@@ -1452,39 +1137,6 @@ fn has_freeze_import(body: &[Stmt]) -> bool {
         }
         _ => false,
     })
-}
-
-/// `true` when `body` has at least one expression of the form
-/// `__typhon_freeze__(...)` — the desugared shape of `freeze let`.
-fn stmts_use_freeze_call(body: &[Stmt]) -> bool {
-    body.iter().any(stmt_uses_freeze_call)
-}
-
-fn stmt_uses_freeze_call(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Assign(a) => expr_uses_freeze_call(&a.value),
-        Stmt::AnnAssign(a) => a.value.as_ref().is_some_and(|v| expr_uses_freeze_call(v)),
-        Stmt::FunctionDef(f) => stmts_use_freeze_call(&f.body),
-        Stmt::ClassDef(c) => stmts_use_freeze_call(&c.body),
-        Stmt::If(s) => {
-            stmts_use_freeze_call(&s.body)
-                || s.elif_else_clauses
-                    .iter()
-                    .any(|c| stmts_use_freeze_call(&c.body))
-        }
-        _ => false,
-    }
-}
-
-fn expr_uses_freeze_call(expr: &Expr) -> bool {
-    if let Expr::Call(c) = expr {
-        if let Expr::Name(n) = c.func.as_ref() {
-            if n.id.as_str() == "__typhon_freeze__" {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Synthesise `__all__ = ["a", "b", ...]` from the list of `pub`
@@ -1698,104 +1350,6 @@ fn has_bare_typhon_runtime_import(body: &[Stmt]) -> bool {
     })
 }
 
-/// Walk every expression in `stmts` and return `true` if any `typhon_runtime.<…>`
-/// attribute access appears (e.g. `typhon_runtime.tasks.spawn(...)`).
-fn expr_tree_uses_runtime_attribute(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(stmt_uses_runtime_attribute)
-}
-
-fn stmt_uses_runtime_attribute(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Expr(e) => expr_uses_runtime_attribute(&e.value),
-        Stmt::Assign(a) => {
-            expr_uses_runtime_attribute(&a.value)
-                || a.targets.iter().any(expr_uses_runtime_attribute)
-        }
-        Stmt::AnnAssign(a) => {
-            a.value
-                .as_ref()
-                .is_some_and(|v| expr_uses_runtime_attribute(v))
-                || expr_uses_runtime_attribute(&a.target)
-        }
-        Stmt::AugAssign(a) => {
-            expr_uses_runtime_attribute(&a.target) || expr_uses_runtime_attribute(&a.value)
-        }
-        Stmt::Return(r) => r
-            .value
-            .as_ref()
-            .is_some_and(|v| expr_uses_runtime_attribute(v)),
-        Stmt::FunctionDef(f) => expr_tree_uses_runtime_attribute(&f.body),
-        Stmt::ClassDef(c) => expr_tree_uses_runtime_attribute(&c.body),
-        Stmt::If(i) => {
-            expr_uses_runtime_attribute(&i.test)
-                || expr_tree_uses_runtime_attribute(&i.body)
-                || i.elif_else_clauses.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_uses_runtime_attribute)
-                        || expr_tree_uses_runtime_attribute(&c.body)
-                })
-        }
-        Stmt::While(w) => {
-            expr_uses_runtime_attribute(&w.test)
-                || expr_tree_uses_runtime_attribute(&w.body)
-                || expr_tree_uses_runtime_attribute(&w.orelse)
-        }
-        Stmt::For(f) => {
-            expr_uses_runtime_attribute(&f.iter)
-                || expr_tree_uses_runtime_attribute(&f.body)
-                || expr_tree_uses_runtime_attribute(&f.orelse)
-        }
-        Stmt::With(w) => expr_tree_uses_runtime_attribute(&w.body),
-        Stmt::Try(t) => {
-            expr_tree_uses_runtime_attribute(&t.body)
-                || expr_tree_uses_runtime_attribute(&t.orelse)
-                || expr_tree_uses_runtime_attribute(&t.finalbody)
-        }
-        Stmt::Match(m) => {
-            expr_uses_runtime_attribute(&m.subject)
-                || m.cases
-                    .iter()
-                    .any(|case| expr_tree_uses_runtime_attribute(&case.body))
-        }
-        _ => false,
-    }
-}
-
-fn expr_uses_runtime_attribute(expr: &Expr) -> bool {
-    match expr {
-        Expr::Attribute(a) => {
-            // Root attribute chain: `typhon_runtime.<x>.<y>...`
-            if let Expr::Name(n) = a.value.as_ref() {
-                if n.id.as_str() == "typhon_runtime" {
-                    return true;
-                }
-            }
-            expr_uses_runtime_attribute(&a.value)
-        }
-        Expr::Call(c) => {
-            expr_uses_runtime_attribute(&c.func)
-                || c.arguments.args.iter().any(expr_uses_runtime_attribute)
-                || c.arguments
-                    .keywords
-                    .iter()
-                    .any(|k| expr_uses_runtime_attribute(&k.value))
-        }
-        Expr::Await(a) => expr_uses_runtime_attribute(&a.value),
-        Expr::BinOp(b) => {
-            expr_uses_runtime_attribute(&b.left) || expr_uses_runtime_attribute(&b.right)
-        }
-        Expr::UnaryOp(u) => expr_uses_runtime_attribute(&u.operand),
-        Expr::If(i) => {
-            expr_uses_runtime_attribute(&i.test)
-                || expr_uses_runtime_attribute(&i.body)
-                || expr_uses_runtime_attribute(&i.orelse)
-        }
-        Expr::Tuple(t) => t.elts.iter().any(expr_uses_runtime_attribute),
-        Expr::List(l) => l.elts.iter().any(expr_uses_runtime_attribute),
-        Expr::Lambda(l) => expr_uses_runtime_attribute(&l.body),
-        _ => false,
-    }
-}
-
 /// Return `true` if any class in `body` inherits from `Protocol` (Typhon's
 /// `interface` lowering).
 fn stmts_use_protocol_base(body: &[Stmt]) -> bool {
@@ -1815,109 +1369,6 @@ fn stmts_use_protocol_base(body: &[Stmt]) -> bool {
         }
         _ => false,
     })
-}
-
-/// Return `true` if any expression in `body` references the `asyncio` module
-/// by qualified attribute access (`asyncio.TaskGroup`, `asyncio.gather`, …).
-fn stmts_use_asyncio_qualified(body: &[Stmt]) -> bool {
-    body.iter().any(stmt_uses_asyncio_qualified)
-}
-
-fn stmt_uses_asyncio_qualified(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Expr(e) => expr_uses_asyncio_qualified(&e.value),
-        Stmt::Assign(a) => {
-            expr_uses_asyncio_qualified(&a.value)
-                || a.targets.iter().any(expr_uses_asyncio_qualified)
-        }
-        Stmt::AnnAssign(a) => a
-            .value
-            .as_ref()
-            .is_some_and(|v| expr_uses_asyncio_qualified(v)),
-        Stmt::AugAssign(a) => {
-            expr_uses_asyncio_qualified(&a.target) || expr_uses_asyncio_qualified(&a.value)
-        }
-        Stmt::Return(r) => r
-            .value
-            .as_ref()
-            .is_some_and(|v| expr_uses_asyncio_qualified(v)),
-        Stmt::With(w) => {
-            w.items
-                .iter()
-                .any(|i| expr_uses_asyncio_qualified(&i.context_expr))
-                || stmts_use_asyncio_qualified(&w.body)
-        }
-        Stmt::FunctionDef(f) => stmts_use_asyncio_qualified(&f.body),
-        Stmt::ClassDef(c) => stmts_use_asyncio_qualified(&c.body),
-        Stmt::If(i) => {
-            expr_uses_asyncio_qualified(&i.test)
-                || stmts_use_asyncio_qualified(&i.body)
-                || i.elif_else_clauses.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_uses_asyncio_qualified)
-                        || stmts_use_asyncio_qualified(&c.body)
-                })
-        }
-        Stmt::While(w) => {
-            stmts_use_asyncio_qualified(&w.body) || stmts_use_asyncio_qualified(&w.orelse)
-        }
-        Stmt::For(f) => {
-            expr_uses_asyncio_qualified(&f.iter)
-                || stmts_use_asyncio_qualified(&f.body)
-                || stmts_use_asyncio_qualified(&f.orelse)
-        }
-        Stmt::Try(t) => {
-            stmts_use_asyncio_qualified(&t.body)
-                || t.handlers.iter().any(|h| {
-                    let ExceptHandler::ExceptHandler(h) = h;
-                    stmts_use_asyncio_qualified(&h.body)
-                })
-                || stmts_use_asyncio_qualified(&t.orelse)
-                || stmts_use_asyncio_qualified(&t.finalbody)
-        }
-        // A `gather:` lowered to `async with asyncio.TaskGroup()` can sit
-        // inside a `case` arm; without descending into match arms the
-        // `import asyncio` injection was skipped and the emitted module
-        // raised `NameError` at runtime (kilnlog #3). Guards can also carry
-        // qualified `asyncio.*` calls.
-        Stmt::Match(m) => {
-            expr_uses_asyncio_qualified(&m.subject)
-                || m.cases.iter().any(|case| {
-                    case.guard
-                        .as_ref()
-                        .is_some_and(|g| expr_uses_asyncio_qualified(g))
-                        || stmts_use_asyncio_qualified(&case.body)
-                })
-        }
-        _ => false,
-    }
-}
-
-fn expr_uses_asyncio_qualified(expr: &Expr) -> bool {
-    match expr {
-        Expr::Attribute(a) => {
-            if let Expr::Name(n) = a.value.as_ref() {
-                if n.id.as_str() == "asyncio" {
-                    return true;
-                }
-            }
-            expr_uses_asyncio_qualified(&a.value)
-        }
-        Expr::Call(c) => {
-            expr_uses_asyncio_qualified(&c.func)
-                || c.arguments.args.iter().any(expr_uses_asyncio_qualified)
-                || c.arguments
-                    .keywords
-                    .iter()
-                    .any(|k| expr_uses_asyncio_qualified(&k.value))
-        }
-        Expr::Await(a) => expr_uses_asyncio_qualified(&a.value),
-        Expr::BinOp(b) => {
-            expr_uses_asyncio_qualified(&b.left) || expr_uses_asyncio_qualified(&b.right)
-        }
-        Expr::UnaryOp(u) => expr_uses_asyncio_qualified(&u.operand),
-        Expr::Tuple(t) => t.elts.iter().any(expr_uses_asyncio_qualified),
-        _ => false,
-    }
 }
 
 // ── module-level desugaring ──────────────────────────────────────────────────
@@ -3362,8 +2813,9 @@ fn stmts_use_basemodel(stmts: &[Stmt]) -> bool {
     })
 }
 
-/// Return `true` if `c` inherits directly from `BaseModel`.
-fn class_inherits_basemodel(c: &ruff_python_ast::StmtClassDef) -> bool {
+/// A bare `BaseModel` base (including a preprocessed `model` declaration)
+/// makes the emitter import Pydantic and the CLI use Python for validation.
+pub fn class_inherits_basemodel(c: &ruff_python_ast::StmtClassDef) -> bool {
     c.bases()
         .iter()
         .any(|base| matches!(base, Expr::Name(n) if n.id.as_str() == "BaseModel"))
@@ -5339,6 +4791,7 @@ fn is_synthesised_field_init(body: &[Stmt]) -> bool {
 /// Rules:
 /// - `@staticmethod`: no parameter is injected (static methods have no receiver).
 /// - `@classmethod`: `cls` is injected as the first parameter.
+/// - Python's implicit class methods accept an explicit `cls` receiver.
 /// - All other methods: `self` is injected as the first parameter.
 ///
 /// The parameter is inserted into `posonlyargs` when the method already has
@@ -5402,6 +4855,13 @@ fn insert_self_param(stmt: &Stmt) -> Stmt {
     match stmt {
         Stmt::FunctionDef(f) => {
             let mut new_f = f.clone();
+            // Python binds these methods to the class even without a
+            // decorator. Preserve the usual implicit `self` spelling too.
+            if tyc_syntax::is_implicit_classmethod(f.name.as_str())
+                && first_param_name(&f.parameters) == Some("cls")
+            {
+                return Stmt::FunctionDef(new_f);
+            }
             if let Some(receiver) = receiver_for(&new_f.decorator_list) {
                 inject(&mut new_f.parameters, receiver);
             }
@@ -6925,6 +6385,88 @@ def helper() -> None:
         let src = "msg = f'{Ok(1)}'\n";
         let out = parse_and_desugar(src);
         assert!(out.contains("from typhon_runtime import"), "output:\n{out}");
+    }
+
+    #[test]
+    fn runtime_names_in_interpolations_and_type_parameters_trigger_imports() {
+        for src in [
+            "msg = t'{Ok(1)}'\n",
+            "msg = f'{7:{Ok(3).value}}'\n",
+            "msg = t'{7:{Ok(3).value}}'\n",
+            "type Box[T: Result[int, str]] = list[T]\n",
+            "class Box[T = Result[int, str]]:\n    pass\n",
+        ] {
+            let out = parse_and_desugar(src);
+            assert!(
+                out.contains("from typhon_runtime import Ok, Err, Result"),
+                "{out}"
+            );
+        }
+        let out = parse_and_desugar("msg = t'{{Ok(1)}}'\n");
+        assert!(!out.contains("typhon_runtime"), "{out}");
+    }
+
+    #[test]
+    fn go_in_exception_handler_gets_runtime_package_and_import() {
+        let src = "async def f() -> None:\n    try:\n        await work()\n    except ValueError:\n        go report()\n";
+        let expanded = tyc_syntax::preprocess::expand_go_calls(src);
+        let parsed = tyc_syntax::parse_module(&expanded).unwrap();
+        let out = desugar_module(parsed.syntax());
+        assert!(out.needs_typhon_runtime);
+        let emitted = emit(&out.module);
+        assert!(emitted.contains("import typhon_runtime\n"), "{emitted}");
+        assert!(
+            emitted.contains("typhon_runtime.tasks.spawn(report())"),
+            "{emitted}"
+        );
+    }
+
+    #[test]
+    fn local_runtime_imports_still_require_the_package() {
+        for src in [
+            "def f() -> None:\n    import typhon_runtime as tr\n    print(tr.Ok(1))\n",
+            "def f() -> None:\n    from typhon_runtime import Ok as ok\n    print(ok(1))\n",
+        ] {
+            let parsed = tyc_syntax::parse_module(src).unwrap();
+            let out = desugar_module(parsed.syntax());
+            assert!(out.needs_typhon_runtime, "{src}");
+            assert_eq!(emit(&out.module).matches("typhon_runtime").count(), 1);
+        }
+    }
+
+    #[test]
+    fn aliased_runtime_imports_do_not_satisfy_unaliased_references() {
+        let src = "from typhon_runtime import Ok as success, Err, Result, try_result as attempt\nx = Ok(1)\ny = try_result(lambda: 1, str)\n";
+        let out = parse_and_desugar(src);
+        assert!(
+            out.contains("from typhon_runtime import Ok, Err, Result"),
+            "{out}"
+        );
+        assert!(
+            out.contains("from typhon_runtime import try_result\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn bare_module_references_do_not_introduce_imports() {
+        let parsed = tyc_syntax::parse_module("print(typhon_runtime, asyncio)\n").unwrap();
+        let out = desugar_module(parsed.syntax());
+        assert!(!out.needs_typhon_runtime);
+        let emitted = emit(&out.module);
+        assert!(!emitted.contains("import asyncio"), "{emitted}");
+        assert!(!emitted.contains("import typhon_runtime"), "{emitted}");
+    }
+
+    #[test]
+    fn asyncio_in_comprehension_only_needs_the_stdlib() {
+        let src =
+            "def tasks() -> list[object]:\n    return [asyncio.current_task() for _ in range(2)]\n";
+        let parsed = tyc_syntax::parse_module(src).unwrap();
+        let out = desugar_module(parsed.syntax());
+        assert!(!out.needs_typhon_runtime);
+        let emitted = emit(&out.module);
+        assert!(emitted.contains("import asyncio\n"), "{emitted}");
     }
 
     // ── Import detection edge cases ──────────────────────────────────────────

@@ -2589,6 +2589,7 @@ pub enum IterState {
     },
     Zip {
         inners: Vec<Rc<RefCell<IterState>>>,
+        strict: bool,
     },
     Map {
         func: Value,

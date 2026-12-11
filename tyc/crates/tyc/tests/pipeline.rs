@@ -1310,6 +1310,143 @@ fn single_file_compile_reports_the_user_s_own_path() {
     );
 }
 
+#[test]
+fn implicit_class_methods_bind_the_class_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("hooks.ty");
+    std::fs::write(
+        &script,
+        r#"plain class Parent:
+    pass
+
+impl Parent:
+    def __init_subclass__(cls: object) -> None:
+        super().__init_subclass__()
+        print("called", cls.__name__)
+
+    def __class_getitem__(cls: object, key: str) -> None:
+        print(cls.__name__, key)
+
+Parent.__init_subclass__()
+Parent.__class_getitem__("item")
+
+plain class Child(Parent):
+    pass
+
+Child.__class_getitem__("inherited")
+"#,
+    )
+    .unwrap();
+    for mode in ["--no-fallback", "--compile"] {
+        let out = tyc().args(["run", mode]).arg(&script).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "called Parent",
+                "Parent item",
+                "called Child",
+                "Child inherited"
+            ],
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn single_file_compile_follows_flat_relative_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("models.ty"),
+        "pub def label() -> str:\n    return 'ok'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("helper.ty"),
+        "from .models import label\npub def show() -> None:\n    print(label())\n",
+    )
+    .unwrap();
+    let script = tmp.path().join("run.ty");
+    std::fs::write(&script, "from .helper import show\nshow()\n").unwrap();
+    let out = tyc()
+        .args(["run", "--compile"])
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}
+
+#[test]
+fn single_file_compile_preserves_a_sibling_named_main() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("main.ty"),
+        "pub def message() -> str:\n    return \"from main\"\n",
+    )
+    .unwrap();
+    let script = tmp.path().join("script.ty");
+    std::fs::write(&script, "from main import message\nprint(message())\n").unwrap();
+    let out = tyc()
+        .args(["run", "--compile"])
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "from main");
+}
+
+#[test]
+fn single_file_compile_follows_imports_from_a_package_and_labels_their_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let package = tmp.path().join("greetings");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("__init__.ty"),
+        "from helper import text\npub def greet() -> str:\n    return text()\n",
+    )
+    .unwrap();
+    let script = tmp.path().join("script.ty");
+    std::fs::write(&script, "from greetings import greet\nprint(greet())\n").unwrap();
+    let helper = tmp.path().join("helper.ty");
+    std::fs::write(&helper, "pub def text() -> str:\n    return \"hello\"\n").unwrap();
+    let run = || {
+        tyc()
+            .args(["run", "--compile"])
+            .arg(&script)
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+
+    std::fs::write(&helper, "pub def text() -> str:\n    return 42\n").unwrap();
+    let out = run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("helper.ty"), "{stderr}");
+    assert!(!stderr.contains("tyc-script-"), "{stderr}");
+}
+
 /// A bare `.ty` file that imports a sibling is a program the VM runs on its
 /// own — the import scan must not read `helper` as an unmodelled external
 /// module and send it down the compiled path, which used to stage only the
