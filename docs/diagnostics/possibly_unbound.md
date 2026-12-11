@@ -8,8 +8,8 @@ see that no assignment does.
 
 ```ty
 def first_word(s: str) -> str:
-    if s:
-        word = s.split()[0]
+    if s.strip():
+        let word = s.split()[0]
     return word           # warning: `word` is not assigned on every path
 
 def after_handler() -> str:
@@ -59,13 +59,13 @@ or a `return` in the arm that has nothing to assign.
 
 ```ty
 def first_word(s: str) -> str:
-    word: str = ""
-    if s:
+    mut word: str = ""
+    if s.strip():
         word = s.split()[0]
     return word
 
 def after_handler() -> str:
-    message: str = "ok"
+    mut message: str = "ok"
     try:
         int("x")
     except ValueError as e:

@@ -38,6 +38,9 @@ type Maybe[T] = T?
 The parameters bind at the use site:
 
 ```python
+type Vec[T] = list[T]
+type Pair[A, B] = tuple[A, B]
+
 let xs: Vec[int] = [1, 2, 3]     # same as list[int]
 let p: Pair[str, int] = ("a", 1) # same as tuple[str, int]
 ```

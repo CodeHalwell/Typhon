@@ -128,12 +128,12 @@ The extension is still defined on the bare container (`extend list:` — *not* `
 ## Extending parameterised built-ins (roadmap)
 
 ```python
-extend list[int]:
+extend list[int]:    # ❌ parameterised target
     def sum_squared(self) -> int:
         return sum(x * x for x in self)
 ```
 
-`extend list[int]:` with a parameterised receiver type — for cases where the extension only makes sense at a specific element type — parses but is not yet dispatched separately from the bare-container `extend list:` form. Roadmapped.
+The compiler rejects a parameterised target with `tyc::extend_builtin`. For an operation specific to integers, use a function that accepts `list[int]`.
 
 ## Where next
 

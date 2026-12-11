@@ -45,37 +45,27 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
   </TabItem>
 </Tabs>
 
+Python automatically passes the class to `__init_subclass__` and `__class_getitem__`. You can name that first parameter `cls` in an `impl` block without adding `@classmethod`.
+
 ### Multiple `impl` blocks
 
-Allowed, and merged. They may live in different files:
+You can split methods across several `impl` blocks in the same module. Use an explicit `self` parameter when you need access to instance fields.
 
 ```python
-# domain/user.ty
 class User:
     id: int
+    name: str
 
 impl User:
-    def display(self) -> str: ...
+    def display(self) -> str:
+        return self.name
 
-# auth/admin.ty
 impl User:
-    def is_admin(self) -> bool: ...
+    def is_admin(self) -> bool:
+        return self.id == 0
 ```
 
 Both methods land on `User` at desugar time.
-
-### Methods take explicit `self`
-
-```python
-impl User:
-    def hi(self) -> str:        # ✅
-        return f"hi, {self.name}"
-
-    def hi() -> str:             # also accepted — `self` is auto-injected
-        return "hello"
-```
-
-The desugar pass injects `self` (or `cls` for `@classmethod` methods) as the first parameter if you omit it, so both forms emit identical Python. Convention is to write `self` explicitly — it documents the receiver and matches how the method body reads. Earlier docs suggested an implicit-`self` body form (bare `name` resolving to `self.name`); that is **not** implemented — the body must use `self.NAME` explicitly.
 
 ### Generic classes
 

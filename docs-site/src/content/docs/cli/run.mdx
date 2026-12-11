@@ -37,7 +37,7 @@ The VM is in-process and tree-walking — every iteration of the inner loop touc
 - **`Value::Complex` + dict-view** (since v0.11.0). `complex(re, im)` is a real VM value with arithmetic promotion across int / float, reflected dunders, and hash support. `dict.keys()` / `.values()` / `.items()` return a dict-view that repr / iterates / supports `len` / is membership-testable / is re-iterable, matching CPython.
 - **Bare `super()` rewriting** (since v0.11.0). `tyc-desugar` rewrites bare `super()` inside method bodies to the explicit `super(EnclosingClass, self)` form, so `@dataclass(slots=True)` (which orphans the `__class__` cell) no longer crashes. Explicit `super(X, y)` calls are left untouched.
 - **Dunder dispatch on user instances** (since v0.10.0, broadened in v0.11.0). Operator overloading (`__add__` + reflected forms), rich comparisons (`__eq__` / `__lt__` / …, also feeding `in` / `list.index` / `list.sort`), `__str__` / `__repr__` / `__len__` / `__getitem__` / `__contains__`, and `@property` getters / `@classmethod` `cls`-binding (inherited through bases). v0.11.0 adds `__call__` dispatch on callable instances, `__post_init__` after auto-generated construction, multi-level inheritance field accumulation across the full MRO, and a subscript `__missing__` hook (which backs `defaultdict`).
-- **Finite generators** (since v0.10.0). `yield` / `yield from` work via eager materialisation — the function runs to completion with each yielded value buffered (capped at 1M items), returning an iterator. Lazy / unbounded generators still need `--compile`.
+- **Generators.** Ordinary `yield` and `yield from` generators run lazily. When the VM cannot suspend at a yield, for example inside a loop condition, the default runner switches to compiled Python before starting the program.
 - **`type(x)` as a real type object** (since v0.10.0) — `type(x).__name__`, `type(x) == int`, `str(type(x))` → `<class 'int'>` all work.
 - **`Result[T, E]`** as a native ADT: `Ok` / `Err` are intercepted on import from `typhon_runtime`; the `?` operator works because preprocess already lowers it to an `isinstance` check against `__typhon_Err__`. Since v0.9.0 the combinator methods (`.map` / `.map_err` / `.and_then` / `.or_else`) also bind on the VM via native wrappers.
 - **Arbitrary-precision integers** (since v0.8.0 via `num_bigint::BigInt`) — `2 ** 100` and `fib(99)` compute correctly.
@@ -53,7 +53,9 @@ The VM is in-process and tree-walking — every iteration of the inner loop touc
 - **`comptime let` substitution** runs before VM interpretation (since v0.9.0) — `comptime let PORT = int(env("PORT", "8080"))` produces the same inlined literal under both modes.
 - **`class!` synthesised `__init__`** runs (since v0.9.0) — typed exceptions like `class! HttpError(Exception): code: int` work end-to-end including `except HttpError as e: print(e.code)`.
 
-`async` / `await` / `gather:` / `go` run under a *cooperative sequential* scheduler: a coroutine is forced to completion at its `await` / `asyncio.run` / `TaskGroup` / `spawn` point, so results match CPython whenever correctness doesn't depend on task *interleaving* (a producer/consumer hand-off through an `asyncio.Queue` fails loudly with a pointer to `--compile` rather than deadlocking). Features the VM still doesn't support — a `yield` the tree-walk cannot suspend (in a loop test, a `with` item, or two in one expression, which falls back to eager collection; ordinary generators are lazy and support `send()`), pydantic *validation* (`model_validate` builds the model, nested sub-models included since v1.0.0-beta.1, but never raises `ValidationError`), template strings (`t"…"`), and the long tail of the CPython stdlib — raise `NotImplementedError` at runtime, naming the responsible feature and telling you to re-run with `--compile`. (A module the VM doesn't ship never gets that far: the import scan sends the program to CPython before it starts.) `@contextmanager` and `@asynccontextmanager` generator bodies do run between setup and teardown since v1.0.0-beta.1.
+The VM schedules `async`, `await`, `gather:` and `go` cooperatively and sequentially. Use `--compile` when tasks need to interleave, for example when a producer and a consumer share an `asyncio.Queue`. Both `@contextmanager` and `@asynccontextmanager` generators can run setup and teardown on the VM.
+
+Use `--compile` for template strings. Programs that use [Pydantic validation](../../interop/pydantic/) switch to compiled Python automatically. An import the VM cannot model triggers [automatic fallback](#automatic-fallback-to-cpython).
 
 See [The Typhon VM](https://github.com/CodeHalwell/Typhon/blob/main/docs/vm.md) for the full feature table.
 
@@ -73,6 +75,8 @@ note: `sqlite3` is not modelled by the in-process VM — running via `--compile`
 ```
 
 **Programs that schedule tasks take this path too.** The VM's scheduler is sequential: it runs a coroutine to completion as soon as it is created. A program that uses `go`, `gather:`, or an `asyncio` member whose effect depends on the event loop (`create_task`, `gather`, `wait`, `wait_for`, `timeout`, `as_completed`, `TaskGroup`, `shield`, `to_thread`, the queues and locks, the event-loop accessors) would print in a different order or ignore a timeout, so it runs on CPython. A program that only awaits coroutines one after another stays on the VM.
+
+**Pydantic validation.** A `model` declaration, a `BaseModel` base or a Pydantic import triggers this switch before user code starts. Both direct construction and `model_validate` use the installed Pydantic version. Standalone scripts need Pydantic installed in the interpreter selected by `--python` or the default interpreter. Avoid `--no-fallback` for untrusted input because the VM's model support skips Pydantic validation.
 
 **`re` always takes this path.** A program that imports `re` runs on compiled CPython under a normal `tyc run`, so dynamic patterns, lookaround, backreferences and every Python regex flag keep CPython's semantics. The VM has its own `re` subset (backed by a Rust regex engine, honouring `re.ASCII` for the patterns it supports); it is used only with `--no-fallback`, where unsupported syntax or flags raise an error instead of matching differently:
 
@@ -113,9 +117,11 @@ tyc run -- --port 8080 ./input.csv
 
 ## Output modes for `--compile`
 
+**Standalone scripts.** `tyc run --compile script.ty` builds the script and its local Typhon imports in a temporary project, runs it with CPython and removes the temporary files on exit. This also applies when the VM falls back to CPython for a script. Run the project directory instead to use its build settings and dependencies. The `--no-build` flag requires a project.
+
 ### Persistent (default)
 
-`--compile` builds into the configured `out` dir (default `build/`). Subsequent runs reuse the incremental Salsa cache, and `.py.map` sidecars remain on disk so a post-crash `tyc trace` can map frames back to `.ty`.
+For a project, `--compile` builds into the configured `out` directory (default `build/`). The `.py.map` sidecars remain on disk so `tyc trace` can map frames back to `.ty` after a crash.
 
 ```bash
 tyc run --compile                  # build/ persists

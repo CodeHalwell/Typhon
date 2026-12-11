@@ -113,9 +113,10 @@ Not a PyPI package. The module lives in your project's `build/` tree and ships w
 | `.or_else(h)` | `Ok(v)` | `Ok(v)` — pass-through |
 
 ```python
-let toks: Tokens   = tokenize(src).map_err(_lex_to_pipeline)?
-let ast:  Ast      = parse(toks).map_err(_parse_to_pipeline)?
-let ty:   TypedAst = check(ast).map_err(_type_to_pipeline)?
+def compile_source(src: str) -> Result[TypedAst, PipelineError]:
+    let toks: Tokens = tokenize(src).map_err(_lex_to_pipeline)?
+    let ast: Ast = parse(toks).map_err(_parse_to_pipeline)?
+    return check(ast).map_err(_type_to_pipeline)
 ```
 
 The combinators land in v0.6.0 and work under `tyc build && python build/main.py` from that release. Since v0.9.0 they also work under `tyc run` — the VM binds them as native methods via `NativeFn` wrappers that capture the receiver, so a typecheck-clean program no longer crashes with `AttributeError: Ok has no attribute 'and_then'` under `tyc run`.
@@ -268,7 +269,11 @@ def load_port(raw: str) -> Result[int, str]:
 `EXPR rescue NAME: ERR` runs `EXPR`; on any exception it binds the exception to `NAME`, evaluates `ERR`, and propagates `Err(ERR)` to the enclosing function exactly like `?` (so the enclosing function must return a compatible `Result`). It is surface sugar for `try_result(lambda: EXPR, lambda NAME: ERR)?`, and composes with [`as!`](/Typhon/reference/unsafe/#as--the-checked-boundary-cast):
 
 ```python
-let data: dict[str, str] = json.loads(text) as! dict[str, str] rescue e: f"bad json: {e}"
+import json
+
+def parse_data(text: str) -> Result[dict[str, str], str]:
+    let data: dict[str, str] = json.loads(text) as! dict[str, str] rescue e: f"bad json: {e}"
+    return Ok(data)
 ```
 
 ### Block `rescue`

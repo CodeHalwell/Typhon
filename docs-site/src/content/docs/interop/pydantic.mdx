@@ -9,6 +9,12 @@ import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
 
 `model Foo:` emits a Pydantic `BaseModel(extra="forbid")`. Use it for data crossing a trust boundary — HTTP requests, JSON files, env-derived structures, message-queue payloads — where you want runtime validation in addition to compile-time types.
 
+<Aside type="caution" title="Keep validation enabled">
+  `tyc run` automatically uses compiled Python for programs that declare a `model` or import Pydantic. This applies to direct construction as well as `model_validate`. For standalone scripts, install Pydantic in the selected interpreter or pass `--python` to choose one that has it.
+
+  Avoid `--no-fallback` for external input. It forces the in-process VM, whose model support can accept invalid data.
+</Aside>
+
 ## A worked example
 
 <Tabs>
@@ -32,13 +38,13 @@ import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
   </TabItem>
 </Tabs>
 
-## What you get
+## What you get with Pydantic
 
 - **Compile-time type-checking** — Typhon's static rules apply.
 - **Runtime validation** — Pydantic checks types and rejects on construction.
 - **`extra="forbid"`** — unexpected fields raise `ValidationError`, not silently drop.
 - **`@dataclass`-style construction** — `UserInput(email="a@b")`.
-- **`.model_dump()` / `.model_validate()`** — for JSON serialisation. Since v0.10.0 these (plus `.model_dump_json()`) also work under the in-process VM (`tyc run`) for flat `model` classes: `model_validate(mapping)` constructs an instance from a dict, `model_dump()` returns the fields in declaration order, and `model_dump_json()` the JSON form. Nested-model validation is not type-directed in the VM yet — deeply-nested models still need `--compile`.
+- **`.model_validate()`** checks a mapping against the model. Use `.model_dump()` for a dictionary and `.model_dump_json()` for a JSON string.
 
 ## When to use `model` vs `class`
 

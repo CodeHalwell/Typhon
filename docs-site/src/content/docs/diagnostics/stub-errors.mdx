@@ -25,7 +25,7 @@ Three kinds of drift:
 
 ## When it surfaces
 
-Only when you run `tyc check --stubs`. Drift is **not** part of the default `tyc check` because the runtime-introspection step is expensive (it imports the module).
+Only when you run `tyc check --stubs`. This compares the stub and the corresponding Python source without importing the module.
 
 For thorough checking, pair `tyc check --stubs` (AST diff) with `tyc stubtest` (runtime introspection via `python -m mypy.stubtest`).
 
@@ -34,10 +34,18 @@ For thorough checking, pair `tyc check --stubs` (AST diff) with `tyc stubtest` (
 Most drift fixes itself when you update the stub:
 
 ```python
+class Redis:
+    host: str
+
 # Before — stub says the method exists but it doesn't at runtime:
 impl Redis:
     def get(self, key: str) -> str?
-    def lpop(self, key: str) -> str?    # removed from redis-py 5.x
+    def legacy_get(self, key: str) -> str?    # absent at runtime
+```
+
+```python
+class Redis:
+    host: str
 
 # After — drop the stale method:
 impl Redis:

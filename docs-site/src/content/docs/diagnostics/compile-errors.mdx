@@ -48,6 +48,9 @@ render(Widget(name="x"))    # ❌ Widget does not conform to Drawable
 **Fix:** add the missing member(s) — typically inside an `impl T:` block — with matching parameter types and return type:
 
 ```python
+class Widget:
+    name: str
+
 impl Widget:
     def draw(self) -> None:
         print(self.name)
@@ -79,7 +82,17 @@ class StrictHandler(Handler):
 **Fix:** keep the override signature compatible — accept the same-or-wider parameter types, and return the same-or-narrower type:
 
 ```python
+class Handler:
+    pass
+
+impl Handler:
+    def handle(self, event: object) -> int:
+        return 0
+
 class StrictHandler(Handler):
+    pass
+
+impl StrictHandler:
     def handle(self, event: object) -> int:    # ✅ same param type
         return len(str(event))
 ```
@@ -89,7 +102,17 @@ class StrictHandler(Handler):
 The check compares required-vs-accepted argument **ranges** rather than raw parameter counts, so an override that **adds an optional parameter** is no longer flagged — a base reference can still call it with the original argument set:
 
 ```python
+class Handler:
+    pass
+
+impl Handler:
+    def handle(self, event: object) -> int:
+        return 0
+
 class StrictHandler(Handler):
+    pass
+
+impl StrictHandler:
     def handle(self, event: object, retries: int = 3) -> int:    # ✅ not flagged
         return len(str(event))
 ```

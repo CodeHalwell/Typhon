@@ -7,26 +7,26 @@ sidebar:
 
 import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
-`Hello, world` is the smallest possible program. This page walks through a small but realistic one — a CLI that loads config at build time, parses arguments with typed errors, fetches data concurrently, and reports failures distinctly per variant. We touch maybe half the language's headline features in under 80 lines.
+`Hello, world` is the smallest possible program. This page walks through a small but realistic one — a CLI that loads config at build time, parses arguments with typed errors, fetches data concurrently, and reports failures distinctly per variant. We touch maybe half the language's headline features in about 100 lines.
 
 ## The program
 
-Imagine a CLI that takes a user ID, fetches their profile from three independent endpoints in parallel, and prints a one-line summary. If any fetch fails, the program prints a typed error and exits non-zero. The port and the database URL come from the environment at build time.
+Imagine a CLI that takes a user ID, fetches their profile from three independent endpoints in parallel, and prints a one-line summary. If any fetch fails, the program prints a typed error and exits non-zero. The port and the public API URL come from the environment at build time.
 
 ```python
 # src/main.ty
 import asyncio
 import sys
 
-# 1. Build-time config — fails the build if DATABASE_URL is unset.
-comptime let DB_URL:   str = env("DATABASE_URL")
+# 1. Build-time config — fails the build if API_URL is unset.
+comptime let API_URL:   str = env("API_URL")
 comptime let API_PORT: int = int(env("API_PORT", "8080"))
 
 # 2. Domain types — plain dataclasses, internal to the app.
 class User:
     id: int
     name: str
-    email: str?
+    email: str? = None
 
 class Post:
     id: int
@@ -80,7 +80,7 @@ def parse_user_id(argv: list[str]) -> Result[int, str]:
     if len(argv) < 2:
         return Err("usage: main <user_id>")
     let raw: str = argv[1]
-    if not raw.isdigit():
+    if not raw.isdecimal():
         return Err(f"not a number: {raw}")
     return Ok(int(raw))
 
@@ -122,17 +122,17 @@ if __name__ == "__main__":
 `comptime let` runs the compiler's sandboxed interpreter at build time and inlines the result as a literal:
 
 ```python
-comptime let DB_URL: str = env("DATABASE_URL")
+comptime let API_URL: str = env("API_URL")
 ```
 
-If `DATABASE_URL` is not set in the build environment, the build **fails** — not the first request in production. Declare required env vars in `typhon.toml` to make the contract explicit:
+If `API_URL` is not set in the build environment, the build **fails** — not the first request in production. Declare required env vars in `typhon.toml` to make the contract explicit:
 
 ```toml
 [env]
-required = ["DATABASE_URL"]
+required = ["API_URL"]
 ```
 
-In the emitted Python, `DB_URL` is a string literal. There is no runtime call to `env()`.
+In the emitted Python, `API_URL` is a string literal. Use this only for public configuration. Read credentials at runtime so they stay out of the generated code.
 
 ### 2. Domain types
 
@@ -142,7 +142,7 @@ In the emitted Python, `DB_URL` is a string literal. There is no runtime call to
     class User:
         id: int
         name: str
-        email: str?
+        email: str? = None
     ```
   </TabItem>
   <TabItem label="Emitted Python">
@@ -156,7 +156,7 @@ In the emitted Python, `DB_URL` is a string literal. There is no runtime call to
   </TabItem>
 </Tabs>
 
-Three fields. The `?` on `email` says "this is `str | None`". The constructor is generated; `User(id=1, name="alice")` works (email defaults to `None`). Behind the scenes:
+The `?` on `email` allows `str | None`. The explicit default lets you omit the field when calling the generated constructor, as in `User(id=1, name="alice")`.
 
 ### 3. Errors as a sealed union
 
@@ -231,7 +231,7 @@ The inner `match` on `LoadError` is **exhaustive** — every variant of the seal
 ## Run it
 
 ```bash
-DATABASE_URL=postgres://localhost/myapp tyc build
+API_URL=https://example.com tyc build
 python build/main.py 42
 # user-42 <u42@example.com> — 2 posts, 1 notifs
 
@@ -242,14 +242,14 @@ python build/main.py
 # error: usage: main <user_id>
 ```
 
-If you forget to set `DATABASE_URL` at build time:
+If you forget to set `API_URL` at build time:
 
 ```bash
 tyc build
-# error[tyc::comptime]: required environment variable `DATABASE_URL` is not set
+# error[tyc::comptime]: required environment variable `API_URL` is not set
 ```
 
-The build fails. Production never sees `KeyError: 'DATABASE_URL'`.
+The build fails. Production never sees `KeyError: 'API_URL'`.
 
 ## What this demonstrates
 
@@ -261,7 +261,7 @@ The build fails. Production never sees `KeyError: 'DATABASE_URL'`.
 - **`let` / `mut`** for binding immutability.
 - **`T?`** for nullable values, with flow narrowing on `is not None`.
 
-All of this fits in 80 lines. None of it requires installing anything Typhon-specific to run — `python build/main.py` is enough.
+None of it requires installing anything Typhon-specific to run — `python build/main.py` is enough.
 
 ## What we didn't use
 

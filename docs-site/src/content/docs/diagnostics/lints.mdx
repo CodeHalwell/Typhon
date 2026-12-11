@@ -69,8 +69,10 @@ output. Two forms report it:
 
 ```python
 let DB_PASSWORD: str = "hunter2"                        # ⚠ looks like a credential
-comptime let API_KEY: str = env("API_KEY", "dev-key")   # ⚠ at tyc build
+comptime let API_KEY: str = env("API_KEY", "dev-key")   # ❌ blocked by default
 ```
+
+By default the compiler refuses to read credential-named environment variables at compile time, even with a fallback value. The warning applies if you explicitly allow the read with `[env] allow` or `required`.
 
 **Fix:** read the value at runtime (`os.environ["API_KEY"]`).
 `[strictness] allow-secret-comptime = true` silences both forms. The full

@@ -15,7 +15,7 @@ Typhon has four keywords for declaring class-like types, each emitting a differe
 class User:
     id: int
     name: str = "anon"
-    email: str?
+    email: str? = None
 ```
 
 Emits `@dataclass(slots=True)`. The constructor is generated; fields with defaults can be omitted at construction time.
@@ -26,7 +26,7 @@ Emits `@dataclass(slots=True)`. The constructor is generated; fields with defaul
     class User:
         id: int
         name: str = "anon"
-        email: str?
+        email: str? = None
     ```
   </TabItem>
   <TabItem label="Emitted">

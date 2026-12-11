@@ -25,7 +25,7 @@ A CLI that takes a user ID, looks them up, and prints a one-line summary. Demons
         detail: str
 
     def parse_id(raw: str) -> Result[int, BadInput]:
-        if not raw.isdigit():
+        if not raw.isdecimal():
             return Err(BadInput(detail=f"not a number: {raw}"))
         return Ok(int(raw))
 
@@ -52,6 +52,9 @@ A CLI that takes a user ID, looks them up, and prints a one-line summary. Demons
                     case Err(NotFound(id)):
                         print(f"missing: user {id}", file=sys.stderr)
                         return 4
+                    case Err(BadInput(detail)):
+                        print(f"error: {detail}", file=sys.stderr)
+                        return 2
         return 1
 
     if __name__ == "__main__":
@@ -80,7 +83,7 @@ A CLI that takes a user ID, looks them up, and prints a one-line summary. Demons
 
 
     def parse_id(raw: str) -> Result[int, BadInput]:
-        if not raw.isdigit():
+        if not raw.isdecimal():
             return Err(BadInput(detail=f"not a number: {raw}"))
         return Ok(int(raw))
 
@@ -107,6 +110,9 @@ A CLI that takes a user ID, looks them up, and prints a one-line summary. Demons
                     case Err(NotFound(id)):
                         print(f"missing: user {id}", file=sys.stderr)
                         return 4
+                    case Err(BadInput(detail)):
+                        print(f"error: {detail}", file=sys.stderr)
+                        return 2
         return 1
 
 
@@ -139,6 +145,9 @@ def cli(user_id: str) -> None:
                 case Err(NotFound(id)):
                     click.echo(f"missing: user {id}", err=True)
                     sys.exit(4)
+                case Err(BadInput(detail)):
+                    click.echo(f"error: {detail}", err=True)
+                    sys.exit(2)
 
 if __name__ == "__main__":
     cli()

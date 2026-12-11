@@ -105,6 +105,7 @@ ys: list[int] = [transform(x) for x in xs]     # 💡 tyc::parallel_opportunity
 
 ```python
 # [python] free-threaded = true
+let xs: list[float] = [1.0, 2.0, 3.0]
 mut total: float = 0.0
 for x in xs:
     total += x        # 💡 tyc::parallel_opportunity — float reordering changes results

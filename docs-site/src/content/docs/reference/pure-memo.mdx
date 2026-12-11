@@ -114,7 +114,7 @@ This is the right shape for hot-loop helpers that aren't worth manually marking 
 ## When `@pure` fails
 
 ```python
-@pure
+@pure    # ❌ performs I/O
 def fetch(url: str) -> str:
     import urllib.request
     return urllib.request.urlopen(url).read().decode()

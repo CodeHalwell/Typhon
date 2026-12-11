@@ -48,8 +48,10 @@ Every release archive can be checked two ways. Both installers always do the fir
 **Checksum.** Each release carries a `SHA256SUMS` file. Download it next to the archive and compare:
 
 ```bash
-# macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
-sha256sum -c SHA256SUMS --ignore-missing
+# Set this to the exact archive you downloaded.
+archive='tyc-1.0.0-beta.8-x86_64-unknown-linux-gnu.tar.gz'
+# On macOS replace sha256sum with shasum -a 256.
+awk -v file="$archive" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum -c -
 ```
 
 This catches a corrupted or truncated download. It does not protect against a tampered release, because `SHA256SUMS` comes from the same place as the archive.

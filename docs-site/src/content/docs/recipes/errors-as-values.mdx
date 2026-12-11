@@ -157,11 +157,16 @@ The string-as-error pattern is fine for prototypes; it doesn't scale. Define a p
 Most code propagates a `Result` with `?` or `with`-chains. When you genuinely want to *leave* the `Result` world — a default-or-fail at the edge of a program, a script, or a test — the [unwrap/query family](/Typhon/reference/result/#unwrap--query-family) (added v0.13.0) is the intended escape hatch:
 
 ```python
-let port: int  = get_port(cfg).unwrap_or(8080)        # default on Err, never raises
-let cfg:  dict = load(path).expect("config is required at startup")   # raise on Err
-let maybe: int? = parse(raw).ok()                     # Result -> T?
-if load(path).is_ok():
-    ...
+def show_port(result: Result[int, str]) -> None:
+    let port: int = result.unwrap_or(8080)  # default on Err
+    let maybe: int? = result.ok()           # None on Err
+    if result.is_ok():
+        print(f"configured: {port}")
+    else:
+        print(f"using default: {port}")
+
+def required_port(result: Result[int, str]) -> int:
+    return result.expect("port is required at startup")  # raises on Err
 ```
 
 The eight methods are `.unwrap()`, `.expect(msg)`, `.unwrap_or(d)`, `.unwrap_or_else(f)`, `.ok()`, `.err()`, `.is_ok()`, and `.is_err()`. The `Result` method surface is closed, so a typo'd method name is caught at check time (`tyc::attribute_not_found`) rather than crashing at runtime.

@@ -4,6 +4,41 @@ All notable changes to Typhon are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely; the
 canonical phase-by-phase status lives in `docs/roadmap.md`.
 
+## Unreleased
+
+### Fixed
+
+- `tyc run` switches to compiled Python before running programs that declare
+  models or import Pydantic. This preserves validation, coercion and error
+  messages on both direct construction and `model_validate`. The explicit
+  `--no-fallback` mode still uses the VM's nonvalidating model support.
+- Native sorting now preserves stable ordering with partial comparisons,
+  including Python's ordering of `[float("nan"), 3, 1]`.
+- Updated Rust and documentation dependencies to resolve advisories and
+  replace a withdrawn Rust dependency.
+- `tyc run --compile script.ty` keeps the correct entry point when importing
+  a sibling named `main.ty`. It stages transitive and flat relative imports
+  and reports errors against the original files.
+- The checker verifies every tuple element against a sequence element type,
+  distinguishes iterables from iterators, and handles unpacked arguments,
+  method calls and `asyncio.gather(*tasks)` more accurately.
+- `impl` methods named `__init_subclass__` and `__class_getitem__` accept an
+  explicit `cls` without a duplicate receiver. The VM binds the class on
+  direct and inherited calls.
+- Python emission preserves nested format specifications, template strings
+  and unpacked class keywords. Runtime helper imports now cover exception
+  handlers, type bounds and embedded expressions.
+- The VM follows Python's iteration and comparison behavior for strict
+  `zip`, `min`, `max` and sorting, and preserves precision when rounding
+  large integers.
+- `tyc fmt` preserves higher-kinded type parameters, lazy imports, public
+  enums, `pub *`, `unsafe` blocks and comments on newtypes.
+- The language server uses unsaved sibling edits during navigation and
+  handles nullable syntax and multiline imports in completions. The VS Code
+  extension releases file watchers on restart and failed startup.
+- Corrected examples in the documentation and clarified how to verify the
+  downloaded release archive before extracting it.
+
 ## 1.0.0-beta.8 — 2026-11-29 — security review
 
 Fixes from a full security review of the toolchain, the generated code, the

@@ -13,10 +13,11 @@ for `tyc run`. The compile-and-exec path is still available behind
   generated `.py` line that needs `tyc trace` to remap.
 - A real REPL story: the VM is the loop `tyc repl` will eventually drive.
 
-The tradeoff is honest. The VM does not bring CPython with it, so anything
-that reaches into the Python ecosystem (`numpy`, `requests`, `pydantic`,
-`pandas`, …) is unavailable. When the VM hits such an import you get a
-clear `ImportError` telling you to re-run with `--compile`.
+`tyc run` switches to compiled Python before execution for unsupported
+imports and for Pydantic validation. A `model` declaration, a `BaseModel`
+base or an import from Pydantic triggers this switch. Standalone scripts
+need Pydantic installed in the selected interpreter. `--no-fallback` forces
+the VM and skips Pydantic validation.
 
 ## Usage
 
@@ -656,11 +657,10 @@ message:
   properly since v1.0.0-beta.1 — the VM hands back the same
   materialise-on-first-use proxy the emitted runtime does, rather than
   running the initialiser at the binding.)
-- **Pydantic *validation*.** `model_validate` builds the model — nested
-  models included, since v1.0.0-beta.1, and `model_dump` unwraps them back
-  to nested dicts — but it does not *validate*: a field of the wrong type
-  is stored as given rather than raising `ValidationError`. A program whose
-  output is pydantic's own error text needs `tyc build`.
+- **Pydantic validation.** The default runner uses compiled Python for
+  Pydantic models. When forced with `--no-fallback`, the VM can construct
+  and dump nested models but can store a field of the wrong type. Keep
+  fallback enabled when handling external data.
 
 If your program needs any of these, run with `--compile` for now.
 

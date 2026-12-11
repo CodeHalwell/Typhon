@@ -101,7 +101,14 @@ Enums use class-level `name = value` assignments. `class!` preserves them verbat
     ```python
     import unittest
 
+    class User:
+        id: int
+        name: str
+
     class! TestUsers(unittest.TestCase):
+        pass
+
+    impl TestUsers:
         def test_creation(self) -> None:
             let u = User(id=1, name="a")
             self.assertEqual(u.id, 1)
@@ -110,6 +117,13 @@ Enums use class-level `name = value` assignments. `class!` preserves them verbat
   <TabItem label="Emitted">
     ```python
     import unittest
+
+    import dataclasses
+
+    @dataclasses.dataclass(slots=True)
+    class User:
+        id: int
+        name: str
 
     class TestUsers(unittest.TestCase):
         def test_creation(self) -> None:

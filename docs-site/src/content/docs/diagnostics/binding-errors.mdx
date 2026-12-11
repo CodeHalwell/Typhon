@@ -169,10 +169,9 @@ Class fields with mutable defaults get the `default_factory` rewrite (see [`tyc:
 
 ```python
 def append_id(x: int, acc: list[int] | None = None) -> list[int]:
-    if acc is None:
-        acc = []
-    acc.append(x)
-    return acc
+    let items: list[int] = [] if acc is None else acc
+    items.append(x)
+    return items
 ```
 
 ## `tyc::loop_closure_capture`
@@ -215,8 +214,8 @@ def is_yes(s: str) -> bool:
 
 ```python
 def first_word(s: str) -> str:
-    if s:
-        word = s.split()[0]
+    if s.strip():
+        let word = s.split()[0]
     return word            # ⚠ `word` is not assigned on every path that reaches here
 
 def after_handler() -> str:

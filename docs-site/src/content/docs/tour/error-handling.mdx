@@ -87,15 +87,19 @@ The "compatible" check is structural: the error types must match (or unify, for 
 <Tabs>
   <TabItem label="Typhon">
     ```python
-    let port: int = parse_port(port_str)?
+    def configure(port_str: str) -> Result[int, str]:
+        let port: int = parse_port(port_str)?
+        return Ok(port)
     ```
   </TabItem>
   <TabItem label="Emitted Python">
     ```python
-    _tmp_0 = parse_port(port_str)
-    if isinstance(_tmp_0, Err):
-        return _tmp_0
-    port: int = _tmp_0.value
+    def configure(port_str: str) -> Result[int, str]:
+        __typhon_q_0__ = parse_port(port_str)
+        if isinstance(__typhon_q_0__, __typhon_Err__):
+            return __typhon_q_0__
+        port: int = __typhon_q_0__.value
+        return Ok(port)
     ```
   </TabItem>
 </Tabs>
@@ -163,11 +167,16 @@ The choice between `with`-chain + `?` and method chaining is style. `with`-chain
 The combinators above all *stay inside* the `Result` world. When you deliberately want to *leave* it — pull a default out at the edge of a program, fail loudly at startup, or ask a yes/no question — `Ok` / `Err` carry an unwrap/query family too (added v0.13.0):
 
 ```python
-let port: int   = get_port(cfg).unwrap_or(8080)        # default on Err, never raises
-let cfg:  dict  = load(path).expect("config is required at startup")   # raise on Err
-let maybe: int? = parse_port(raw).ok()                 # Result -> T?
-if load(path).is_ok():
-    ...
+def show_port(result: Result[int, str]) -> None:
+    let port: int = result.unwrap_or(8080)  # default on Err
+    let maybe: int? = result.ok()           # None on Err
+    if result.is_ok():
+        print(f"configured: {port}")
+    else:
+        print(f"using default: {port}")
+
+def required_port(result: Result[int, str]) -> int:
+    return result.expect("port is required at startup")  # raises on Err
 ```
 
 The eight methods are `.unwrap()`, `.expect(msg)`, `.unwrap_or(d)`, `.unwrap_or_else(f)`, `.ok()`, `.err()`, `.is_ok()`, and `.is_err()`. As of v0.13.0 the `Result` method surface is *closed*, so a typo'd method name is caught at check time (`tyc::attribute_not_found`) rather than crashing at runtime. See the [unwrap/query family reference](/Typhon/reference/result/#unwrap--query-family) for the full table.

@@ -15,10 +15,10 @@ Typhon's `class` is deliberately minimal: no `__init__`, no explicit `self`-in-b
 class User:
     id: int
     name: str = "anon"
-    email: str?
+    email: str? = None
 ```
 
-Three fields. Two have explicit defaults (or implicit ones — `email: str?` defaults to `None`). One is required (`id`).
+Only `id` is required. The `?` allows a caller to pass `None` for `email`. The explicit `= None` also lets them omit it.
 
 The constructor is generated for you:
 
@@ -35,7 +35,7 @@ let anon: User = User(id=2)               # name defaults to "anon", email to No
     class User:
         id: int
         name: str = "anon"
-        email: str?
+        email: str? = None
     ```
   </TabItem>
   <TabItem label="Emitted Python">
@@ -166,7 +166,10 @@ The same rule applies to generics:
 class Stack[T] frozen:            # ✅
     items: tuple[T, ...]
 
-class Stack[T] frozen(BaseStack): # ✅
+class BaseStack frozen:
+    pass
+
+class NamedStack[T] frozen(BaseStack): # ✅
     items: tuple[T, ...]
 ```
 
