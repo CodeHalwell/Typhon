@@ -3,7 +3,7 @@
 This guide covers installing the `tyc` compiler binary on **macOS,
 Linux, and Windows**. Pre-built binaries ship on every GitHub Release
 since v0.3.0; the current release is
-[v1.0.0-beta.8](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.8).
+[v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9).
 If your platform isn't listed (FreeBSD, Linux MUSL, Windows ARM64),
 build from source — see the
 [Quick start](../README.md#quick-start) section of the README.
@@ -168,7 +168,7 @@ SHA-256 of every archive. Download it next to the archive and compare:
 
 ```bash
 # Set this to the exact archive you downloaded.
-archive='tyc-1.0.0-beta.8-x86_64-unknown-linux-gnu.tar.gz'
+archive='tyc-1.0.0-beta.9-x86_64-unknown-linux-gnu.tar.gz'
 # On macOS replace sha256sum with shasum -a 256.
 awk -v file="$archive" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum -c -
 ```
@@ -235,7 +235,7 @@ list while Typhon is pre-1.0.)
    Windows:
 
    ```powershell
-   $name = 'tyc-1.0.0-beta.8-x86_64-pc-windows-msvc'  # use your release
+   $name = 'tyc-1.0.0-beta.9-x86_64-pc-windows-msvc'  # use your release
    $archive = "$name.zip"
    $line = Get-Content SHA256SUMS | Where-Object { $_.EndsWith("  $archive") }
    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash

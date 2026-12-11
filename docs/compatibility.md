@@ -73,6 +73,7 @@ deliberate exceptions. These are the ones made since v1.0.0-alpha.2:
 | beta.8 | A hand-written `model_config` that does not mention `extra` gets the project's `[emit] model-extra` (default `"forbid"`) merged in, like a model with no config. It used to fall back to pydantic's `"ignore"`. | write `extra="ignore"` in the config |
 | beta.8 | A user name starting with `__typhon_` is `tyc::reserved_name`. | rename it |
 | beta.8 | `[python] target` must be a plain version (`3.13`, `3.14t`, `3.15rc1`); `src` may not be a symlink out of the project. | — |
+| beta.9 | Default `tyc run` uses compiled Python to validate models. Standalone scripts that declare a `model` or import Pydantic now need Pydantic installed. | Select an interpreter with Pydantic using `--python PATH`. Only use `--no-fallback` if you intend to skip validation. |
 
 The VM has changed behaviour too, always towards CPython: arbitrary-precision
 integers (v0.8.0), CPython value semantics for dataclasses, sets and floats

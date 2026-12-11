@@ -2,7 +2,7 @@
 
 The full `tyc` surface. For background and design rationale, see `docs/cli.md` and `docs/long-term-plan.md`.
 
-`tyc` is a single Rust binary built from `tyc/Cargo.toml`. Each subcommand reuses the same Salsa-backed pipeline (`tyc-syntax → tyc-resolve → tyc-types → tyc-analyse → tyc-desugar → tyc-emit → tyc-format`); third-party introspection rides on the side crate `tyc-venv`. The current release is **v1.0.0-beta.8**.
+`tyc` is a single Rust binary built from `tyc/Cargo.toml`. Each subcommand reuses the same Salsa-backed pipeline (`tyc-syntax → tyc-resolve → tyc-types → tyc-analyse → tyc-desugar → tyc-emit → tyc-format`); third-party introspection rides on the side crate `tyc-venv`. The current release is **v1.0.0-beta.9**.
 
 ```bash
 # One-time: build the compiler
@@ -155,7 +155,9 @@ program's alone.
 
 **v0.3.1:** `tyc run` (VM mode) gates on the static `tyc check` pipeline first — unresolved names, type mismatches, and arity errors fail the same way `tyc check` would. Set `TYC_SKIP_CHECK=1` to bypass. `--compile` mode always gates on the full `tyc build` pipeline (no equivalent bypass).
 
-**v0.8.0:** `tyc run --compile` rejects single-file inputs up-front with an actionable error pointing at the project-style layout (compile mode requires `typhon.toml`-driven multi-file mode because the emitter writes `build/main.py` + `build/typhon_runtime/...` alongside).
+**Standalone scripts.** `tyc run --compile script.ty` stages a temporary project with the script and its local imports. In beta.9 a sibling named `main.ty` keeps its own identity, and errors refer to the original files.
+
+**Pydantic (v1.0.0-beta.9).** `tyc run` detects model declarations and Pydantic imports before execution and switches to compiled Python for validation. For a standalone script, install Pydantic in the interpreter selected by `--python` or the default interpreter. The VM alone (`--no-fallback`) does not validate model inputs.
 
 **v0.9.0:** the VM now handles multi-file projects natively. Sibling `.ty` modules under the project source root load on demand; relative imports (`from .repo import x`, `from ..pkg.users import load`) resolve through a `Value::Module` cache. `tyc run --compile` now spawns `python -m <pkg>.main` instead of `python build/main.py` so relative imports in the entry point resolve correctly under the compiled path too. The VM also gained `Result` combinators, write/append/binary `open()` modes, class patterns on built-in types, `frozenset` dict keys, deep `freeze let`, comptime substitution, `lazy import np = numpy`, `class!` exception fields, `dataclasses.field(default_factory=...)` per-instance factories, and native shims for `collections.deque` / `heapq` / `contextlib` / `pydantic`. See [RUNTIME.md](RUNTIME.md) §2.4–§2.4c for the full surface.
 

@@ -4,16 +4,21 @@ All notable changes to Typhon are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely; the
 canonical phase-by-phase status lives in `docs/roadmap.md`.
 
-## Unreleased
+## 1.0.0-beta.9 — 2026-12-11 — runtime and tooling fixes
+
+### Changed
+
+- `tyc run` now uses compiled Python for programs that declare a `model`,
+  inherit from `BaseModel` or import Pydantic. For standalone scripts, install
+  Pydantic in the Python environment used by `tyc run`. Use `--python PATH`
+  to select the interpreter. The VM-only `--no-fallback` mode still skips
+  validation.
 
 ### Fixed
 
-- `tyc run` switches to compiled Python before running programs that declare
-  models or import Pydantic. This preserves validation, coercion and error
-  messages on both direct construction and `model_validate`. The explicit
-  `--no-fallback` mode still uses the VM's nonvalidating model support.
-- Native sorting now preserves stable ordering with partial comparisons,
-  including Python's ordering of `[float("nan"), 3, 1]`.
+- Direct construction and `model_validate` now both apply Pydantic's
+  validation and coercion rules under the default `tyc run`.
+- Native sorting now matches Python's ordering of `[float("nan"), 3, 1]`.
 - Updated Rust and documentation dependencies to resolve advisories and
   replace a withdrawn Rust dependency.
 - `tyc run --compile script.ty` keeps the correct entry point when importing
@@ -29,13 +34,15 @@ canonical phase-by-phase status lives in `docs/roadmap.md`.
   and unpacked class keywords. Runtime helper imports now cover exception
   handlers, type bounds and embedded expressions.
 - The VM follows Python's iteration and comparison behavior for strict
-  `zip`, `min`, `max` and sorting, and preserves precision when rounding
+  `zip`, `min` and `max`, and preserves precision when rounding
   large integers.
 - `tyc fmt` preserves higher-kinded type parameters, lazy imports, public
   enums, `pub *`, `unsafe` blocks and comments on newtypes.
 - The language server uses unsaved sibling edits during navigation and
   handles nullable syntax and multiline imports in completions. The VS Code
   extension releases file watchers on restart and failed startup.
+- `tyc install skill` now includes the missing `rescue` example listed in
+  the reference index.
 - Corrected examples in the documentation and clarified how to verify the
   downloaded release archive before extracting it.
 

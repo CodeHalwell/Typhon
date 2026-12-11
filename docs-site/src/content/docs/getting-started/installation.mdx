@@ -20,7 +20,7 @@ Pre-built, checksum-verified binaries ship on every [GitHub Release](https://git
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalwell/typhon/main/install.sh | sh
 ```
 
-The installer detects your platform, downloads the matching archive, verifies its SHA-256 against the release manifest over TLS, checks its [build provenance](#verifying-a-download) when the GitHub CLI is available, and installs `tyc` to a per-user directory (no `sudo`). Pin a version with `--version=v1.0.0-beta.8` (or `TYPHON_VERSION=…`).
+The installer detects your platform, downloads the matching archive, verifies its SHA-256 against the release manifest over TLS, checks its [build provenance](#verifying-a-download) when the GitHub CLI is available, and installs `tyc` to a per-user directory (no `sudo`). Pin a version with `--version=v1.0.0-beta.9` (or `TYPHON_VERSION=…`).
 
 </TabItem>
 <TabItem label="Windows (PowerShell)">
@@ -49,7 +49,7 @@ Every release archive can be checked two ways. Both installers always do the fir
 
 ```bash
 # Set this to the exact archive you downloaded.
-archive='tyc-1.0.0-beta.8-x86_64-unknown-linux-gnu.tar.gz'
+archive='tyc-1.0.0-beta.9-x86_64-unknown-linux-gnu.tar.gz'
 # On macOS replace sha256sum with shasum -a 256.
 awk -v file="$archive" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum -c -
 ```
@@ -80,7 +80,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalw
 tyc --version
 ```
 
-The current prerelease prints `tyc 1.0.0-beta.8`. If the command is not found, open a new terminal and check that the install directory is on your `PATH`. See [troubleshooting](#troubleshooting) for compiler and editor setup issues.
+The current prerelease prints `tyc 1.0.0-beta.9`. If the command is not found, open a new terminal and check that the install directory is on your `PATH`. See [troubleshooting](#troubleshooting) for compiler and editor setup issues.
 
 ## Prerequisites (build from source)
 

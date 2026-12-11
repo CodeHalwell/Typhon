@@ -1,9 +1,9 @@
 # Typhon reference examples
 
 Curated, **compile-clean** single-file `.ty` programs, one feature area each.
-Every file is lifted verbatim from the project's `examples/` corpus, so each one
-type-checks under `tyc check` and runs under both `tyc run` (in-process VM) and
-`tyc build && python build/main.py` on the matching release.
+Check an example with `tyc check FILE.ty` and run it with `tyc run FILE.ty`.
+For examples that declare a `model`, use a Python environment with Pydantic
+installed. The default runner uses compiled Python for validation.
 
 Read them in order the first time — they build on each other. When you need the
 authoritative prose for a feature, follow the cross-reference back into the skill
