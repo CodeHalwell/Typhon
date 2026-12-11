@@ -28,6 +28,12 @@ pub use ruff::{
 };
 pub use ruff_python_ast as ast;
 
+/// Python binds these hooks to the class even without an explicit
+/// `@classmethod` decorator. An explicit `@staticmethod` takes precedence.
+pub fn is_implicit_classmethod(name: &str) -> bool {
+    matches!(name, "__init_subclass__" | "__class_getitem__")
+}
+
 /// Names among `pure` / `memo` / `gatherable` that a module *defines or
 /// imports for itself*.
 ///

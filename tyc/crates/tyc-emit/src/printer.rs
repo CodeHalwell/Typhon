@@ -494,11 +494,7 @@ impl Emitter {
                         if !first {
                             self.write(", ");
                         }
-                        if let Some(arg) = &kw.arg {
-                            self.write(arg.as_str());
-                            self.write("=");
-                        }
-                        self.emit_expr(&kw.value);
+                        self.emit_keyword(kw);
                         first = false;
                     }
                     self.write(")");
@@ -979,11 +975,16 @@ impl Emitter {
         &mut self,
         elements: &ruff_python_ast::InterpolatedStringElements,
         outer: char,
+        in_format_spec: bool,
     ) {
         for elem in elements {
             match elem {
                 InterpolatedStringElement::Literal(lit) => {
-                    self.write(&escape_python_fstring_literal(&lit.value, outer));
+                    self.write(&escape_python_fstring_literal(
+                        &lit.value,
+                        outer,
+                        in_format_spec,
+                    ));
                 }
                 InterpolatedStringElement::Interpolation(interp) => {
                     // PEP 501 debug f-string: `f"{x=}"` carries
@@ -1002,7 +1003,19 @@ impl Emitter {
                         self.write(dt.as_str());
                     } else {
                         self.open_interpolation(&interp.expression);
-                        self.emit_expr(&interp.expression);
+                        // A bare lambda's colon starts the format spec,
+                        // including in the final arm of a conditional.
+                        let mut tail = interp.expression.as_ref();
+                        while let Expr::If(i) = tail {
+                            tail = &i.orelse;
+                        }
+                        if matches!(tail, Expr::Lambda(_)) {
+                            self.write("(");
+                            self.emit_expr(&interp.expression);
+                            self.write(")");
+                        } else {
+                            self.emit_expr(&interp.expression);
+                        }
                     }
                     // Emit `!r` / `!s` / `!a` conversion flags
                     // — these are stripped by default by the
@@ -1020,18 +1033,9 @@ impl Emitter {
                     // (`f"{n:>{width}}"`).
                     if let Some(spec) = &interp.format_spec {
                         self.write(":");
-                        for spec_elem in &spec.elements {
-                            match spec_elem {
-                                InterpolatedStringElement::Literal(lit) => {
-                                    self.write(&escape_python_fstring_literal(&lit.value, outer));
-                                }
-                                InterpolatedStringElement::Interpolation(nested) => {
-                                    self.open_interpolation(&nested.expression);
-                                    self.emit_expr(&nested.expression);
-                                    self.close_interpolation(&nested.expression);
-                                }
-                            }
-                        }
+                        // Nested fields can carry their own conversion,
+                        // debug text and format spec, e.g. `{7:{3:02}}`.
+                        self.emit_interpolated_elements(&spec.elements, outer, true);
                     }
                     // The close separator only exists to keep
                     // the *expression's* trailing `}` from
@@ -1416,10 +1420,10 @@ impl Emitter {
                             // (`"{" f"{x}"`) is re-emitted inside one f-string,
                             // so its braces must be doubled like any other
                             // f-string literal text.
-                            self.write(&escape_python_fstring_literal(lit.as_str(), outer));
+                            self.write(&escape_python_fstring_literal(lit.as_str(), outer, false));
                         }
                         FStringPart::FString(inner) => {
-                            self.emit_interpolated_elements(&inner.elements, outer);
+                            self.emit_interpolated_elements(&inner.elements, outer, false);
                         }
                     }
                 }
@@ -1440,7 +1444,7 @@ impl Emitter {
                     self.fstring_quote_stack.push(outer);
                     self.write("t");
                     self.write_char(outer);
-                    self.emit_interpolated_elements(&part.elements, outer);
+                    self.emit_interpolated_elements(&part.elements, outer, false);
                     self.write_char(outer);
                     self.fstring_quote_stack.pop();
                 }
@@ -2309,11 +2313,15 @@ fn escape_triple_quoted_string(s: &str, quote: char) -> String {
 /// literal `{` back into an interpolation opener (`f"{ \"a\": 1 }"` would
 /// re-parse as `f"<expr>"` with `\"a\": 1` as the expression, which is a
 /// syntax error).
-fn escape_python_fstring_literal(s: &str, quote: char) -> String {
+fn escape_python_fstring_literal(s: &str, quote: char, in_format_spec: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
+            // In a format spec `{{` begins a nested expression, and
+            // `}}` closes fields. Preserve literal fill braces as escapes.
+            '{' if in_format_spec => out.push_str("\\x7b"),
+            '}' if in_format_spec => out.push_str("\\x7d"),
             '{' => out.push_str("{{"),
             '}' => out.push_str("}}"),
             c if c == quote => {
@@ -2834,6 +2842,49 @@ mod tests {
             out.contains("{{"),
             "the literal brace must be doubled; got: {out}"
         );
+    }
+
+    #[test]
+    fn class_header_keeps_keyword_unpacking() {
+        // Dropping `**` makes the mapping a positional base class.
+        let out = round_trip(
+            "options = {'metaclass': type}\nclass Sample(**options):\n    pass\nprint(Sample.__name__)\n",
+        );
+        assert!(out.contains("class Sample(**options):"), "{out}");
+        if let Some(py) = python() {
+            assert_eq!(run_python(&py, &out), "Sample\n");
+        }
+    }
+
+    #[test]
+    fn nested_format_fields_keep_conversions_debug_text_and_specs() {
+        // Dropping the inner format spec silently changes "007" to "  7".
+        let src = "print(f\"{7:{3:02}} {7:{3!s:0>2}} {7:{3=}}\")\n";
+        let out = round_trip(src);
+        assert!(out.contains("{7:{3:02}} {7:{3!s:0>2}} {7:{3=}}"), "{out}");
+        let template = round_trip("t = t\"{7:{3!s:0>2}}\"\n");
+        assert!(template.contains("{7:{3!s:0>2}}"), "{template}");
+        if let Some(py) = python() {
+            assert_eq!(run_python(&py, &out), "007 007 337\n");
+        }
+    }
+
+    #[test]
+    fn format_fill_braces_are_escaped_inside_the_spec() {
+        let out = round_trip("print(f\"{3:\\x7b<3} {3:\\x7d<3}\")\n");
+        assert!(out.contains("{3:\\x7b<3} {3:\\x7d<3}"), "{out}");
+        if let Some(py) = python() {
+            assert_eq!(run_python(&py, &out), "3{{ 3}}\n");
+        }
+    }
+
+    #[test]
+    fn interpolation_keeps_lambda_colon_separate_from_format_spec() {
+        let out = round_trip("print(f\"{(lambda: 3)} {7 if True else (lambda: 3)}\")\n");
+        assert!(out.contains("{(lambda: 3)}"), "{out}");
+        if let Some(py) = python() {
+            assert!(run_python(&py, &out).ends_with(" 7\n"));
+        }
     }
 
     /// A t-string's literal `{{` / `}}` must stay doubled. Written back

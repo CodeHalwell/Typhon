@@ -1198,8 +1198,8 @@ pub fn install(interp: &mut Interpreter) {
         }
     });
 
-    native!("min", |i, args| reduce_minmax(i, args, true));
-    native!("max", |i, args| reduce_minmax(i, args, false));
+    native!("min", |i, args| reduce_minmax(i, args, &[], true));
+    native!("max", |i, args| reduce_minmax(i, args, &[], false));
 
     native!("sum", |i, args| {
         let mut args = args.into_iter();
@@ -1217,36 +1217,7 @@ pub fn install(interp: &mut Interpreter) {
         builtin_sum(i, iterable, start)
     });
 
-    native!("sorted", |i, args| {
-        let it = i.make_iter(
-            args.into_iter()
-                .next()
-                .ok_or_else(|| type_error("sorted() requires an iterable"))?,
-        )?;
-        let mut out: Vec<Value> = Vec::new();
-        i.drain_iter(&it, &mut out)?;
-        // Honour a user `__lt__` on instances via `value_cmp` (the dunder-blind
-        // `py_cmp` treats every instance pair as equal, leaving the list
-        // unsorted). `sort_by` can't return `Result`, so capture the first
-        // comparison error and surface it after the sort completes.
-        let mut sort_error: Option<Unwind> = None;
-        out.sort_by(|a, b| {
-            if sort_error.is_some() {
-                return std::cmp::Ordering::Equal;
-            }
-            match sort_ordering(i, a, b) {
-                Ok(o) => o,
-                Err(e) => {
-                    sort_error = Some(e);
-                    std::cmp::Ordering::Equal
-                }
-            }
-        });
-        if let Some(e) = sort_error {
-            return Err(e);
-        }
-        Ok(Value::List(Rc::new(RefCell::new(out))))
-    });
+    native!("sorted", |i, args| builtin_sorted(i, args, &[]));
 
     native!("reversed", |i, args| {
         let seq = args
@@ -1337,18 +1308,7 @@ pub fn install(interp: &mut Interpreter) {
         }
     });
 
-    native!("zip", |i, args| {
-        let mut inners = Vec::new();
-        for a in args {
-            let inner = i.make_iter(a)?;
-            if let Value::Iter(it) = inner {
-                inners.push(it);
-            }
-        }
-        Ok(Value::Iter(Rc::new(RefCell::new(IterState::Zip {
-            inners,
-        }))))
-    });
+    native!("zip", |i, args| zip_iter(i, args, false));
 
     native!("map", |i, mut args| {
         if args.len() < 2 {
@@ -1360,13 +1320,7 @@ pub fn install(interp: &mut Interpreter) {
         // on a zip and each tuple is spread over `f`'s parameters.
         let star = args.len() > 1;
         let inner = if star {
-            let mut inners = Vec::with_capacity(args.len());
-            for a in args {
-                if let Value::Iter(it) = i.make_iter(a)? {
-                    inners.push(it);
-                }
-            }
-            Value::Iter(Rc::new(RefCell::new(IterState::Zip { inners })))
+            zip_iter(i, args, false)?
         } else {
             i.make_iter(args.remove(0))?
         };
@@ -1509,6 +1463,15 @@ pub fn install(interp: &mut Interpreter) {
             Some(Value::Bool(b)) => Some(Value::Int(VmInt::from(*b as i64))),
             other => other.cloned(),
         };
+        // Keep the sign of an arbitrarily large precision when clipping it
+        // to the machine-sized exponent used by both numeric paths.
+        let precision = |n: &Value| match n {
+            Value::Int(v) => {
+                Ok(v.to_i64()
+                    .unwrap_or(if v.is_negative() { i64::MIN } else { i64::MAX }))
+            }
+            other => other.to_int(),
+        };
         match first.as_ref() {
             // round(int, ndigits): non-negative ndigits is a no-op; a negative
             // ndigits rounds to tens/hundreds/… (half-to-even, staying an int).
@@ -1517,17 +1480,19 @@ pub fn install(interp: &mut Interpreter) {
                 use num_traits::Zero;
                 match args.get(1) {
                     Some(n) if !matches!(n, Value::None) => {
-                        let nd = n.to_int()?;
+                        let nd = precision(n)?;
                         if nd >= 0 {
                             Ok(Value::Int(i.clone()))
-                        } else if -nd > 10_000 {
-                            // Any in-memory integer rounds to 0 once the place
-                            // value exceeds its digit count; cap to avoid an
-                            // OOM/DoS building 10**(huge) (review: gemini).
+                        } else if nd.unsigned_abs() > i.bits() / 3 {
+                            // 10**d > 2**(3*d). Only skip building the divisor
+                            // if it is certainly more than twice the magnitude.
                             Ok(Value::Int(VmInt::from(0i64)))
                         } else {
+                            let places = u32::try_from(nd.unsigned_abs())
+                                .map_err(|_| crate::limits::memory_error())?;
+                            crate::limits::ensure_int_bits(u128::from(places) * 4, true)?;
                             let ib = i.to_bigint();
-                            let p = num_bigint::BigInt::from(10).pow((-nd) as u32);
+                            let p = num_bigint::BigInt::from(10).pow(places);
                             // Floor-divide so the remainder is always in [0, p).
                             let q = ib.div_floor(&p);
                             let r = &ib - &q * &p;
@@ -1559,14 +1524,7 @@ pub fn install(interp: &mut Interpreter) {
                         // itself past the last representable decimal place and
                         // a signed zero before the largest one
                         // (`NDIGITS_MAX` / `NDIGITS_MIN` in floatobject.c).
-                        let n: i64 = match n {
-                            Value::Int(v) => v.to_i64().unwrap_or(if v.is_negative() {
-                                i64::MIN
-                            } else {
-                                i64::MAX
-                            }),
-                            other => other.to_int()?,
-                        };
+                        let n = precision(n)?;
                         if !x.is_finite() || n > 323 {
                             return Ok(Value::Float(x));
                         }
@@ -2742,58 +2700,300 @@ fn class_in_chain_rc(c: &Rc<crate::value::Class>, target: &Rc<crate::value::Clas
     c.bases.iter().any(|b| class_in_chain_rc(b, target))
 }
 
-/// The ordering a sort should use for one pair, asked the way CPython's sort
-/// asks it: `a < b`, then `b < a`. A pair where neither holds is a tie, which
-/// is how a NaN survives `sorted()` without raising.
-fn sort_ordering(
+/// Find a natural run as in CPython 3.13. The order of comparisons
+/// matters: neither direction of `<` holds for a NaN, and a user-defined
+/// comparison may have side effects or raise. Extend short runs by binary
+/// insertion, placing a new item after any existing ties.
+fn sort_run<T>(
+    items: &mut [T],
+    min_run: usize,
+    lt: &mut impl FnMut(&T, &T) -> Result<bool, Unwind>,
+) -> Result<usize, Unwind> {
+    let mut n = 1;
+    while n < items.len() && !lt(&items[n], &items[n - 1])? {
+        n += 1;
+    }
+    // A nondecreasing prefix followed by a drop can start a descending
+    // run if the prefix is all ties. Reverse each group of ties before
+    // reversing the whole run, preserving the order of equal keys.
+    if n < items.len() && (n == 1 || !lt(&items[0], &items[n - 1])?) {
+        items[..n].reverse();
+        let mut group = n;
+        n += 1;
+        while n < items.len() {
+            if lt(&items[n], &items[n - 1])? {
+                items[group..n].reverse();
+                group = n;
+            } else if lt(&items[n - 1], &items[n])? {
+                break;
+            }
+            n += 1;
+        }
+        items[group..n].reverse();
+        items[..n].reverse();
+        // After reversal the following items may already be in order.
+        while n < items.len() && !lt(&items[n], &items[n - 1])? {
+            n += 1;
+        }
+    }
+    while n < min_run.min(items.len()) {
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if lt(&items[n], &items[mid])? {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        items[lo..=n].rotate_right(1);
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Merge two adjacent runs. Record the destination of each element before
+/// moving anything, so an exception leaves both runs intact. Using indices
+/// avoids cloning VM values and keeps the merge safe for inconsistent `<`.
+fn merge_runs<T>(
+    items: &mut [T],
+    mid: usize,
+    dest: &mut Vec<usize>,
+    lt: &mut impl FnMut(&T, &T) -> Result<bool, Unwind>,
+) -> Result<(), Unwind> {
+    dest.clear();
+    crate::limits::try_reserve_items(dest, items.len())?;
+    dest.resize(items.len(), 0);
+    let (mut left, mut right) = (0, mid);
+    for rank in 0..items.len() {
+        if left == mid || (right < items.len() && lt(&items[right], &items[left])?) {
+            dest[right] = rank;
+            right += 1;
+        } else {
+            dest[left] = rank;
+            left += 1;
+        }
+    }
+    // Each swap puts one element at its final position.
+    for i in 0..items.len() {
+        while dest[i] != i {
+            let j = dest[i];
+            items.swap(i, j);
+            dest.swap(i, j);
+        }
+    }
+    Ok(())
+}
+
+/// Use CPython 3.13's minimum run length and Powersort merge order. Only
+/// the binary insertion path is needed for lists shorter than 64 elements.
+fn sort_runs<T>(
+    items: &mut [T],
+    mut lt: impl FnMut(&T, &T) -> Result<bool, Unwind>,
+) -> Result<(), Unwind> {
+    let len = items.len();
+    if len < 2 {
+        return Ok(());
+    }
+    let mut min_run = len;
+    let mut round_up = 0;
+    while min_run >= 64 {
+        round_up |= min_run & 1;
+        min_run >>= 1;
+    }
+    min_run += round_up;
+
+    let mut start = 0;
+    let mut end = sort_run(items, min_run, &mut lt)?;
+    let mut pending = Vec::new();
+    let mut dest = Vec::new();
+    while end < len {
+        let next = end + sort_run(&mut items[end..], min_run, &mut lt)?;
+        // The common binary prefix of two adjacent run midpoints gives
+        // their merge depth. Scale positions to fractions with 64 binary
+        // digits, enough to distinguish adjacent positions in any slice.
+        let midpoint = |a: usize, b: usize| ((a as u128 + b as u128) << 63) / len as u128;
+        let depth = (midpoint(start, end) ^ midpoint(end, next)).leading_zeros();
+        while let Some(&(prev, prev_depth)) = pending.last() {
+            if prev_depth <= depth {
+                break;
+            }
+            pending.pop();
+            merge_runs(&mut items[prev..end], start - prev, &mut dest, &mut lt)?;
+            start = prev;
+        }
+        pending.push((start, depth));
+        start = end;
+        end = next;
+    }
+    while let Some((prev, _)) = pending.pop() {
+        merge_runs(&mut items[prev..], start - prev, &mut dest, &mut lt)?;
+        start = prev;
+    }
+    Ok(())
+}
+
+fn stable_sort<T>(
     interp: &mut Interpreter,
-    a: &Value,
-    b: &Value,
-) -> Result<std::cmp::Ordering, Unwind> {
-    use ruff_python_ast::CmpOp;
-    if interp.cmp_op(CmpOp::Lt, a, b)? {
-        return Ok(std::cmp::Ordering::Less);
+    items: &mut [T],
+    reverse: bool,
+    key: impl Fn(&T) -> &Value,
+) -> Result<(), Unwind> {
+    // Two reversals keep the sort stable and preserve the direction of
+    // every less-than comparison. Undo the first even on an exception.
+    if reverse {
+        items.reverse();
     }
-    if interp.cmp_op(CmpOp::Lt, b, a)? {
-        return Ok(std::cmp::Ordering::Greater);
+    let result = sort_runs(items, |a, b| {
+        interp.cmp_op(ruff_python_ast::CmpOp::Lt, key(a), key(b))
+    });
+    if reverse {
+        items.reverse();
     }
-    Ok(std::cmp::Ordering::Equal)
+    result
+}
+
+fn sort_list(
+    interp: &mut Interpreter,
+    list: &RefCell<Vec<Value>>,
+    kwargs: &[(String, Value)],
+) -> Result<(), Unwind> {
+    let mut reverse = false;
+    let mut key = None;
+    for (k, v) in kwargs {
+        match k.as_str() {
+            "reverse" => reverse = interp.is_truthy(v)?,
+            "key" if matches!(v, Value::None) => (),
+            "key" => key = Some(v),
+            _ => {
+                return Err(type_error(format!(
+                    "sort() got an unexpected keyword argument '{k}'"
+                )))
+            }
+        }
+    }
+    // As in CPython the list looks empty while user code runs. Restore it
+    // even if a key or comparison failed, and discard any mutations.
+    let mut items = list.take();
+    let result = (|| {
+        if let Some(f) = key {
+            let mut keyed = Vec::new();
+            crate::limits::try_reserve_items(&mut keyed, items.len())?;
+            for v in &items {
+                let k = interp.call_value(f.clone(), vec![v.clone()], &[])?;
+                keyed.push((k, v.clone()));
+            }
+            let result = stable_sort(interp, &mut keyed, reverse, |(k, _)| k);
+            for (item, (_, v)) in items.iter_mut().zip(keyed) {
+                *item = v;
+            }
+            result
+        } else {
+            stable_sort(interp, &mut items, reverse, |v| v)
+        }
+    })();
+    let mutations = list.replace(items);
+    result?;
+    if mutations.capacity() != 0 {
+        return Err(value_error("list modified during sort"));
+    }
+    Ok(())
+}
+
+fn builtin_sorted(
+    interp: &mut Interpreter,
+    args: Vec<Value>,
+    kwargs: &[(String, Value)],
+) -> Result<Value, Unwind> {
+    if args.len() != 1 {
+        return Err(type_error(format!(
+            "sorted expected 1 argument, got {}",
+            args.len()
+        )));
+    }
+    let it = interp.make_iter(args.into_iter().next().unwrap())?;
+    let mut items = Vec::new();
+    interp.drain_iter(&it, &mut items)?;
+    let list = Rc::new(RefCell::new(items));
+    sort_list(interp, &list, kwargs)?;
+    Ok(Value::List(list))
+}
+
+fn zip_iter(interp: &mut Interpreter, args: Vec<Value>, strict: bool) -> Result<Value, Unwind> {
+    let mut inners = Vec::with_capacity(args.len());
+    for arg in args {
+        let Value::Iter(it) = interp.make_iter(arg)? else {
+            unreachable!()
+        };
+        inners.push(it);
+    }
+    Ok(Value::Iter(Rc::new(RefCell::new(IterState::Zip {
+        inners,
+        strict,
+    }))))
 }
 
 fn reduce_minmax(
     interp: &mut Interpreter,
     mut args: Vec<Value>,
+    kwargs: &[(String, Value)],
     want_min: bool,
 ) -> Result<Value, Unwind> {
-    let candidates: Vec<Value> = if args.len() == 1 {
-        let it = interp.make_iter(args.remove(0))?;
-        let mut out = Vec::new();
-        interp.drain_iter(&it, &mut out)?;
-        out
+    use ruff_python_ast::CmpOp;
+    let (name, op) = if want_min {
+        ("min", CmpOp::Lt)
     } else {
-        args
+        ("max", CmpOp::Gt)
     };
-    let mut iter = candidates.into_iter();
-    let mut best = iter.next().ok_or_else(|| {
-        value_error(format!(
-            "{}() iterable argument is empty",
-            if want_min { "min" } else { "max" }
-        ))
-    })?;
-    // CPython's `min`/`max` only ever ask `v < best` / `v > best`, so a
-    // comparison that is simply false — a NaN against a number — leaves the
-    // running best alone instead of raising: `max(1, nan)` is `1` and
-    // `max(nan, 1)` is `nan`. A genuinely incomparable pair (`max(1, "a")`)
-    // still raises, from the operator. Going through the operator also keeps
-    // a user-defined `__lt__` / `__gt__` on instances honoured.
-    let op = if want_min {
-        ruff_python_ast::CmpOp::Lt
+    if args.is_empty() {
+        return Err(type_error(format!(
+            "{name} expected at least 1 argument, got 0"
+        )));
+    }
+    let mut key = None;
+    let mut default = None;
+    for (k, v) in kwargs {
+        match k.as_str() {
+            "key" if matches!(v, Value::None) => (),
+            "key" => key = Some(v),
+            "default" => default = Some(v),
+            _ => {
+                return Err(type_error(format!(
+                    "{name}() got unexpected keyword: '{k}'"
+                )))
+            }
+        }
+    }
+    // Step the iterator between key calls. Draining it first runs the
+    // generator ahead of side effects and consumes items beyond an error.
+    let iterable = if args.len() == 1 {
+        args.remove(0)
     } else {
-        ruff_python_ast::CmpOp::Gt
+        if default.is_some() {
+            return Err(type_error(format!(
+                "Cannot specify a default for {name}() with multiple positional arguments"
+            )));
+        }
+        Value::Tuple(Rc::new(args))
     };
-    for v in iter {
-        if interp.cmp_op(op, &v, &best)? {
-            best = v;
+    let it = interp.make_iter(iterable)?;
+    let Some(mut best) = interp.iter_next(&it)? else {
+        return default
+            .cloned()
+            .ok_or_else(|| value_error(format!("{name}() iterable argument is empty")));
+    };
+    let key_of = |interp: &mut Interpreter, candidate: &Value| match key {
+        Some(f) => interp.call_value(f.clone(), vec![candidate.clone()], &[]),
+        None => Ok(candidate.clone()),
+    };
+    let mut best_key = key_of(interp, &best)?;
+    while let Some(candidate) = interp.iter_next(&it)? {
+        let candidate_key = key_of(interp, &candidate)?;
+        // Ask only the requested comparison. Ties and unordered pairs
+        // (including NaN) keep the first value, even with a key function.
+        if interp.cmp_op(op, &candidate_key, &best_key)? {
+            best = candidate;
+            best_key = candidate_key;
         }
     }
     Ok(best)
@@ -13888,80 +14088,10 @@ fn list_method(
             Ok(Value::None)
         }
         "sort" => {
-            let mut reverse = false;
-            let mut key_fn: Option<Value> = None;
-            for (k, v) in &kw {
-                match k.as_str() {
-                    "reverse" => reverse = v.truthy(),
-                    "key" => key_fn = Some(v.clone()).filter(|v| !matches!(v, Value::None)),
-                    _ => {
-                        return Err(type_error(format!(
-                            "sort() got an unexpected keyword argument '{}'",
-                            k
-                        )))
-                    }
-                }
+            if !args.is_empty() {
+                return Err(type_error("sort() takes no positional arguments"));
             }
-            let mut items = l.borrow().clone();
-            // `sort_by` closures can't return `Result`, so capture the first
-            // error (from a user `__lt__`/`__eq__`) and surface it afterwards.
-            let mut sort_error: Option<Unwind> = None;
-            if let Some(f) = key_fn {
-                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
-                for v in items {
-                    let kv = interp.call_value(f.clone(), vec![v.clone()], &[])?;
-                    keyed.push((kv, v));
-                }
-                keyed.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match interp.value_cmp(&a.0, &b.0) {
-                        // Reverse the comparator (not the sorted list) so equal
-                        // keys keep their original relative order — CPython's
-                        // `sort(reverse=True)` is stable.
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-                items = keyed.into_iter().map(|(_, v)| v).collect();
-            } else {
-                items.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match interp.value_cmp(a, b) {
-                        // Stable reverse: flip the comparator, not the list.
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-            }
-            *l.borrow_mut() = items;
+            sort_list(interp, l, &kw)?;
             Ok(Value::None)
         }
         "copy" => Ok(Value::List(Rc::new(RefCell::new(l.borrow().clone())))),
@@ -15627,196 +15757,10 @@ pub fn call_with_kwargs(
                     return Err(type_error(format!("zip() got unexpected keyword: '{}'", k)));
                 }
             }
-            if !strict {
-                let mut inners = Vec::new();
-                for a in args {
-                    if let Value::Iter(it) = interp.make_iter(a)? {
-                        inners.push(it);
-                    }
-                }
-                return Ok(Value::Iter(Rc::new(RefCell::new(IterState::Zip {
-                    inners,
-                }))));
-            }
-            // Strict mode: materialise each iterable so we can check that
-            // every column has the same length (CPython raises ValueError).
-            let columns: Vec<Vec<Value>> = args
-                .into_iter()
-                .map(|a| -> Result<Vec<Value>, Unwind> {
-                    let it = interp.make_iter(a)?;
-                    let mut out = Vec::new();
-                    interp.drain_iter(&it, &mut out)?;
-                    Ok(out)
-                })
-                .collect::<Result<_, _>>()?;
-            // CPython names the offending argument: the first iterable to run
-            // dry decides the verb — if it is argument 1, the first later
-            // iterable that still has items is "longer"; otherwise the dry one
-            // is "shorter than argument(s) 1[-i]".
-            let len = columns.iter().map(|c| c.len()).min().unwrap_or(0);
-            if columns.iter().any(|c| c.len() != len) {
-                let dry = columns.iter().position(|c| c.len() == len).unwrap_or(0);
-                let (verb, arg) = if dry == 0 {
-                    (
-                        "longer",
-                        columns.iter().position(|c| c.len() > len).unwrap_or(1),
-                    )
-                } else {
-                    ("shorter", dry)
-                };
-                let others = if arg == 1 {
-                    " ".to_string()
-                } else {
-                    "s 1-".to_string()
-                };
-                return Err(value_error(format!(
-                    "zip() argument {} is {verb} than argument{others}{arg}",
-                    arg + 1
-                )));
-            }
-            let mut rows: Vec<Value> = Vec::with_capacity(len);
-            for row in 0..len {
-                let tup: Vec<Value> = columns.iter().map(|c| c[row].clone()).collect();
-                rows.push(Value::Tuple(Rc::new(tup)));
-            }
-            Ok(Value::Iter(Rc::new(RefCell::new(IterState::List {
-                items: Rc::new(RefCell::new(rows)),
-                index: 0,
-            }))))
+            zip_iter(interp, args, strict)
         }
-        "min" | "max" => {
-            let want_min = n.name == "min";
-            // Gather candidates: a single iterable, or multiple positional args.
-            let candidates: Vec<Value> = if args.len() == 1 {
-                let it = interp.make_iter(args.into_iter().next().unwrap())?;
-                let mut out = Vec::new();
-                interp.drain_iter(&it, &mut out)?;
-                out
-            } else {
-                args
-            };
-            let mut key_fn: Option<Value> = None;
-            let mut default: Option<Value> = None;
-            for (k, v) in kwargs {
-                match k.as_str() {
-                    "key" => key_fn = Some(v.clone()),
-                    "default" => default = Some(v.clone()),
-                    _ => {
-                        return Err(type_error(format!(
-                            "{}() got unexpected keyword: '{}'",
-                            n.name, k
-                        )))
-                    }
-                }
-            }
-            if candidates.is_empty() {
-                return default.ok_or_else(|| {
-                    value_error(format!("{}() iterable argument is empty", n.name))
-                });
-            }
-            let mut best = candidates[0].clone();
-            let mut best_key = match &key_fn {
-                Some(f) => interp.call_value(f.clone(), vec![best.clone()], &[])?,
-                None => best.clone(),
-            };
-            for v in candidates.into_iter().skip(1) {
-                let vk = match &key_fn {
-                    Some(f) => interp.call_value(f.clone(), vec![v.clone()], &[])?,
-                    None => v.clone(),
-                };
-                // `value_cmp` honours a user `__lt__` on the (keyed) operands.
-                let cmp = interp.value_cmp(&vk, &best_key)?;
-                if (want_min && cmp == std::cmp::Ordering::Less)
-                    || (!want_min && cmp == std::cmp::Ordering::Greater)
-                {
-                    best = v;
-                    best_key = vk;
-                }
-            }
-            Ok(best)
-        }
-        "sorted" => {
-            let mut out = Vec::new();
-            let it = interp.make_iter(
-                args.into_iter()
-                    .next()
-                    .ok_or_else(|| type_error("sorted() requires an iterable"))?,
-            )?;
-            interp.drain_iter(&it, &mut out)?;
-            let mut reverse = false;
-            let mut key_fn: Option<Value> = None;
-            for (k, v) in kwargs {
-                match k.as_str() {
-                    "reverse" => reverse = v.truthy(),
-                    // `key=None` is the identity, as in CPython.
-                    "key" => key_fn = Some(v.clone()).filter(|v| !matches!(v, Value::None)),
-                    _ => {
-                        return Err(type_error(format!(
-                            "sort() got an unexpected keyword argument '{k}'"
-                        )))
-                    }
-                }
-            }
-            // `value_cmp` honours a user `__lt__`; the dunder-blind `py_cmp`
-            // left instance lists unsorted. `sort_by` can't return `Result`, so
-            // the first comparison error is captured and surfaced afterwards.
-            let mut sort_error: Option<Unwind> = None;
-            if let Some(key) = key_fn {
-                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(out.len());
-                for v in out {
-                    let k = interp.call_value(key.clone(), vec![v.clone()], &[])?;
-                    keyed.push((k, v));
-                }
-                keyed.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    // Stable reverse: flip the comparator, not the list.
-                    match interp.value_cmp(&a.0, &b.0) {
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-                Ok(Value::List(Rc::new(RefCell::new(
-                    keyed.into_iter().map(|(_, v)| v).collect(),
-                ))))
-            } else {
-                out.sort_by(|a, b| {
-                    if sort_error.is_some() {
-                        return std::cmp::Ordering::Equal;
-                    }
-                    match interp.value_cmp(a, b) {
-                        Ok(o) => {
-                            if reverse {
-                                o.reverse()
-                            } else {
-                                o
-                            }
-                        }
-                        Err(e) => {
-                            sort_error = Some(e);
-                            std::cmp::Ordering::Equal
-                        }
-                    }
-                });
-                if let Some(e) = sort_error {
-                    return Err(e);
-                }
-                Ok(Value::List(Rc::new(RefCell::new(out))))
-            }
-        }
+        "min" | "max" => reduce_minmax(interp, args, kwargs, n.name == "min"),
+        "sorted" => builtin_sorted(interp, args, kwargs),
         // `dataclasses.field(default=…, default_factory=…)`. The desugar
         // pass rewrites bare-mutable defaults like `tags: list[str] = []`
         // into `dataclasses.field(default_factory=list)`. We return a

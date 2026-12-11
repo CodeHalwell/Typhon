@@ -68,6 +68,17 @@ npm run compile
 # Press F5 in VS Code to launch an Extension Development Host
 ```
 
+The Linux integration test uses a temporary VS Code profile and project. It
+checks diagnostics, completion and go-to-definition against an unsaved file,
+then repeats those checks after restarting the language server. Set
+`VSCODE_EXECUTABLE` to the desktop application binary and `TYC` to a built
+compiler. On a headless machine use Xvfb.
+
+```bash
+VSCODE_EXECUTABLE=/usr/share/code/code TYC=../../tyc/target/release/tyc \
+  xvfb-run -a npm run test:host
+```
+
 To package a `.vsix`:
 
 ```bash

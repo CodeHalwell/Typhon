@@ -105,6 +105,12 @@ The bundle covers the head — the libraries everyone calls. For everything else
 
 ```python
 # src/stubs/db.dty
+class User:
+    name: str
+
+class Database:
+    url: str
+
 impl Database:
     def find_user(self, id: int) -> User?      # may be None
 ```
@@ -132,6 +138,13 @@ class User(Model):
 ### Async functions
 
 ```python
+# src/stubs/http_client.dty
+class Response:
+    status: int
+
+class HttpClient:
+    base_url: str
+
 impl HttpClient:
     async def get(self, url: str) -> Response
     async def post(self, url: str, body: bytes) -> Response

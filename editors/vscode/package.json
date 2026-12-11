@@ -114,6 +114,7 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
+    "test:host": "npm run compile && sh test/host.sh",
     "watch": "tsc -watch -p ./",
     "package": "vsce package"
   },

@@ -27,9 +27,10 @@ cargo fmt -- --check             # formatting gate (CI enforces this)
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-CI treats **all warnings as errors** — keep the tree warning-clean. It runs
-nine jobs: `test` (fmt → clippy → test), `test-macos` (same suite on macOS,
-non-blocking while the cross-platform failures land), `fmt-guard` (no
+CI treats **Rust warnings as errors**. It runs `test` on Linux and
+`test-native` on macOS and Windows. Native builds and CLI smoke tests on
+Python 3.13 and 3.15 are required. The full macOS workspace suite is advisory.
+Other checks include `fmt-guard` (no
 out-of-scope `cargo fmt` reformats), `security` (`cargo-deny`), a perf gate
 (`scripts/perf-gate.sh`), the VM↔CPython `differential` gate
 (`scripts/vm-differential.sh`), `valid-corpus` (the same gate over

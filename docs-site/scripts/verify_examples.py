@@ -4,7 +4,8 @@
 This is the audit harness used during the docs-examples-audit pass. It
 walks every `.mdx` under `src/content/docs/`, extracts ```python /
 ```typhon / ```ty code blocks, classifies each one, and tries to
-compile the complete-program blocks via `tyc build` in a temp project.
+compile the complete-program blocks via `tyc build --no-sync` in a temp
+project. Tabs labelled as emitted Python are output, not Typhon input.
 
 Usage:
     # Build tyc first:
@@ -150,7 +151,11 @@ def extract_blocks(text: str):
                 else:
                     body_lines.append(l2)
                 j += 1
-            out.append((lang, "\n".join(body_lines), i + 1))
+            # Short emitted snippets often have none of the imports or
+            # generated names that looks_like_emitted_python recognises.
+            previous = lines[i - 1].strip() if i else ""
+            if not previous.startswith('<TabItem label="Emitted'):
+                out.append((lang, "\n".join(body_lines), i + 1))
             i = j + 1
         else:
             i += 1
@@ -239,7 +244,7 @@ def compile_typhon(tyc: str, body: str) -> dict:
             src.mkdir()
             (src / "main.ty").write_text(body)
             proc = subprocess.run(
-                [tyc, "build"],
+                [tyc, "build", "--no-sync"],
                 cwd=tmp,
                 capture_output=True,
                 text=True,

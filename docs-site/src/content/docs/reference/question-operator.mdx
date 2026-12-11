@@ -18,7 +18,9 @@ EXPR?
 Where `EXPR` has type `Result[T, E]` for some `T` and `E`. The result of `EXPR?` is `T`.
 
 ```python
-let n: int = parse_port(raw)?
+def double(result: Result[int, str]) -> Result[int, str]:
+    let n: int = result?
+    return Ok(n * 2)
 ```
 
 ## Getting a `Result` to `?` in the first place
@@ -95,22 +97,26 @@ def g() -> Result[int, AppError]:
 <Tabs>
   <TabItem label="Typhon">
     ```python
-    let n: int = parse(raw)?
+    def process(raw: str) -> Result[int, str]:
+        let n: int = parse(raw)?
+        return Ok(n)
     ```
   </TabItem>
   <TabItem label="Emitted Python">
     ```python
-    _tmp_0 = parse(raw)
-    if isinstance(_tmp_0, Err):
-        return _tmp_0
-    n: int = _tmp_0.value
+    def process(raw: str) -> Result[int, str]:
+        __typhon_q_0__ = parse(raw)
+        if isinstance(__typhon_q_0__, __typhon_Err__):
+            return __typhon_q_0__
+        n: int = __typhon_q_0__.value
+        return Ok(n)
     ```
   </TabItem>
 </Tabs>
 
 No hidden exception flow. Every short-circuit is visible in the emitted source. Stack traces remain meaningful.
 
-The temporary `_tmp_N` names are reserved by the desugarer and won't collide with user names.
+The compiler reserves the `__typhon_` prefix for generated names. Here `__typhon_Err__` refers to the imported `Err` class.
 
 ## In expression position
 

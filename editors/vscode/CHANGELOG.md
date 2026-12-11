@@ -1,5 +1,10 @@
 # Typhon VS Code extension — changelog
 
+## Unreleased
+
+- Restarting or stopping the language server now releases its file watchers.
+  A failed start also releases them.
+
 ## 0.2.4
 
 - Security: a `typhon.server.path` that contains a path separator must now be

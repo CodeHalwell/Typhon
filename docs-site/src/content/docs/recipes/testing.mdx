@@ -141,7 +141,7 @@ from unittest.mock import patch
 
 def test_db_failure() -> None:
     with patch("users.db.find_user", return_value=None):
-        result = get_user(1)
+        let result = get_user(1)
         assert isinstance(result, Err)
 ```
 

@@ -93,7 +93,8 @@ If a declared, imported dependency can't be introspected (stub-only, C-extension
 import messy_lib
 
 def f() -> int:
-    let raw = messy_lib.fetch()    # binds to Any — opaque to the checker
+    let raw = messy_lib.fetch()    # no return type available
+    return raw["count"]
 ```
 
 Three fixes, in order of preference:

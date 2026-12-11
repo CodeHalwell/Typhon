@@ -167,8 +167,10 @@ first always and the second when they can.
 SHA-256 of every archive. Download it next to the archive and compare:
 
 ```bash
-# macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
-sha256sum -c SHA256SUMS --ignore-missing
+# Set this to the exact archive you downloaded.
+archive='tyc-1.0.0-beta.8-x86_64-unknown-linux-gnu.tar.gz'
+# On macOS replace sha256sum with shasum -a 256.
+awk -v file="$archive" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum -c -
 ```
 
 This catches a corrupted or truncated download. It does not protect
@@ -228,19 +230,16 @@ list while Typhon is pre-1.0.)
 2. Download the archive and the `SHA256SUMS` file.
 3. Verify the checksum:
 
-   macOS / Linux:
-
-   ```bash
-   # macOS: shasum -a 256 -c SHA256SUMS --ignore-missing
-   sha256sum -c SHA256SUMS --ignore-missing
-   ```
+   On macOS and Linux, set `archive` and run the [checksum command](#verifying-a-download) above. Continue only if it reports `OK` for that archive.
 
    Windows:
 
    ```powershell
-   $expected = (Get-Content SHA256SUMS | Where-Object { $_ -match 'tyc-.*\.zip$' }) -split '\s+' | Select-Object -First 1
-   $actual   = (Get-FileHash tyc-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLower()
-   if ($expected.ToLower() -eq $actual) { 'OK' } else { 'MISMATCH' }
+   $name = 'tyc-1.0.0-beta.8-x86_64-pc-windows-msvc'  # use your release
+   $archive = "$name.zip"
+   $line = Get-Content SHA256SUMS | Where-Object { $_.EndsWith("  $archive") }
+   $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash
+   if (!$line -or $actual -ne ($line -split '\s+')[0]) { throw 'Checksum mismatch' }
    ```
 
    For releases after v1.0.0-beta.7, also check the build provenance
@@ -255,19 +254,19 @@ list while Typhon is pre-1.0.)
    macOS / Linux:
 
    ```bash
-   tar -xzf tyc-<version>-<target>.tar.gz
-   mkdir -p "$HOME/.local/bin"
-   mv tyc-<version>-<target>/tyc "$HOME/.local/bin/tyc"
+   tar -xzf "$archive" &&
+   mkdir -p "$HOME/.local/bin" &&
+   mv "${archive%.tar.gz}/tyc" "$HOME/.local/bin/tyc" &&
    chmod +x "$HOME/.local/bin/tyc"
    ```
 
    Windows (PowerShell):
 
    ```powershell
-   Expand-Archive tyc-<version>-x86_64-pc-windows-msvc.zip -DestinationPath .
+   Expand-Archive -LiteralPath $archive -DestinationPath . -ErrorAction Stop
    $install = "$env:LOCALAPPDATA\Programs\Typhon"
    New-Item -ItemType Directory -Path $install -Force | Out-Null
-   Copy-Item tyc-*-x86_64-pc-windows-msvc\tyc.exe $install
+   Copy-Item ".\$name\tyc.exe" $install
    ```
 
 5. **macOS only — clear the Gatekeeper quarantine attribute.** macOS

@@ -599,3 +599,22 @@ shutil.rmtree(base)
 "#,
     );
 }
+
+#[test]
+fn integer_rounding_bounds_precision_by_the_number_being_rounded() {
+    assert_matches_cpython(
+        "integer_rounding",
+        r#"unit = 10**10001
+show(round(unit, -10001) == unit)
+show(round(15*unit, -10002) == 20*unit)
+show(round(-25*unit, -10002) == -20*unit)
+show(round(3, 2**70), round(5, -1), round(-6, -1))
+"#,
+    );
+    // CPython attempts to construct the divisor at these precisions.
+    // The VM can return zero directly without even negating i64::MIN.
+    runs_clean(
+        "assert round(3, -(2**63)) == 0\nassert round(-5, -(2**70)) == 0\n",
+        BIG_STACK,
+    );
+}

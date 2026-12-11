@@ -155,6 +155,19 @@ impl Triangle:
 For methods that have the *same body shape* on every variant, write the `impl` once on the union alias and let the compiler distribute it:
 
 ```python
+type Shape = Circle | Rectangle | Triangle
+
+class Circle:
+    radius: float
+
+class Rectangle:
+    width: float
+    height: float
+
+class Triangle:
+    base: float
+    height: float
+
 impl Shape:
     def name(self) -> str:
         match self:

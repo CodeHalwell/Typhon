@@ -50,23 +50,15 @@ libraries over time (see below).
    "any iterable" parameters, applied where the checker needs a concrete
    element type.
 
-## Differential status (seed triage, 2026-10-03, tyc 1.0.0-alpha.9)
+## Differential status
 
-`bisect`, `colorsys`, `copy`, and `fnmatch` agree byte-for-byte on both
-surfaces (empty output, exit 0); `heapq` agrees including its `__main__`
-doctests (`failed=0, attempted=2` on both sides). `textwrap` runs fine on the
-CPython side (including its `__main__` demo) but the VM crashes at import
-(`dict.fromkeys` is not modelled) — pinned in
-`scripts/valid-corpus-baseline.txt` as a VM bug to burn down.
+All seven programs exit successfully with matching output under `tyc run`
+and compiled Python. The valid-corpus check rejects matching failures and
+incomparable runs. Output agreement can include automatic fallback to Python,
+as in `string.ty` and `textwrap.ty`, which import `re`.
 
-`string.ty` is `vacuous-runtime`: both surfaces crash identically because the
-emitter mishandles the explicit `Template.__init_subclass__()` call upstream
-relies on (an `impl` method with a `cls` first parameter emits as
-`(self, cls)` with no `@classmethod`). The unit stays — it is faithful to
-upstream and the check-clean sweep is the corpus's primary job — and it flips
-to real coverage on its own once the emitter is fixed. The VM additionally
-falls back to `--compile` for `string.ty` (`_string` is unmodelled), so the VM
-never executes it today.
+The CLI pipeline test `implicit_class_methods_bind_the_class_once` also
+exercises the class hooks used by `string.ty` with fallback disabled.
 
 ## Advice warnings are tolerated
 

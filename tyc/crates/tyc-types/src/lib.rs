@@ -389,8 +389,10 @@ pub fn assignable(expected: &Type, actual: &Type) -> bool {
             // declared covariant in `generic_param_variance`. The
             // element type still has to be assignable, so the
             // direction stays correct.
-            if read_view_head_accepts(an.as_str(), bn.as_str()) && aa.len() == 1 && !bb.is_empty() {
-                return assignable(&aa[0], &bb[0]);
+            if let [element] = aa.as_slice() {
+                if let Some(slots) = read_view_slots(an, bn, bb) {
+                    return slots.iter().all(|slot| assignable(element, slot));
+                }
             }
             // Mapping[K, V] is invariant in K (keys participate in
             // hashing / equality lookups against the consumer's slot)
@@ -444,10 +446,14 @@ pub fn assignable(expected: &Type, actual: &Type) -> bool {
         // A `str` is an iterable (and a sequence) of one-character `str`s and
         // `bytes` one of `int`s, so each satisfies the read-only protocols
         // when the element type does (`"".join("abc")`, `set(b"ab")`).
-        (Type::Generic(an, aa), Type::Str) if is_read_view_abc(an) && aa.len() == 1 => {
+        (Type::Generic(an, aa), Type::Str)
+            if read_view_head_accepts(an, "str") && aa.len() == 1 =>
+        {
             assignable(&aa[0], &Type::Str)
         }
-        (Type::Generic(an, aa), Type::Bytes) if is_read_view_abc(an) && aa.len() == 1 => {
+        (Type::Generic(an, aa), Type::Bytes)
+            if read_view_head_accepts(an, "bytes") && aa.len() == 1 =>
+        {
             assignable(&aa[0], &Type::Int)
         }
         // Bare (unparameterized) `Ok` or `Err` is assignable to `Result[T, E]`
@@ -3879,17 +3885,31 @@ const READ_VIEW_LATTICE: &[(&str, &[&str])] = &[
     ("Iterator", &["Iterator", "Generator"]),
 ];
 
-/// True when `abc` names one of the read-only iteration protocols above.
-fn is_read_view_abc(abc: &str) -> bool {
-    READ_VIEW_LATTICE.iter().any(|(name, _)| *name == abc)
-}
-
 /// True when `container` satisfies the read-only ABC `abc`.
 fn read_view_head_accepts(abc: &str, container: &str) -> bool {
+    // Strings and bytes support the same read protocols as tuples,
+    // including iteration but excluding next() on the object itself.
+    let container = match container {
+        "str" | "bytes" => "tuple",
+        other => other,
+    };
     READ_VIEW_LATTICE
         .iter()
         .find(|(name, _)| *name == abc)
         .is_some_and(|(_, members)| members.contains(&container))
+}
+
+/// Every slot of a fixed tuple can be read through the view. A homogeneous
+/// container instead exposes its first argument (the key for a mapping).
+fn read_view_slots<'a>(abc: &str, head: &str, args: &'a [Type]) -> Option<&'a [Type]> {
+    if !read_view_head_accepts(abc, head) {
+        return None;
+    }
+    if head == "tuple" {
+        Some(args)
+    } else {
+        args.get(..1)
+    }
 }
 
 /// Recursion bound for `infer_expr_ctx`.
@@ -4512,7 +4532,7 @@ pub struct MethodSig {
     /// parameter and the class-qualified call path does not add one for
     /// `self` (FINDINGS R3.16).
     pub is_static: bool,
-    /// `true` when the method was decorated with `@classmethod`. Class
+    /// `true` for explicit and implicit class methods. Class
     /// methods take `cls` as the first parameter, but Python binds it
     /// automatically at every call site (instance- or class-qualified),
     /// so `arity` excludes `cls` and the class-qualified call path does
@@ -4862,16 +4882,13 @@ impl<'a> Checker<'a> {
         }
         if nested_opaque(self, expected) || nested_opaque(self, actual) {
             if let (Type::Generic(eh, ea), Type::Generic(ah, aa)) = (expected, actual) {
-                if ea.len() == 1
-                    && !aa.is_empty()
-                    && (read_view_head_accepts(eh, ah) || (eh == "tuple_variadic" && ah == "tuple"))
-                {
-                    let slots = if ah == "tuple" {
-                        aa.as_slice()
-                    } else {
-                        &aa[..1]
-                    };
-                    return Some(slots.iter().all(|a| self.is_assignable(&ea[0], a)));
+                if let [element] = ea.as_slice() {
+                    if eh == "tuple_variadic" && ah == "tuple" {
+                        return Some(aa.iter().all(|a| self.is_assignable(element, a)));
+                    }
+                    if let Some(slots) = read_view_slots(eh, ah, aa) {
+                        return Some(slots.iter().all(|a| self.is_assignable(element, a)));
+                    }
                 }
                 if eh == "Mapping"
                     && matches!(ah.as_str(), "dict" | "Mapping" | "frozendict")
@@ -5388,8 +5405,10 @@ impl<'a> Checker<'a> {
             // Same per-head lattice as the free `assignable`; a second flat
             // list here is exactly the drift that let `set` pass as a
             // `Sequence`.
-            if read_view_head_accepts(an.as_str(), bn.as_str()) && aa.len() == 1 && !bb.is_empty() {
-                return self.is_assignable(&aa[0], &bb[0]);
+            if let [element] = aa.as_slice() {
+                if let Some(slots) = read_view_slots(an, bn, bb) {
+                    return slots.iter().all(|slot| self.is_assignable(element, slot));
+                }
             }
             // Sealed-union-aware counterpart to the Mapping rule in
             // `assignable`: Mapping[K, V] is invariant in K +
@@ -12240,7 +12259,8 @@ fn collect_class_shape(cd: &ruff_python_ast::StmtClassDef, classes: &[String]) -
                 );
                 let is_classmethod = f.decorator_list.iter().any(
                     |d| matches!(&d.expression, Expr::Name(n) if n.id.as_str() == "classmethod"),
-                );
+                ) || (!is_static
+                    && tyc_syntax::is_implicit_classmethod(f.name.as_str()));
                 let arity = if is_static {
                     f.parameters.posonlyargs.len()
                         + f.parameters.args.len()
@@ -12742,7 +12762,12 @@ fn missing_required_params(
     // parameter that the positional args already filled. The real
     // error is the conflict; suggesting another name as "missing"
     // would be misleading.
-    let filled_positionally = pos_args.len().min(info.param_names.len());
+    // A starred argument can contribute zero values. Only ordinary
+    // positionals are guaranteed to occupy slots, including those after *xs.
+    let guaranteed = positional_values(pos_args)
+        .filter(|a| !matches!(a, Expr::Starred(_)))
+        .count();
+    let filled_positionally = guaranteed.min(info.param_names.len());
     for name in info.param_names.iter().take(filled_positionally) {
         if supplied_kwargs.contains(name.as_str()) {
             return Vec::new();
@@ -13581,6 +13606,21 @@ enum ArityCheck {
     Other,
 }
 
+/// A literal tuple or list unpack supplies its elements in order. Keep
+/// dynamic unpacks as boundaries where the following positions are unknown.
+fn positional_values(args: &[Expr]) -> impl Iterator<Item = &Expr> {
+    args.iter().flat_map(|arg| {
+        if let Expr::Starred(star) = arg {
+            match star.value.as_ref() {
+                Expr::List(l) => return l.elts.as_slice(),
+                Expr::Tuple(t) => return t.elts.as_slice(),
+                _ => {}
+            }
+        }
+        std::slice::from_ref(arg)
+    })
+}
+
 /// Decide whether a call site's positional + keyword arguments are
 /// compatible with the named function's [`ArityInfo`]. Returns
 /// [`ArityCheck::Ok`] for a sound call, or the specific failure mode
@@ -13665,7 +13705,12 @@ fn check_arity_with_info(
     // Rule 2: a positional-bound name can't also appear as a kw — except
     // for a positional-only parameter, whose name is free for `**kwargs`
     // to take (`def update(self, other, /, **kw)` accepts `other=1`).
-    let filled_positionally = pos_args.len().min(info.param_names.len());
+    // A starred argument can contribute zero values. Only ordinary
+    // positionals are guaranteed to occupy slots, including those after *xs.
+    let guaranteed = positional_values(pos_args)
+        .filter(|a| !matches!(a, Expr::Starred(_)))
+        .count();
+    let filled_positionally = guaranteed.min(info.param_names.len());
     let conflict_from = if info.has_kwarg {
         info.posonly_count.min(filled_positionally)
     } else {
@@ -14175,9 +14220,12 @@ fn check_invariant_arg_positions(
     if c.unsafe_depth > 0 {
         return;
     }
-    let invariant_formals: Vec<usize> = (0..params.len().min(actuals.len()))
-        .filter(|&i| i < positional_cutoff && i < pos_args.len())
-        .filter(|&i| formal_has_invariant_typevar(c, &params[i]))
+    // Use the same source locations as the forward pass.
+    let invariant_formals: Vec<_> = positional_values(pos_args)
+        .take_while(|arg| !matches!(arg, Expr::Starred(_)))
+        .take(positional_cutoff.min(params.len()).min(actuals.len()))
+        .enumerate()
+        .filter(|(i, _)| formal_has_invariant_typevar(c, &params[*i]))
         .collect();
     if invariant_formals.is_empty() {
         return;
@@ -14190,7 +14238,7 @@ fn check_invariant_arg_positions(
         .iter()
         .map(|(k, v)| (k.clone(), collapse_union_by_subsumption(c, v)))
         .collect();
-    for i in invariant_formals {
+    for (i, arg) in invariant_formals {
         let actual = &actuals[i];
         if matches!(actual, Type::Unknown | Type::Any) {
             continue;
@@ -14207,10 +14255,7 @@ fn check_invariant_arg_positions(
         if c.is_assignable(&substituted, actual) {
             continue;
         }
-        let span = (
-            pos_args[i].range().start().to_usize(),
-            pos_args[i].range().end().to_usize(),
-        );
+        let span = (arg.range().start().to_usize(), arg.range().end().to_usize());
         c.mismatch(&substituted, actual, span);
     }
 }
@@ -22642,7 +22687,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
             if let Some(result) = mutations::update(c, call) {
                 return result;
             }
-            if let Some(result) = expression_calls::contract(c, call) {
+            if let Some(result) = expression_calls::contract(c, call, expected) {
                 return result;
             }
             // B2: a call of shape `first[int]([1, 2, 3])` where `first`
@@ -23143,26 +23188,23 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     // count must match `params.len()` exactly unless
                     // `variadic`, and kwargs are accepted iff the
                     // structural type spelled `*args` / `**kwargs`.
-                    let fn_name: Option<String> = match call.func.as_ref() {
+                    // Only free functions and module-qualified calls have
+                    // entries in the function tables. A method name is a
+                    // diagnostic label, never the key of a same-named def.
+                    let fn_key = match call.func.as_ref() {
                         Expr::Name(n) => Some(n.id.as_str().to_owned()),
-                        Expr::Attribute(a) => {
-                            // For `module.fn(...)` callees (bare-import
-                            // dotted access) the arity was stashed
-                            // under the qualified `module.attr` key to
-                            // avoid collisions between modules that
-                            // export the same name. Mirror that
-                            // qualification here so the lookup hits
-                            // the right entry. The plain attribute
-                            // name still covers method-call /
-                            // instance-attribute callees.
-                            let recv = infer_expr_readonly(c, &a.value);
-                            match recv {
-                                Type::Module(m) => Some(format!("{}.{}", m, a.attr.as_str())),
-                                _ => Some(a.attr.as_str().to_owned()),
-                            }
-                        }
+                        Expr::Attribute(a) => match infer_expr_readonly(c, &a.value) {
+                            Type::Module(m) => Some(format!("{}.{}", m, a.attr.as_str())),
+                            _ => None,
+                        },
                         _ => None,
                     };
+                    let fn_label = fn_key
+                        .as_deref()
+                        .unwrap_or_else(|| match call.func.as_ref() {
+                            Expr::Attribute(a) => a.attr.as_str(),
+                            _ => "<call>",
+                        });
                     // Clone arity info so the mutable Checker borrows
                     // below (`infer_expr_ctx`, `c.mismatch`,
                     // `c.nullable_use`) don't fight an outstanding
@@ -23186,7 +23228,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     let arity_info: Option<ArityInfo> = method_arity_info
                         .or_else(|| callables::origin(c, &call.func))
                         .or_else(|| {
-                            fn_name
+                            fn_key
                                 .as_deref()
                                 .and_then(|n| c.function_arity_info.get(n))
                                 .cloned()
@@ -23238,18 +23280,15 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                             // dedicated `tyc::unknown_kwarg` with the
                             // closest candidate, not an arg-count miscount.
                             let suggestion = suggest_candidate(&name, &candidates);
-                            let fn_label = fn_name.clone().unwrap_or_else(|| "<call>".to_owned());
-                            c.unknown_kwarg(&fn_label, &name, suggestion, span);
+                            c.unknown_kwarg(fn_label, &name, suggestion, span);
                         }
                         ArityCheck::PositionalOnlyByKeyword { name, span } => {
-                            let fn_label = fn_name.clone().unwrap_or_else(|| "<call>".to_owned());
                             let help = format!(
                                 "`{name}` is positional-only (it is declared before `/`) — pass it by position"
                             );
-                            c.unknown_kwarg(&fn_label, &name, help, span);
+                            c.unknown_kwarg(fn_label, &name, help, span);
                         }
                         ArityCheck::Other => {
-                            let name = fn_name.clone().unwrap_or_else(|| "<call>".to_owned());
                             // Prefer naming the missing parameter(s) when
                             // we can — the "expected N, got M" wording buries
                             // the actionable detail whenever the caller
@@ -23262,9 +23301,9 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                                 .map(|info| missing_required_params(info, pos_args, kw_args))
                                 .unwrap_or_default();
                             if !missing.is_empty() {
-                                c.missing_argument(&name, missing, call_span);
+                                c.missing_argument(fn_label, missing, call_span);
                             } else {
-                                c.wrong_args(&name, params.len(), pos_args.len(), call_span);
+                                c.wrong_args(fn_label, params.len(), pos_args.len(), call_span);
                             }
                         }
                     }
@@ -23293,7 +23332,21 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     if suppresses_missing_await {
                         c.inside_await = c.inside_await.saturating_add(1);
                     }
-                    for (i, arg) in pos_args.iter().enumerate() {
+                    // After *xs, a later positional argument may fill any
+                    // remaining slot. Infer its expression without guessing
+                    // a type, unless only the variadic tail can receive it.
+                    let mut unknown_position = false;
+                    for arg in positional_values(pos_args) {
+                        if let Expr::Starred(star) = arg {
+                            infer_expr(c, &star.value);
+                            unknown_position = true;
+                            continue;
+                        }
+                        let i = actuals.len();
+                        if unknown_position && i < positional_cutoff {
+                            infer_expr(c, arg);
+                            continue;
+                        }
                         // Pick the right expected type:
                         // - First `positional_cutoff` pos_args fill the
                         //   declared positional parameters in order.
@@ -23391,7 +23444,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         .map(|info| info.has_kwarg)
                         .unwrap_or(false);
                     let kwarg_value_type: Option<Type> = if has_kwarg {
-                        fn_name
+                        fn_key
                             .as_deref()
                             .and_then(|n| c.function_kwarg_types.get(n))
                             .cloned()
@@ -28348,8 +28401,99 @@ def describe(m: Maybe[int]) -> str:
         assert!(read_view_head_accepts("Iterable", "set"));
         assert!(read_view_head_accepts("Collection", "frozenset"));
         // …and none of them *is* an iterator.
-        for c in ["list", "tuple", "set", "frozenset"] {
+        for c in ["list", "tuple", "set", "frozenset", "str", "bytes"] {
             assert!(!read_view_head_accepts("Iterator", c), "Iterator vs {c}");
+        }
+        for (value, item) in [(Type::Str, Type::Str), (Type::Bytes, Type::Int)] {
+            assert!(assignable(
+                &Type::Generic("Iterable".into(), vec![item.clone()]),
+                &value
+            ));
+            assert!(!assignable(
+                &Type::Generic("Iterator".into(), vec![item]),
+                &value
+            ));
+        }
+    }
+
+    #[test]
+    fn tuple_read_views_check_every_element() {
+        let tuple = |slots| Type::Generic("tuple".into(), slots);
+        for abc in [
+            "Sequence",
+            "Iterable",
+            "Reversible",
+            "Collection",
+            "Container",
+        ] {
+            let view = Type::Generic(abc.into(), vec![Type::Int]);
+            assert!(assignable(&view, &tuple(vec![])));
+            assert!(assignable(&view, &tuple(vec![Type::Bool, Type::Int])));
+            assert!(assignable(&view, &tuple(vec![Type::Int, Type::Unknown])));
+            assert!(!assignable(&view, &tuple(vec![Type::Int, Type::None])));
+            assert!(!assignable(&view, &tuple(vec![Type::Any, Type::Str])));
+        }
+        let d = check(
+            r#"
+from typing import Sequence
+
+def shout(xs: Sequence[str]) -> str:
+    return xs[1].upper()
+
+print(shout(("ok", 1)))
+"#,
+        );
+        assert!(
+            d.errors()
+                .iter()
+                .any(|e| matches!(e, TycError::TypeMismatch { .. })),
+            "the second slot violates Sequence[str]: {d:?}"
+        );
+        let valid = check(
+            r#"
+from typing import Sequence
+
+class Animal:
+    pass
+
+class Dog(Animal):
+    pass
+
+def pack(d: Dog) -> Sequence[Animal]:
+    return (Animal(), d)
+
+def widen(xs: tuple[int, ...]) -> Sequence[float]:
+    return xs
+"#,
+        );
+        assert!(!valid.has_errors(), "{valid:?}");
+    }
+
+    #[test]
+    fn methods_do_not_borrow_free_function_argument_contracts() {
+        let src = r#"
+def upper(value: str) -> str:
+    return value.upper()
+
+def render(**opts: int) -> None:
+    pass
+
+class Label:
+    value: str
+
+impl Label:
+    def render(self, **opts: str) -> str:
+        return opts["title"]
+
+let item = Label(value="a")
+print(item.render(title="hello"))
+render(title=1)
+"#;
+        let d = check(src);
+        assert!(!d.has_errors(), "{d:?}");
+        for invalid in ["upper()", "render(title='s')", "item.render(title=1)"] {
+            let d = check(&format!("{src}{invalid}\n"));
+            assert!(d.has_errors(), "accepted {invalid}");
         }
     }
 
@@ -29416,6 +29560,32 @@ async def run() -> None:
 ";
         let d = check(ok);
         assert!(!d.has_errors(), "awaited forms must stay clean: {d:?}");
+    }
+
+    #[test]
+    fn gather_with_unpacked_tasks_has_no_fixed_arity() {
+        let src = r#"
+from typing import Awaitable
+
+async def second(tasks: list[Awaitable[int]]) -> int:
+    let results = await asyncio.gather(*tasks)
+    return results[1]
+
+async def collect(tasks: list[Awaitable[int]]) -> list[int]:
+    return await asyncio.gather(*tasks)
+
+async def partial(tasks: list[Awaitable[int]]) -> list[object]:
+    return await asyncio.gather(*tasks, return_exceptions=True)
+"#;
+        let d = check(src);
+        assert!(!d.has_errors(), "gather returns one item per task: {d:?}");
+        let bad = check(&src.replace("-> int:", "-> str:"));
+        assert!(
+            bad.errors()
+                .iter()
+                .any(|e| matches!(e, TycError::TypeMismatch { .. })),
+            "gather must retain the task result type: {bad:?}"
+        );
     }
 
     /// The nullable-operand check was gated on a bare `Name`, so the single
@@ -43568,6 +43738,31 @@ def main() -> None:
         fn callable_parameter_called_with_the_right_arity_is_accepted() {
             let d = check("from collections.abc import Callable\ndef apply(f: Callable[[int, int], int]) -> int:\n    return f(1, 2)\n");
             assert!(d.errors().is_empty(), "{:?}", errors_of(&d));
+        }
+
+        #[test]
+        fn unpacking_does_not_occupy_a_single_positional_slot() {
+            let d = check(
+                r#"
+def label(value: str, suffix: int) -> str:
+    return value * suffix
+
+def render(args: list[str]) -> str:
+    return label(*args, suffix=2)
+
+print(label(*(), value="x", suffix=2))
+print(label(*[], "z", suffix=3))
+print(label(*(), "k", 2))
+print(label(*("xy", 2)))
+print(render(["a"]))
+"#,
+            );
+            assert!(d.errors().is_empty(), "{:?}", errors_of(&d));
+
+            let d = check("def f(x: int) -> int:\n    return x\nprint(f(*(), 1, x=2))\n");
+            assert!(has_error(&d, arg_count), "{:?}", errors_of(&d));
+            let d = check("def f(x: int) -> int:\n    return x\nprint(f(*(), 'bad'))\n");
+            assert!(has_error(&d, mismatch), "{:?}", errors_of(&d));
         }
 
         #[test]

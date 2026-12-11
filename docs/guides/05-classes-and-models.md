@@ -8,10 +8,10 @@ Typhon's `class` is deliberately minimal: no `__init__`, no explicit `self`. The
 class User:
     id: int
     name: str = "anon"
-    email: str?
+    email: str? = None
 ```
 
-Three fields. Two have explicit defaults (or implicit ones — `email: str?` defaults to `None`). One is required (`id`).
+Only `id` is required. The `?` allows a caller to pass `None` for `email`. The explicit `= None` also lets them omit it.
 
 The constructor is generated for you:
 

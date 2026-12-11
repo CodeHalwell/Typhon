@@ -184,19 +184,19 @@ Use the read-view spelling when a function does not mutate — it accepts more c
 
 Full variance annotations (PEP 695's `out T`, `in T`) on user generics are partial; future work will tighten this.
 
-## Higher-kinded type parameters (parser scaffold, v0.8.0)
+## Higher-kinded type parameters
 
 A type parameter can declare itself as a *type constructor* (a generic that itself takes a type argument) via the `[_]` marker:
 
 ```python
-class Functor[F[_]]:
-    pass
+from collections.abc import Callable
 
-def map_through[F[_], A, B](fa: F[A], f: Callable[[A], B]) -> F[B]:
-    ...
+interface Functor[F[_]]:
+    def fmap[A, B](self, values: F[A], f: Callable[[A], B]) -> F[B]:
+        raise NotImplementedError
 ```
 
-The parser accepts `F[_]` as a 1-arg type-constructor parameter; the resolver tracks the kind structure. **Full unification of higher-kinded types is not yet enforced** — the surface compiles, but the checker won't catch every kind mismatch. Use HKT signatures conservatively until the frontier work in `TYPE_SYSTEM_FRONTIER.md` lands.
+Here `F` takes one type argument. For example, `list[int]` binds `F` to `list` and `A` to `int`. The checker reports `tyc::kind_mismatch` for incompatible constructors or the wrong number of type arguments.
 
 ## Type erasure at emit
 
