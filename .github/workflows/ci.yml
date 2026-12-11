@@ -32,7 +32,7 @@ jobs:
         with:
           toolchain: "1.94"
           components: rustfmt, clippy
-          # Windows is only cross type-checked below; there is no Windows runner.
+          # Cross-check every target, including tests outside the native smoke job.
           targets: x86_64-pc-windows-msvc
 
       - name: Cache cargo registry and build
@@ -57,10 +57,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Type-check for Windows (deny warnings)
-        # `#[cfg(not(unix))]` code is compiled by nothing else in CI; the
-        # v1.0.0-beta.1 release build failed on Windows-only code that had
-        # drifted (an `f64` passed where a `VmFloat` is needed, a helper that
-        # no longer existed). A check needs no linker, so it runs here.
+        # The native Windows job builds the CLI. Also check Windows-only
+        # tests, examples and benchmarks without requiring a linker here.
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-msvc
 
       # The suite executes the Python `tyc build` emits. Without an
@@ -93,12 +91,17 @@ jobs:
           TYC_REQUIRE_PYTHON315: "1"
           TYC_REQUIRE_RUFF: "1"
 
-  test-macos:
-    name: Test (macOS)
-    runs-on: macos-latest
-    # Non-blocking while the day-one cross-platform failures land (W4-01,
-    # W4-02, W5-01, W5-02). Flip to a hard gate after ~1 week green.
-    continue-on-error: true
+  test-native:
+    name: Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            runner: macos-latest
+          - platform: Windows
+            runner: windows-latest
     defaults:
       run:
         working-directory: tyc
@@ -125,9 +128,20 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('tyc/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      # Same loud-interpreter convention as the Linux job: a missing
-      # interpreter must fail loudly, never skip silently.
-      - name: Install Python
+      - name: Build the native CLI
+        run: cargo build --locked --bin tyc
+
+      # Run each test with the interpreter setup-python just put first on
+      # PATH. Windows distributions do not always provide python3.X.exe.
+      - name: Install Python 3.15
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.15"
+
+      - name: Native CLI smoke test on Python 3.15
+        run: python ../scripts/native-smoke.py 3.15
+
+      - name: Install Python 3.13
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
@@ -135,10 +149,18 @@ jobs:
       - name: Install ruff (format-stage source-map tests)
         run: python -m pip install --quiet ruff==0.15.8
 
-      - name: Tests
-        run: cargo test --workspace
+      - name: Native CLI smoke test on Python 3.13
+        run: python ../scripts/native-smoke.py 3.13
+
+      # Keep the full macOS suite advisory (W4-01, W4-02, W5-01, W5-02).
+      # The native build and smoke tests above must pass on both runners.
+      - name: macOS workspace tests
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: cargo test --locked --workspace
         env:
           TYC_REQUIRE_PYTHON: "1"
+          TYC_REQUIRE_PYTHON315: "1"
           TYC_REQUIRE_RUFF: "1"
 
   fmt-guard:
