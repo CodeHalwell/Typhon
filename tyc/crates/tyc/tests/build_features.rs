@@ -2779,7 +2779,11 @@ report()
     let manifest = root.join("typhon.toml");
     let config = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(manifest, config.replace("format = false", "format = true")).unwrap();
-    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::write(
+        root.join("src/__init__.py"),
+        "def helper():\n    return 'package attribute'\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join("src/helper.ty"),
         "pub def answer() -> Result[int, str]:\n    return Ok(42)\n",
@@ -2791,15 +2795,6 @@ report()
         .output()
         .unwrap();
     assert!(built.status.success(), "{built:?}");
-    let output = main_py(root);
-    assert!(
-        output.contains("from . import helper\nimport os"),
-        "{output}"
-    );
-    assert!(
-        output.contains("    import math\n    from . import helper as local"),
-        "{output}"
-    );
     for path in [None, Some(root.join("build"))] {
         let mut command = Command::new(&py);
         command.current_dir(root).args(["-m", "build.main"]);
@@ -2817,6 +2812,13 @@ report()
             ["Ok(value=42) example", "Ok(value=42) 2"]
         );
     }
+    let output = main_py(root);
+    let root_local = output.find("\nhelper = ").expect("local module binding");
+    let root_external = output.find("\nimport os\n").expect("external import");
+    let nested_external = output.find("\n    import math\n").expect("external import");
+    let nested_local = output.find("\n    local = ").expect("local module binding");
+    assert!(root_local < root_external, "{output}");
+    assert!(nested_external < nested_local, "{output}");
 }
 
 #[test]
@@ -2894,13 +2896,17 @@ fn package_native_lazy_imports_defer_local_module_execution() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     scaffold_target(root, "3.15", "");
-    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
     std::fs::create_dir(root.join("src/review_ns")).unwrap();
-    std::fs::write(
-        root.join("src/review_ns/helper.ty"),
-        "print('namespace loaded')\npub def answer() -> int:\n    return 42\n",
-    )
-    .unwrap();
+    let helper = "print('namespace loaded')\npub def answer() -> int:\n    return 42\n";
+    for package in ["src", "src/review_ns"] {
+        std::fs::write(
+            root.join(package).join("__init__.py"),
+            "def helper():\n    return 'package attribute'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(package).join("helper.ty"), helper).unwrap();
+    }
+    std::fs::write(root.join("src/review_ns/unshadowed.ty"), helper).unwrap();
     std::fs::write(
         root.join("src/other.ty"),
         "print('other loaded')\npub def report() -> int:\n    return 7\n",
@@ -2910,6 +2916,16 @@ fn package_native_lazy_imports_defer_local_module_execution() {
     let config = std::fs::read_to_string(&manifest).unwrap();
     let lazy_all = "\n[optimise]\nlazy-imports = \"all\"\n";
     for (imports, module, optimise) in [
+        (
+            "lazy import selected = helper\nlazy from other import report",
+            "selected",
+            "",
+        ),
+        (
+            "import helper\nfrom other import report",
+            "helper",
+            lazy_all,
+        ),
         (
             "lazy import selected = review_ns.helper\nlazy from other import report",
             "selected",
@@ -2921,13 +2937,13 @@ fn package_native_lazy_imports_defer_local_module_execution() {
             lazy_all,
         ),
         (
-            "import review_ns.helper\nfrom other import report",
-            "review_ns.helper",
+            "import review_ns.unshadowed\nfrom other import report",
+            "review_ns.unshadowed",
             lazy_all,
         ),
         (
-            "try:\n    pass\nexcept ValueError:\n    pass\nelse:\n    import review_ns.helper\nfrom other import report",
-            "review_ns.helper",
+            "try:\n    pass\nexcept ValueError:\n    pass\nelse:\n    import review_ns.unshadowed\nfrom other import report",
+            "review_ns.unshadowed",
             lazy_all,
         ),
     ] {

@@ -3103,10 +3103,10 @@ impl PackageImports<'_> {
         &mut self,
         output: &mut Vec<ruff_python_ast::Stmt>,
         stmt: &ruff_python_ast::StmtImport,
-        mut alias: ruff_python_ast::Alias,
+        alias: ruff_python_ast::Alias,
         top: bool,
     ) -> Result<()> {
-        use ruff_python_ast::{Identifier, Stmt, StmtImport, StmtImportFrom};
+        use ruff_python_ast::{Stmt, StmtImport, StmtImportFrom};
 
         let name = alias.name.as_str();
         if !self.local(name) || (self.prep.is_none() && name.contains('.')) {
@@ -3116,53 +3116,34 @@ impl PackageImports<'_> {
             }));
             return Ok(());
         }
-        let module = if let Some((parent, leaf)) = name.rsplit_once('.') {
-            *self.preserve_order = true;
-            let lazy = top
-                && self
-                    .lazy_starts
-                    .binary_search(&stmt.range.start().to_u32())
-                    .is_ok();
-            let global = top && self.global_lazy;
-            if alias.asname.is_none() || !(lazy || stmt.is_lazy || global) {
-                return self.dotted(output, stmt, &alias, global);
-            }
-            let module = Identifier::new(parent, alias.name.range);
-            alias.name = Identifier::new(leaf, alias.name.range);
-            Some(module)
+        if self.prep.is_none() {
+            // A stub has no executable import helpers.
+            output.push(Stmt::ImportFrom(StmtImportFrom {
+                node_index: Default::default(),
+                range: stmt.range,
+                module: None,
+                names: vec![alias],
+                level: self.level,
+                is_lazy: stmt.is_lazy,
+            }));
+            return Ok(());
+        }
+        // `from . import helper` can return a pre-existing package attribute.
+        // Request the exact module instead. An empty fromlist binds the root
+        // of an unaliased dotted import, a non-empty one binds the leaf.
+        *self.preserve_order = true;
+        let dotted_root = name.split_once('.').filter(|_| alias.asname.is_none());
+        let binding = alias.asname.as_ref().map_or_else(
+            || dotted_root.map_or(name, |(root, _)| root),
+            |binding| binding.as_str(),
+        );
+        let fromlist = if dotted_root.is_some() {
+            "()"
         } else {
-            None
+            "('__name__',)"
         };
-        let relative = StmtImportFrom {
-            node_index: Default::default(),
-            range: stmt.range,
-            module,
-            names: vec![alias],
-            level: self.level,
-            is_lazy: stmt.is_lazy,
-        };
-        output.push(Stmt::ImportFrom(relative));
-        Ok(())
-    }
-
-    // Relative import syntax has no unaliased dotted form. CPython's
-    // __import__ loads the leaf and returns the root for an empty fromlist,
-    // or the leaf for a non-empty one. Use the builtins module explicitly so
-    // user functions named globals, locals or __import__ cannot intercept it.
-    fn dotted(
-        &self,
-        output: &mut Vec<ruff_python_ast::Stmt>,
-        stmt: &ruff_python_ast::StmtImport,
-        alias: &ruff_python_ast::Alias,
-        global_lazy: bool,
-    ) -> Result<()> {
-        use ruff_python_ast::Stmt;
-
-        let name = alias.name.as_str();
-        let (binding, fromlist) = match &alias.asname {
-            Some(binding) => (binding.as_str(), "('__name__',)"),
-            None => (name.split_once('.').unwrap().0, "()"),
-        };
+        // Use builtins explicitly so user names such as globals cannot
+        // intercept the generated calls.
         let mut helper = String::from("__typhon_import_builtins__");
         while self.prep.is_some_and(|p| p.python_source.contains(&helper)) {
             helper.push('_');
@@ -3173,13 +3154,27 @@ impl PackageImports<'_> {
             "{helper}.__import__({name:?}, {helper}.globals(), {helper}.locals(), {fromlist}, {})",
             self.level
         );
-        let value = if global_lazy {
-            // For lazy unaliased imports the root stays bound while the
-            // fromlist defers loading its dotted child until first use.
-            let (root, child) = name.split_once('.').unwrap();
-            format!(
-                "{helper}.__lazy_import__({root:?}, {helper}.globals(), {helper}.locals(), ({child:?},), {}) if {helper}.__import__('sys').get_lazy_imports() == 'all' else {eager}", self.level
-            )
+        let explicit_lazy = stmt.is_lazy
+            || (top
+                && self
+                    .lazy_starts
+                    .binary_search(&stmt.range.start().to_u32())
+                    .is_ok());
+        let value = if explicit_lazy || (top && self.global_lazy) {
+            // For unaliased dotted imports the deferred request needs the
+            // root name and the child path as its fromlist.
+            let (module, names) = match dotted_root {
+                Some((root, child)) => (root, format!("({child:?},)")),
+                None => (name, fromlist.to_owned()),
+            };
+            let deferred = format!(
+                "{helper}.__lazy_import__({module:?}, {helper}.globals(), {helper}.locals(), {names}, {})", self.level
+            );
+            if explicit_lazy {
+                deferred
+            } else {
+                format!("{deferred} if {helper}.__import__('sys').get_lazy_imports() == 'all' else {eager}")
+            }
         } else {
             eager
         };
