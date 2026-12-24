@@ -140,7 +140,7 @@ The match on `LoadError` is statically exhaustive. Add a third variant to the un
 
 ## Status
 
-[Download a release](https://github.com/CodeHalwell/Typhon/releases). [`tyc run`](/Typhon/cli/run/) now uses Python for Pydantic validation. Compiled scripts can import a sibling named `main.ty`, and the language server sees unsaved changes in sibling modules.
+[Download Typhon v1.0.0-beta.11](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.11) for Linux, macOS or Windows. If you’re upgrading from beta.9, review the [changes to type checking, builds and model validation](https://github.com/CodeHalwell/Typhon/blob/v1.0.0-beta.11/CHANGELOG.md).
 
 - **Build and deploy on CPython.** `tyc build` writes Python and any required generated helpers. Deploy it with your application's Python dependencies; the compiler is not needed in production.
 - **Review the beta compatibility policy.** The core forms listed in the [policy](/Typhon/project/compatibility/) keep their syntax and meaning during beta. New checks and deliberate exceptions follow that policy; review the changelog before upgrading.
@@ -148,4 +148,4 @@ The match on `LoadError` is statically exhaustive. Add a third variant to the un
 
 For the full breakdown see [Project Status](/Typhon/introduction/status/); for the release-by-release history see the [changelog](https://github.com/CodeHalwell/Typhon/blob/main/CHANGELOG.md).
 
-Typhon supports CPython 3.13, 3.14 and 3.15 targets, including their free-threaded builds. The default is 3.13. [Configure the Python target](/Typhon/configuration/python/) to enable newer syntax and builtins; the compiler rejects features newer than the selected target.
+Typhon supports CPython 3.13, 3.14 and 3.15 targets, including their free-threaded builds. `tyc init` sets the target to 3.15. Standalone scripts and projects without an explicit target default to 3.13. [Configure the Python target](/Typhon/configuration/python/) to enable newer syntax and builtins; the compiler rejects features newer than the selected target.

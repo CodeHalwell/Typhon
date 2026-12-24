@@ -40,15 +40,14 @@ jobs:
           python-version: "3.15"
       - name: Install Typhon and test tools
         run: |
-          curl -fsSL https://raw.githubusercontent.com/CodeHalwell/Typhon/v1.0.0-beta.8/install.sh -o "$RUNNER_TEMP/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version=v1.0.0-beta.8 --dir="$RUNNER_TEMP/bin"
+          curl -fsSL https://raw.githubusercontent.com/CodeHalwell/Typhon/v1.0.0-beta.11/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version=v1.0.0-beta.11 --dir="$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           python -m pip install pytest==9.0.2 ty==1.5.0
       - name: Check, build and test
         run: |
           tyc check --stubs src/
-          tyc build
-          ty check build/main.py
+          tyc build --with-ty
           PYTHONPATH=build python -m pytest tests/
 ```
 
@@ -59,13 +58,12 @@ test:
   image: python:3.15
   script:
     - tools=$(mktemp -d)
-    - curl -fsSL https://raw.githubusercontent.com/CodeHalwell/Typhon/v1.0.0-beta.8/install.sh -o "$tools/install.sh"
-    - sh "$tools/install.sh" --version=v1.0.0-beta.8 --dir="$tools/bin"
+    - curl -fsSL https://raw.githubusercontent.com/CodeHalwell/Typhon/v1.0.0-beta.11/install.sh -o "$tools/install.sh"
+    - sh "$tools/install.sh" --version=v1.0.0-beta.11 --dir="$tools/bin"
     - export PATH="$tools/bin:$PATH"
     - python -m pip install pytest==9.0.2 ty==1.5.0
     - tyc check --stubs src/
-    - tyc build
-    - ty check build/main.py
+    - tyc build --with-ty
     - PYTHONPATH=build python -m pytest tests/
 ```
 
@@ -76,7 +74,7 @@ tyc build tests/
 PYTHONPATH=build python -m pytest build/tests/
 ```
 
-The jobs pin beta.8, whose integrated checker also reports diagnostics in generated helpers. They therefore use Astral `ty` directly on the starter entry point. Add other application files as needed. With the current source compiler you can use `tyc build --with-ty` in place of the separate build and `ty check` steps to check the whole application.
+Both jobs pin Typhon beta.11. [`tyc build --with-ty`](/Typhon/cli/ty/) runs Astral `ty` over the application, including copied Python files. Generated runtime helpers remain importable and are excluded from diagnostics.
 
 To gate formatting, first run `tyc fmt src/` locally and commit the result, then add `tyc fmt --check src/` to CI. For [runtime stub checks](/Typhon/cli/stubtest/), install `mypy` in the interpreter that imports your application and run `tyc stubtest --python python --out build --no-build` after building.
 
