@@ -2910,6 +2910,78 @@ fn package_local_imports_share_one_runtime_with_python_helpers() {
 }
 
 #[test]
+fn package_namespace_children_share_the_runtime_without_shadowing_installed_packages() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        "import review_ns.helper\nfrom bridge import same\nprint(review_ns.helper.get(), same())\n",
+    );
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::create_dir(root.join("src/review_ns")).unwrap();
+    std::fs::write(
+        root.join("src/review_ns/helper.ty"),
+        "pub def get() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    // Python helpers are copied verbatim. Their bare and package-qualified
+    // imports must resolve to one module with the package's own runtime.
+    std::fs::write(
+        root.join("src/bridge.py"),
+        r#"import review_ns.helper
+from build.review_ns import helper as qualified
+from .typhon_runtime import Ok
+import other_ns
+from review_ns import plugin
+
+def same():
+    return (review_ns.helper is qualified and isinstance(qualified.get(), Ok)
+            and other_ns.installed and plugin.installed)
+"#,
+    )
+    .unwrap();
+    // An uninitialised directory alone must not capture a regular package
+    // later on sys.path, even if the directory contains Python modules.
+    std::fs::create_dir(root.join("src/other_ns")).unwrap();
+    std::fs::write(root.join("src/other_ns/local.py"), "").unwrap();
+    // Other portions of the same namespace must remain importable.
+    std::fs::create_dir_all(root.join("installed/review_ns")).unwrap();
+    std::fs::write(
+        root.join("installed/review_ns/plugin.py"),
+        "installed = True\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("installed/other_ns")).unwrap();
+    std::fs::write(
+        root.join("installed/other_ns/__init__.py"),
+        "installed = True\n",
+    )
+    .unwrap();
+    let paths = std::env::join_paths([root.join("build"), root.join("installed")]).unwrap();
+    for flags in [
+        vec![],
+        vec!["--no-build"],
+        vec!["--temp"],
+        vec!["src/main.ty"],
+    ] {
+        let out = tyc()
+            .current_dir(root)
+            .env("TYC_NO_SYNC", "1")
+            .env("PYTHONPATH", &paths)
+            .args(["run", "--compile", "--python", &py])
+            .args(&flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flags:?}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "Ok(value=42) True"
+        );
+    }
+}
+
+#[test]
 fn package_file_keeps_project_cwd_and_absolute_and_relative_imports() {
     let Some(py) = python() else { return };
     let tmp = tempfile::tempdir().unwrap();

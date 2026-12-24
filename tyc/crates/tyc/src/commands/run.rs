@@ -312,7 +312,7 @@ pub fn run(args: RunArgs) -> Result<()> {
 /// foo/__main__.py, and selecting __init__.py can execute it twice.
 /// Paths and arguments travel through argv, never through Python source.
 const RUN_PACKAGE_ENTRY: &str = r#"
-import importlib.util, os, sys
+import importlib.machinery, importlib.util, os, sys
 
 entry, root = sys.argv[1:3]
 sys.argv[:3] = [entry]
@@ -326,17 +326,30 @@ if root != base:
     # local imports through the package too, on first use. In particular,
     # typhon_runtime.Ok and app.typhon_runtime.Ok must be the same class.
     owner = os.path.basename(root)
-    local = {
-        item.name[:-3] if item.is_file() else item.name
-        for item in os.scandir(root)
-        if (item.is_file() and item.name.endswith(".py"))
-        or (item.is_dir() and os.path.isfile(os.path.join(item.path, "__init__.py")))
-    }
+    local, namespaces = set(), set()
+    for item in os.scandir(root):
+        if item.is_file() and item.name.endswith(".py"):
+            local.add(item.name[:-3])
+        elif item.is_dir():
+            if os.path.isfile(os.path.join(item.path, "__init__.py")):
+                local.add(item.name)
+            else:
+                namespaces.add(item.name)
     local.discard(owner)
+    namespaces.discard(owner)
     class PackageAliases:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname.partition(".")[0] in local:
+            head = fullname.partition(".")[0]
+            if head in local:
                 return importlib.util.spec_from_loader(fullname, self)
+            # Leave the namespace itself to Python: another sys.path entry
+            # can provide a regular package or additional namespace portions.
+            # Only rebind a child that would load Python from this output.
+            if path is not None and head in namespaces:
+                found = importlib.machinery.PathFinder.find_spec(fullname, path)
+                if (found and found.origin and found.origin.startswith(root + os.sep)
+                        and found.origin.endswith(".py")):
+                    return importlib.util.spec_from_loader(fullname, self)
         def create_module(self, spec):
             return None
         def exec_module(self, module):
