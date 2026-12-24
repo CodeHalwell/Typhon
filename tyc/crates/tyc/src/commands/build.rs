@@ -2997,7 +2997,7 @@ impl PackageImports<'_> {
                     for ExceptHandler::ExceptHandler(h) in &mut s.handlers {
                         self.block(&mut h.body, false)?;
                     }
-                    self.block(&mut s.orelse, false)?;
+                    self.block(&mut s.orelse, top && s.finalbody.is_empty())?;
                     self.block(&mut s.finalbody, top)?;
                 }
                 Stmt::Match(s) => {

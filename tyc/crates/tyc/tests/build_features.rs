@@ -2813,6 +2813,11 @@ fn package_native_lazy_imports_defer_local_module_execution() {
             "review_ns.helper",
             lazy_all,
         ),
+        (
+            "try:\n    pass\nexcept ValueError:\n    pass\nelse:\n    import review_ns.helper\nfrom other import report",
+            "review_ns.helper",
+            lazy_all,
+        ),
     ] {
         std::fs::write(&manifest, format!("{config}{optimise}")).unwrap();
         std::fs::write(
