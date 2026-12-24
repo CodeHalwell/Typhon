@@ -190,13 +190,12 @@ The single canonical design doc is **[the long-term plan](docs/long-term-plan.md
 
 ## Project status
 
-**Current release: [v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9)** (2026-12-11).
+[Download a release](https://github.com/CodeHalwell/Typhon/releases).
 
 `tyc run` now uses compiled Python for Pydantic validation. If your standalone
 script declares a `model` or imports Pydantic, install Pydantic in the Python
 environment you use to run it. See the [upgrade notes](CHANGELOG.md) for
-details. This release also fixes standalone imports, type checking, Python
-emission, VM behavior, formatting and editor navigation.
+details.
 
 Typhon reached its **first feature-complete alpha** in
 [v1.0.0-alpha](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-alpha): the
