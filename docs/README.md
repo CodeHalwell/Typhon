@@ -36,11 +36,9 @@ The sub-docs below are extracted from the long-term plan for easier navigation. 
 
 ## Status
 
-**Current release: [v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9)** (2026-12-11).
+[Download a release](https://github.com/CodeHalwell/Typhon/releases).
 
-`tyc run` now uses compiled Python for Pydantic validation. This release also
-fixes standalone imports, type checking, Python emission, VM behavior,
-formatting and editor navigation.
+`tyc run` now uses compiled Python for Pydantic validation.
 
 See the [compatibility policy](compatibility.md) for the beta guarantees
 and runtime dependencies, the [roadmap](roadmap.md) for feature status, the

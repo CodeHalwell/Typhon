@@ -9,9 +9,9 @@ import { Aside } from '@astrojs/starlight/components';
 
 Typhon is in **active development**, and has reached its first beta.
 
-**The current release is [v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9)** (2026-12-11).
+[Download a release](https://github.com/CodeHalwell/Typhon/releases).
 
-[`tyc run`](/Typhon/cli/run/) now uses compiled Python for model declarations and Pydantic imports. Standalone scripts need Pydantic in the selected Python environment. This release also fixes compiled script imports, sequence and iterator checking, nested format specifications, VM iteration and sorting, formatting and navigation across unsaved files.
+[`tyc run`](/Typhon/cli/run/) now uses compiled Python for model declarations and Pydantic imports. Standalone scripts need Pydantic in the selected Python environment. [v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9) also fixed compiled script imports, sequence and iterator checking, nested format specifications, VM iteration and sorting, formatting and navigation across unsaved files.
 
 **v1.0.0-beta.8** (2026-11-29) was a security-review release: a t-string miscompilation is fixed, `--no-sync` no longer runs project code, `comptime env()` refuses credential-named variables unless `typhon.toml` allows them, hostile input can no longer crash or stall `tyc check` and the language server, and the installers and release pipeline are hardened. Its deliberate narrowings are listed on the compatibility page of the repository (`docs/compatibility.md`). v1.0.0-beta.7 (2026-11-02) was fixes from testing beta.6. A dependency's generic class built without type arguments now fits an annotation that names them, the generated `__all__` passes ruff's RUF022, and `build/.tyc-build-manifest` says to commit it with `build/`. v1.0.0-beta.6 (2026-11-02) followed a dependency's return types into their classes, so `result.usage()` on a property, a wrong-arity method call on a returned object, and any use of a PEP 702 `@deprecated` API are reported at check time (the last as the new `tyc::deprecated` warning). It builds on v1.0.0-beta.5, in which third-party dependencies are type-checked again when `tyc check` runs from the project root, `tyc build tests/` builds the tests, `pyproject.toml` changes are reported, generated code passes `ruff check`, and stale files are swept from `build/`. It builds on v1.0.0-beta.4 (2026-10-21), in which `tyc init` scaffolds Python 3.15 projects, `tyc profile` samples with 3.15's Tachyon profiler, and 3.15's `re.prefixmatch`, `math.integer`, `bytearray.take_bytes` and `case +1:` work on 3.15 targets. It builds on v1.0.0-beta.3 (Python 3.15 targets and VM ↔ CPython parity fixes) and v1.0.0-beta.2, the first published beta, which was v1.0.0-beta.1 plus a Windows build fix (beta.1's release build failed on Windows, so it was never published).
 
@@ -214,12 +214,11 @@ features expand what `tyc run` accepts rather than narrowing it.
   does.
 - ✅ **`bytes` repr matches CPython.** `b'hi'` (single quotes by
   default), `b"with 'embedded'"` fallback, `\xNN` for non-printable.
-- ✅ **Native shims for `collections.deque`, `heapq`, `contextlib`,
-  `pydantic`.** Graph / queue / heap algorithms, `@contextmanager`
-  identity decorators, and `model` class declarations all run
-  cleanly. `deque` rides on `Value::List` via new `popleft` /
-  `appendleft` / `extendleft` / `rotate` list methods. `pydantic.BaseModel`
-  is a placeholder in `--no-fallback` mode. Default `tyc run` uses CPython for validation.
+- ✅ **Native shims for `collections.deque`, `heapq` and `contextlib`.**
+  The VM supports graph, queue and heap algorithms and the
+  `@contextmanager` decorator. Default `tyc run` uses CPython for Pydantic
+  validation. `--no-fallback` rejects programs that require Pydantic
+  validation before executing their code.
 - ✅ **`@property` / `@classmethod` / `@staticmethod` / `super()`**
   builtins are present as identity-ish stubs so decorated methods no
   longer crash on import.

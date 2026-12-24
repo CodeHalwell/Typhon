@@ -7,7 +7,7 @@ description: Write, check, build, debug, and migrate code in the Typhon language
 
 Typhon is **a statically-typed, stricter superset of Python that emits clean CPython 3.13+** with zero runtime dependency on the toolchain. The compiler, language server, formatter, debugger wrapper, REPL, and tree-walking interpreter are all a single Rust binary called `tyc`. Every `.ty` file emits valid, idiomatic `.py`. Not all `.py` is valid Typhon.
 
-**Targets v1.0.0-beta.10.** Run `tyc --version` to check your compiler. Use `tyc install skill --list` to inspect the bundled files and `tyc install skill --force` to refresh an existing installation after upgrading. Save any local skill edits first.
+**Targets v1.0.0-beta.11.** Run `tyc --version` to check your compiler. Use `tyc install skill --list` to inspect the bundled files and `tyc install skill --force` to refresh an existing installation after upgrading. Save any local skill edits first.
 
 - Start with `tyc check`. For a second check of emitted Python, install Astral ty and run `tyc check --with-ty`.
 - Use `tyc run FILE.ty` for a script or `tyc run` in a project. The default VM switches to CPython for unsupported features, including model validation and template strings. Require the VM with `--no-fallback`.
@@ -600,6 +600,10 @@ Plus `tyc::unsafe_value_leak`, `tyc::pattern_shadows_outer`, and `tyc::extend_bu
 ---
 
 ## 7. Release highlights (newest first)
+
+### v1.0.0-beta.11
+
+The release workflow verifies the commit using the full tag reference.
 
 ### v1.0.0-beta.10
 
