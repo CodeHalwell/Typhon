@@ -6293,17 +6293,34 @@ impl<'a> Checker<'a> {
     }
 
     fn class_inherits_from(&self, child: &str, parent: &str) -> bool {
-        let mut stack: Vec<&str> = vec![child];
-        let mut visited: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let parent = self.canonical_class_name(parent);
+        let mut stack = vec![self.canonical_class_name(child)];
+        let mut visited = HashSet::new();
         while let Some(name) = stack.pop() {
             if name == parent {
                 return true;
             }
-            if !visited.insert(name) {
+            if !visited.insert(name.clone()) {
                 continue;
             }
-            if let Some(parents) = self.class_parents.get(name) {
-                stack.extend(parents.iter().map(String::as_str));
+            // An imported subclass's bases were written in its own module.
+            // Resolve them there before consulting names in the consumer.
+            if let Some((module, class)) = name.rsplit_once('.') {
+                if let Some(shapes) = self.module_registry.get(module) {
+                    if let Some(shape) = shapes.class_shapes.get(class) {
+                        for base in &shape.bases {
+                            if shapes.class_shapes.contains_key(base) {
+                                stack.push(shapes.qualified_class_name(module, base));
+                            } else {
+                                stack.push(self.canonical_class_name(base));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(parents) = self.class_parents.get(&name) {
+                stack.extend(parents.iter().map(|base| self.canonical_class_name(base)));
             }
         }
         false
@@ -7787,25 +7804,41 @@ impl ModuleShapes {
         format!("{owner}.{name}")
     }
 
-    /// Preserve the declaring module of factory results. A consumer can
-    /// have a completely unrelated class with the same unqualified name.
+    /// Keep both sides of an imported signature in the declaring module.
+    /// A consumer can have an unrelated class with the same bare name.
     pub fn imported_function(&self, module: &str, name: &str) -> Option<ArityInfo> {
         let mut sig = self.function_arities.get(name)?.clone();
-        self.qualify_result(module, &mut sig.return_type);
+        for ty in sig
+            .param_types
+            .iter_mut()
+            .chain(&mut sig.kwonly_types)
+            .chain(&mut sig.vararg_type)
+            .chain(&mut sig.kwarg_type)
+            .chain(std::iter::once(&mut sig.return_type))
+        {
+            self.qualify_signature_type(module, ty);
+        }
         Some(sig)
     }
 
-    fn qualify_result(&self, module: &str, ty: &mut Type) {
+    fn qualify_signature_type(&self, module: &str, ty: &mut Type) {
         match ty {
             Type::Class(class) if self.class_shapes.contains_key(class) => {
                 *class = self.qualified_class_name(module, class);
             }
+            // Generic variance and substitutions are keyed by the declared
+            // head. Preserve that key while qualifying the arguments.
             Type::Generic(_, args) | Type::Union(args) => {
                 for arg in args {
-                    self.qualify_result(module, arg);
+                    self.qualify_signature_type(module, arg);
                 }
             }
-            Type::Function { ret, .. } => self.qualify_result(module, ret),
+            Type::Function { params, ret, .. } => {
+                for param in params {
+                    self.qualify_signature_type(module, param);
+                }
+                self.qualify_signature_type(module, ret);
+            }
             _ => {}
         }
     }

@@ -2653,6 +2653,82 @@ fn package_imports_its_own_runtime_including_nested_modules() {
 }
 
 #[test]
+fn imported_signature_parameters_keep_the_producers_class_identity() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = r#"import producer as provider
+from producer import Row as ProducerRow, consume, make
+
+class Row:
+    text: str
+
+class Child(ProducerRow):
+    pass
+
+class Grandchild(Child):
+    pass
+
+let value = make()
+let child = Grandchild(42)
+print(consume(value, value, selected=value, extra=value))
+print(provider.consume(value, value, selected=value, extra=value))
+print(consume(child, child, selected=child, extra=child))
+"#;
+    scaffold(root, source);
+    std::fs::write(
+        root.join("src/producer.ty"),
+        r#"pub class Row:
+    value: int
+
+pub def make() -> Row:
+    return Row(42)
+
+pub def consume(row: Row, *rows: Row, selected: Row, **extras: Row) -> int:
+    return row.value + selected.value
+"#,
+    )
+    .unwrap();
+    let commands = [&["check"][..], &["build", "--no-sync"][..]];
+    for args in commands {
+        let output = tyc().current_dir(root).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    let deployed = Command::new(py)
+        .current_dir(root)
+        .env_remove("PYTHONPATH")
+        .arg("build/main.py")
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "{deployed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&deployed.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["84", "84", "84"]
+    );
+    for call in [
+        "consume(Row('local'), value, selected=value, extra=value)",
+        "consume(value, Row('local'), selected=value, extra=value)",
+        "consume(value, value, selected=Row('local'), extra=value)",
+        "consume(value, value, selected=value, extra=Row('local'))",
+        "provider.consume(value, value, selected=Row('local'), extra=value)",
+    ] {
+        std::fs::write(root.join("src/main.ty"), format!("{source}{call}\n")).unwrap();
+        for args in commands {
+            let output = tyc().current_dir(root).args(args).output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{call} {args:?}: {output:?}");
+            assert!(
+                errors.contains("tyc::type_mismatch")
+                    && errors.contains("expected `producer.Row`, found `Row`"),
+                "{call} {args:?}: {errors}"
+            );
+        }
+    }
+}
+
+#[test]
 fn package_mixed_imports_keep_local_modules_in_the_emitted_package() {
     let Some(py) = python() else { return };
     let tmp = tempfile::tempdir().unwrap();
