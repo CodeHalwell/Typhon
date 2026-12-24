@@ -20,7 +20,7 @@ Pre-built, checksum-verified binaries ship on every [GitHub Release](https://git
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalwell/typhon/main/install.sh | sh
 ```
 
-The installer detects your platform, downloads the matching archive, verifies its SHA-256 against the release manifest over TLS, checks its [build provenance](#verifying-a-download) when the GitHub CLI is available, and installs `tyc` to a per-user directory (no `sudo`). For automatic selection you need `jq` or `python3`. To skip selection, replace `| sh` with `| sh -s -- --version=v1.0.0-beta.9`.
+The installer detects your platform, downloads the matching archive, verifies its SHA-256 against the release manifest over TLS, checks its [build provenance](#verifying-a-download) when the GitHub CLI is available, and installs `tyc` to a per-user directory (no `sudo`). For automatic selection you need `jq` or `python3`. To skip selection, replace `| sh` with `| sh -s -- --version=v1.0.0-beta.11`.
 
 </TabItem>
 <TabItem label="Windows (PowerShell)">
@@ -32,7 +32,7 @@ iwr -useb https://raw.githubusercontent.com/codehalwell/typhon/main/install.ps1 
 </TabItem>
 <TabItem label="Manual download">
 
-Download the archive for your platform from the newest entry on the [releases page](https://github.com/CodeHalwell/Typhon/releases) (GitHub's "latest release" link skips pre-releases, so use the full list while Typhon is pre-1.0), verify it against `SHA256SUMS`, extract it, and put `tyc` on your `PATH`.
+Download your platform’s archive and `SHA256SUMS` from the [v1.0.0-beta.11 release](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.11). Verify the archive before extracting it and putting `tyc` on your `PATH`. For other versions, browse [all releases](https://github.com/CodeHalwell/Typhon/releases).
 
 Follow the [manual installation steps](https://typhon.sh/install#manual) for macOS, Linux or Windows, including checksum comparison, extraction and PATH setup.
 
@@ -47,11 +47,11 @@ If your platform isn't listed (FreeBSD, Linux MUSL, Windows ARM64), build from s
 
 Every release archive can be checked two ways. Both installers always do the first, and do the second when they can.
 
-**Checksum.** Each release carries a `SHA256SUMS` file. Download it next to the archive and compare:
+**Checksum.** Save [`SHA256SUMS`](https://github.com/CodeHalwell/Typhon/releases/download/v1.0.0-beta.11/SHA256SUMS) next to the beta.11 archive and compare the hashes.
 
 ```bash
 # Example for Linux x86_64. Set archive to the exact filename you downloaded.
-archive='tyc-1.0.0-beta.9-x86_64-unknown-linux-gnu.tar.gz'
+archive='tyc-1.0.0-beta.11-x86_64-unknown-linux-gnu.tar.gz'
 # On macOS, replace sha256sum -c - with shasum -a 256 -c -.
 awk -v archive="$archive" '
   $2 == archive { matches++; hash = $1 }
@@ -64,10 +64,12 @@ Continue only if verification succeeds and prints `OK` for the selected archive.
 **Build provenance.** Releases after v1.0.0-beta.7 also carry a signed build-provenance attestation for every archive, produced by the release workflow. With the [GitHub CLI](https://cli.github.com/) installed and logged in:
 
 ```bash
-gh attestation verify "$archive" --repo CodeHalwell/Typhon
+gh attestation verify "$archive" --repo CodeHalwell/Typhon \
+  --source-ref refs/tags/v1.0.0-beta.11 \
+  --signer-workflow CodeHalwell/Typhon/.github/workflows/release.yml
 ```
 
-For releases after beta.8, add `--source-ref refs/tags/<tag> --signer-workflow CodeHalwell/Typhon/.github/workflows/release.yml` to verify the source tag and release workflow as well.
+This checks the source tag and release workflow. For another version after beta.8, replace the tag with the one you downloaded.
 
 The installers run this check themselves when `gh` is on your `PATH`. An archive whose attestation does not verify aborts the install. When there is nothing to verify against (v1.0.0-beta.7 or older, or `gh` missing or not logged in), the installer prints a note and continues on the checksum alone.
 
@@ -85,7 +87,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalw
 tyc --version
 ```
 
-The output should match the installed version. For example, a pinned beta.9 installation prints `tyc 1.0.0-beta.9`. If the command is not found, open a new terminal and check that the install directory is on your `PATH`. See [troubleshooting](#troubleshooting) for compiler and editor setup issues.
+The output should match the installed version. For example, a pinned beta.11 installation prints `tyc 1.0.0-beta.11`. If the command is not found, open a new terminal and check that the install directory is on your `PATH`. See [troubleshooting](#troubleshooting) for compiler and editor setup issues.
 
 ## Prerequisites (build from source)
 

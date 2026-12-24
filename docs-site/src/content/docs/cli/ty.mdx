@@ -19,9 +19,7 @@ pip install ty==1.5.0
 uv tool install ty==1.5.0
 ```
 
-The current source compiler checks the application and copied Python files while keeping compiler-generated `typhon_runtime` helpers available for imports. It excludes the helpers themselves from diagnostics. CI tests this integration with `ty` 1.5.0.
-
-The published beta.8 compiler also checks the generated helpers, which can fail even on a fresh project. On beta.8, build first and pass the application files directly to `ty check`, for example `ty check build/main.py`.
+Typhon beta.11 checks the application and copied Python files. Generated `typhon_runtime` helpers remain importable and are excluded from diagnostics. To run this check as part of a build, use `tyc build --with-ty`. See the [CI recipe](/Typhon/recipes/ci/) for a complete example.
 
 ## Examples
 
