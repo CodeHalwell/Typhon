@@ -2727,8 +2727,9 @@ import review_ns.helper as selected
 import review_ns.plugin as plugin
 from .review_ns import helper as qualified
 from review_ns.plugin import label
+from review_ns import helper as local_again, plugin as installed_again, __plugin__
 print(review_ns.helper is selected is qualified, selected.answer(), math.floor(2.5), globals())
-print(plugin.label, label)
+print(plugin.label, label, selected is local_again, plugin is installed_again, __plugin__.value)
 "#,
     );
     std::fs::write(root.join("src/__init__.ty"), "").unwrap();
@@ -2745,6 +2746,7 @@ print(plugin.label, label)
         "label = 'external'\n",
     )
     .unwrap();
+    std::fs::write(installed.join("review_ns/__plugin__.py"), "value = 7\n").unwrap();
     let built = tyc()
         .current_dir(root)
         .args(["build", "--no-sync"])
@@ -2762,7 +2764,10 @@ print(plugin.label, label)
         String::from_utf8_lossy(&deployed.stdout)
             .lines()
             .collect::<Vec<_>>(),
-        ["True Ok(value=42) 2 user globals", "external external"]
+        [
+            "True Ok(value=42) 2 user globals",
+            "external external True True 7"
+        ]
     );
 }
 

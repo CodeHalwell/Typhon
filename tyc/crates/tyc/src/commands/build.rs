@@ -541,12 +541,12 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
 
     // An unqualified project import must resolve within the package,
     // even when the caller does not put its directory on PYTHONPATH.
-    let mut local_modules = std::collections::HashSet::new();
+    let mut local_modules = HashMap::new();
     if src_root_is_package {
-        local_modules.insert("typhon_runtime".to_owned());
+        local_modules.insert("typhon_runtime".to_owned(), LocalModule::Regular);
         for (name, _) in generated_runtime_files(&config) {
             if let Some(stem) = name.strip_suffix(".py") {
-                local_modules.insert(format!("typhon_runtime.{stem}"));
+                local_modules.insert(format!("typhon_runtime.{stem}"), LocalModule::Regular);
             }
         }
         // A namespace can also have installed children. Only qualify a
@@ -554,15 +554,27 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         for path in sources.iter().map(|(path, _)| path).chain(&py_files) {
             let rel = path.strip_prefix(&src_dir).map_err(|e| miette!("{e}"))?;
             let mut module = String::new();
-            for part in rel.with_extension("").iter() {
+            let stem = rel.with_extension("");
+            let mut parts = stem.iter().peekable();
+            while let Some(part) = parts.next() {
                 let Some(part) = part.to_str().filter(|s| !s.contains('.')) else {
                     break;
                 };
                 if !module.is_empty() {
+                    if parts.peek().is_none() && part == "__init__" {
+                        local_modules.insert(module.clone(), LocalModule::Regular);
+                    }
                     module.push('.');
                 }
                 module.push_str(part);
-                local_modules.insert(module.clone());
+                if parts.peek().is_none() {
+                    local_modules.insert(module.clone(), LocalModule::Regular);
+                } else {
+                    // Never downgrade a package whose __init__ was seen first.
+                    local_modules
+                        .entry(module.clone())
+                        .or_insert(LocalModule::Namespace);
+                }
             }
         }
     }
@@ -2853,6 +2865,11 @@ fn replace_line(source: &str, line_idx: usize, replacement: &str) -> String {
     out
 }
 
+enum LocalModule {
+    Regular,
+    Namespace,
+}
+
 /// A flat root runs as a script. A package root runs as `python -m
 /// package.main`, so the generated runtime lives *inside* the package and
 /// must be imported relative to it, including in nested modules.
@@ -2861,7 +2878,7 @@ fn adjust_module_imports(
     path: &Path,
     src: &Path,
     package: bool,
-    local_modules: &std::collections::HashSet<String>,
+    local_modules: &HashMap<String, LocalModule>,
     prep: Option<&tyc_syntax::preprocess::PreprocessResult>,
     global_lazy: bool,
 ) -> Result<AdjustedImports> {
@@ -2939,7 +2956,7 @@ struct AdjustedImports {
 
 struct PackageImports<'a> {
     level: u32,
-    local_modules: &'a std::collections::HashSet<String>,
+    local_modules: &'a HashMap<String, LocalModule>,
     // Stubs have no executable import helpers.
     prep: Option<&'a tyc_syntax::preprocess::PreprocessResult>,
     lazy_starts: &'a [u32],
@@ -2949,7 +2966,7 @@ struct PackageImports<'a> {
 
 impl PackageImports<'_> {
     fn local(&self, module: &str) -> bool {
-        self.local_modules.contains(module)
+        self.local_modules.contains_key(module)
     }
 
     // Ruff's Transformer gets a slice, but one mixed statement may expand
@@ -2960,11 +2977,41 @@ impl PackageImports<'_> {
         let mut output = Vec::with_capacity(body.len());
         for mut stmt in std::mem::take(body) {
             match &mut stmt {
-                Stmt::ImportFrom(i)
-                    if i.level == 0
-                        && i.module.as_ref().is_some_and(|m| self.local(m.as_str())) =>
-                {
-                    i.level = self.level;
+                Stmt::ImportFrom(i) if i.level == 0 => {
+                    if let Some(module) = i.module.as_ref() {
+                        match self.local_modules.get(module.as_str()) {
+                            // A real module or __init__ may export arbitrary attributes.
+                            Some(LocalModule::Regular) => i.level = self.level,
+                            Some(LocalModule::Namespace) => {
+                                // Namespace children can come from different search
+                                // paths even within one statement. Keep alias order.
+                                *self.preserve_order |= i.names.len() > 1;
+                                for alias in std::mem::take(&mut i.names) {
+                                    let name = alias.name.as_str();
+                                    let local = matches!(
+                                        name,
+                                        "*" | "__name__"
+                                            | "__doc__"
+                                            | "__package__"
+                                            | "__loader__"
+                                            | "__spec__"
+                                            | "__path__"
+                                            | "__file__"
+                                            | "__dict__"
+                                    ) || self.local(&format!("{module}.{name}"));
+                                    output.push(Stmt::ImportFrom(
+                                        ruff_python_ast::StmtImportFrom {
+                                            level: if local { self.level } else { 0 },
+                                            names: vec![alias],
+                                            ..i.clone()
+                                        },
+                                    ));
+                                }
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
                 }
                 Stmt::Import(i) if i.names.iter().any(|a| self.local(a.name.as_str())) => {
                     *self.preserve_order |= i.names.len() > 1;
