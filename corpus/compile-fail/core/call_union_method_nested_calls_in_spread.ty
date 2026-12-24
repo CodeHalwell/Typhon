@@ -1,0 +1,30 @@
+# expect: tyc::missing_argument, tyc::missing_argument
+# message: `value`
+# run: offline
+
+class A:
+    pass
+
+class B:
+    pass
+
+impl A:
+    def total(self, *args: int) -> int:
+        return sum(args)
+
+impl B:
+    def total(self, *args: int) -> int:
+        return sum(args)
+
+def values(value: int) -> list[int]:
+    return [value]
+
+def need(value: int) -> int:
+    return value
+
+def invoke(receiver: A | B) -> int:
+    # fix: return receiver.total(*values(1), need(2))
+    return receiver.total(*values(), need())
+
+assert invoke(A()) == 3
+assert invoke(B()) == 3

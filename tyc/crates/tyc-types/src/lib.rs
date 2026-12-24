@@ -23754,6 +23754,16 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                             .iter()
                             .map(|a| infer_expr(c, a))
                             .collect();
+                        // A dynamic spread obscures the remaining parameter
+                        // positions. Still check each expression once, before
+                        // validating the fixed prefix against every method.
+                        for arg in &pos_args[actuals.len()..] {
+                            if let Expr::Starred(star) = arg {
+                                infer_expr(c, &star.value);
+                            } else {
+                                infer_expr(c, arg);
+                            }
+                        }
                         let kw_actuals: Vec<Type> =
                             kw_args.iter().map(|k| infer_expr(c, &k.value)).collect();
                         for sig in &signatures {
