@@ -4,6 +4,11 @@ All notable changes to Typhon are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely; the
 canonical phase-by-phase status lives in `docs/roadmap.md`.
 
+## 1.0.0-beta.11 — 2026-12-24 — release workflow fix
+
+- The release workflow now uses the full Git tag reference to verify the
+  commit before building and again before publishing.
+
 ## 1.0.0-beta.10 — 2026-12-24 — compiler and release verification
 
 ### Upgrading from beta.9
