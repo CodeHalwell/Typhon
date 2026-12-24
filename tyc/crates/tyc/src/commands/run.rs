@@ -337,8 +337,39 @@ if root != base:
                 namespaces.add(item.name)
     local.discard(owner)
     namespaces.discard(owner)
+    class PackageSource:
+        def __init__(self, loader, alias):
+            self.loader = loader
+            self.alias = alias
+        def __getattr__(self, name):
+            # Discovery tools such as runpy may request get_code directly.
+            return getattr(self.loader, name)
+        def create_module(self, spec):
+            return self.loader.create_module(spec)
+        def exec_module(self, module):
+            # Publish the real, partially initialized module before running
+            # its body. A sibling in a cycle can already read earlier names.
+            module.__loader__ = module.__spec__.loader = self.loader
+            alias = self.alias
+            if getattr(sys.modules.get(alias), "__loader__", None) is aliases:
+                sys.modules[alias] = module
+            try:
+                self.loader.exec_module(module)
+            except BaseException:
+                # The cycle may also have started with a qualified import,
+                # creating a bare alias partway through execution.
+                if sys.modules.get(alias) is module:
+                    del sys.modules[alias]
+                raise
     class PackageAliases:
         def find_spec(self, fullname, path=None, target=None):
+            if target is None and path is not None and fullname.startswith(owner + "."):
+                found = importlib.machinery.PathFinder.find_spec(fullname, path)
+                if (found and isinstance(found.loader, importlib.machinery.SourceFileLoader)
+                        and found.origin and found.origin.startswith(root + os.sep)):
+                    found.loader = PackageSource(found.loader, fullname[len(owner) + 1:])
+                    return found
+                return None
             head = fullname.partition(".")[0]
             if head in local:
                 return importlib.util.spec_from_loader(fullname, self)
@@ -355,7 +386,8 @@ if root != base:
         def exec_module(self, module):
             name = module.__name__
             sys.modules[name] = importlib.import_module(owner + "." + name)
-    sys.meta_path.insert(0, PackageAliases())
+    aliases = PackageAliases()
+    sys.meta_path.insert(0, aliases)
 package = os.path.relpath(os.path.dirname(entry), base).replace(os.sep, ".")
 stem = os.path.splitext(os.path.basename(entry))[0]
 if stem == "__init__":

@@ -3217,6 +3217,67 @@ fn package_local_imports_share_one_runtime_with_python_helpers() {
 }
 
 #[test]
+fn package_aliases_expose_partially_initialized_modules_to_circular_imports() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(root, "from bridge import summary\nprint(summary())\n");
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::write(
+        root.join("src/bridge.py"),
+        r#"import a
+from . import a as qualified
+
+try:
+    import unstable
+except ImportError as error:
+    if str(error) != 'first attempt':
+        raise
+import unstable
+
+def summary():
+    return f'{a.value} {a is qualified} {a.__spec__.name} {unstable.value}'
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/a.py"), "x = 1\nimport b\nvalue = b.value\n").unwrap();
+    std::fs::write(root.join("src/b.py"), "from a import x\nvalue = x + 1\n").unwrap();
+    std::fs::write(root.join("src/retry_state.py"), "attempts = 0\n").unwrap();
+    std::fs::write(
+        root.join("src/unstable.py"),
+        r#"from . import retry_state
+retry_state.attempts += 1
+x = retry_state.attempts
+import unstable_peer
+if x == 1:
+    raise ImportError('first attempt')
+value = x
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/unstable_peer.py"),
+        "from unstable import x\n",
+    )
+    .unwrap();
+    for flags in [&[][..], &["--no-build"][..], &["--temp"][..]] {
+        let output = tyc()
+            .current_dir(root)
+            .env("TYC_NO_SYNC", "1")
+            .env("PYTHONPATH", root.join("build"))
+            .args(["run", "--compile", "--python", &py])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "2 True build.a 2"
+        );
+    }
+}
+
+#[test]
 fn package_namespace_children_share_the_runtime_without_shadowing_installed_packages() {
     let Some(py) = python() else { return };
     let tmp = tempfile::tempdir().unwrap();
