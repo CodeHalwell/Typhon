@@ -541,14 +541,28 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
 
     // An unqualified project import must resolve within the package,
     // even when the caller does not put its directory on PYTHONPATH.
-    let mut local_roots = std::collections::HashSet::new();
+    let mut local_modules = std::collections::HashSet::new();
     if src_root_is_package {
-        local_roots.insert("typhon_runtime".to_owned());
+        local_modules.insert("typhon_runtime".to_owned());
+        for (name, _) in generated_runtime_files(&config) {
+            if let Some(stem) = name.strip_suffix(".py") {
+                local_modules.insert(format!("typhon_runtime.{stem}"));
+            }
+        }
+        // A namespace can also have installed children. Only qualify a
+        // dotted name when the whole path exists in this build.
         for path in sources.iter().map(|(path, _)| path).chain(&py_files) {
-            if let Ok(rel) = path.strip_prefix(&src_dir) {
-                if let Some(first) = rel.with_extension("").iter().next() {
-                    local_roots.insert(first.to_string_lossy().into_owned());
+            let rel = path.strip_prefix(&src_dir).map_err(|e| miette!("{e}"))?;
+            let mut module = String::new();
+            for part in rel.with_extension("").iter() {
+                let Some(part) = part.to_str().filter(|s| !s.contains('.')) else {
+                    break;
+                };
+                if !module.is_empty() {
+                    module.push('.');
                 }
+                module.push_str(part);
+                local_modules.insert(module.clone());
             }
         }
     }
@@ -597,8 +611,10 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             path,
             &src_dir,
             src_root_is_package,
-            &local_roots,
-        );
+            &local_modules,
+            None,
+            false,
+        )?;
         let stub_text = emit_stub(&desugar.module);
 
         let rel = path
@@ -1638,13 +1654,15 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         // `tyc check` accepts. A source root that *is* a package (it has an
         // `__init__.ty`) emits an `__init__.py` and is run as a package, so
         // its relative imports stay.
-        adjust_module_imports(
+        let imports = adjust_module_imports(
             &mut desugar_output.module.body,
             path,
             &src_dir,
             src_root_is_package,
-            &local_roots,
-        );
+            &local_modules,
+            Some(&prep),
+            native_lazy_imports && config.optimise.lazy_imports_all(),
+        )?;
         let target_minor = parse_python_minor(&config.python.target);
         // Pass the preprocessed source so the printer can recover
         // stylistic choices the AST collapses — currently the bracket
@@ -1700,6 +1718,10 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             line_offsets =
                 remap_line_offsets_through_format(&line_offsets, &python_src, &result.output);
             python_src = result.output;
+        }
+        // Splitting a mixed import must not let isort reorder its side effects
+        // or combine a deferred relative import with an eager one.
+        if do_format && !imports.preserve_order {
             // Then sort the import block (compiler-injected imports land
             // ahead of the user's, unsorted) so the artifact passes a
             // `ruff check` with isort enabled. Same re-keying as above.
@@ -1759,11 +1781,8 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         // `lazy from M import …` (PEP 810) went through as a plain
         // from-import; stamp the `lazy ` back on the same way. Older
         // targets never get here with one: `tyc::requires_newer_python`.
-        if native_lazy_imports {
-            let lazy_from = lazy_from_import_keys(&prep);
-            if !lazy_from.is_empty() {
-                python_src = prefix_native_lazy_from_imports(&python_src, &lazy_from);
-            }
+        if native_lazy_imports && !imports.lazy_from.is_empty() {
+            python_src = prefix_native_lazy_from_imports(&python_src, &imports.lazy_from);
         }
 
         let rel = path
@@ -2838,80 +2857,260 @@ fn replace_line(source: &str, line_idx: usize, replacement: &str) -> String {
 /// package.main`, so the generated runtime lives *inside* the package and
 /// must be imported relative to it, including in nested modules.
 fn adjust_module_imports(
-    body: &mut [ruff_python_ast::Stmt],
+    body: &mut Vec<ruff_python_ast::Stmt>,
     path: &Path,
     src: &Path,
     package: bool,
-    local_roots: &std::collections::HashSet<String>,
-) {
-    if package || path.parent() == Some(src) {
-        let level = if package {
-            module_depth_below(path, src).unwrap_or(0) as u32 + 1
-        } else {
-            0
-        };
-        adjust_import_level(body, level, local_roots);
+    local_modules: &std::collections::HashSet<String>,
+    prep: Option<&tyc_syntax::preprocess::PreprocessResult>,
+    global_lazy: bool,
+) -> Result<AdjustedImports> {
+    let mut adjusted = AdjustedImports::default();
+    let mut lazy_starts = Vec::new();
+    if let Some(prep) = prep {
+        let lines: Vec<_> = prep
+            .lazy_imports
+            .iter()
+            .map(|li| li.line_index)
+            .chain(
+                prep.stripped
+                    .iter()
+                    .filter(|s| s.keyword == tyc_syntax::lexer::TyphonKeyword::Lazy)
+                    .map(|s| s.line_index),
+            )
+            .collect();
+        lazy_starts = line_byte_starts(&prep.python_source, &lines);
     }
+    if package {
+        let level = module_depth_below(path, src).unwrap_or(0) as u32 + 1;
+        PackageImports {
+            level,
+            local_modules,
+            prep,
+            lazy_starts: &lazy_starts,
+            global_lazy,
+            preserve_order: &mut adjusted.preserve_order,
+        }
+        .block(body, true)?;
+    } else if path.parent() == Some(src) {
+        flatten_root_relative_imports(body);
+    }
+    // Include eager occurrences too: when two imports have identical text,
+    // only the statement carrying the original lazy source range is deferred.
+    if !lazy_starts.is_empty() {
+        for stmt in body {
+            if let ruff_python_ast::Stmt::ImportFrom(i) = stmt {
+                let lazy = !i.range.is_empty()
+                    && lazy_starts.binary_search(&i.range.start().to_u32()).is_ok();
+                adjusted.lazy_from.push((import_from_key(i), lazy));
+                adjusted.preserve_order |= lazy;
+            }
+        }
+        if !adjusted.lazy_from.iter().any(|(_, lazy)| *lazy) {
+            adjusted.lazy_from.clear();
+        }
+    }
+    Ok(adjusted)
 }
 
 /// Make staged and discovered sibling imports agree in a standalone script.
 pub(super) fn flatten_root_relative_imports(body: &mut [ruff_python_ast::Stmt]) {
-    adjust_import_level(body, 0, &std::collections::HashSet::new());
-}
-
-fn adjust_import_level(
-    body: &mut [ruff_python_ast::Stmt],
-    level: u32,
-    local_roots: &std::collections::HashSet<String>,
-) {
     use ruff_python_ast::visitor::transformer::{walk_stmt, Transformer};
-    use ruff_python_ast::{Stmt, StmtImportFrom};
+    use ruff_python_ast::Stmt;
 
-    struct AdjustImports<'a> {
-        level: u32,
-        local_roots: &'a std::collections::HashSet<String>,
-    }
-    impl Transformer for AdjustImports<'_> {
+    struct Flatten;
+    impl Transformer for Flatten {
         fn visit_stmt(&self, stmt: &mut Stmt) {
             match stmt {
-                // Flatten only the single-dot form with a named sibling.
-                Stmt::ImportFrom(i) if self.level == 0 && i.level == 1 && i.module.is_some() => {
-                    i.level = 0;
-                }
-                Stmt::ImportFrom(i)
-                    if i.level == 0
-                        && i.module.as_ref().is_some_and(|m| {
-                            let name = m.as_str();
-                            self.local_roots
-                                .contains(name.split_once('.').map_or(name, |(root, _)| root))
-                        }) =>
-                {
-                    i.level = self.level
-                }
-                // Keep aliases and local module identity. Loading a Typhon
-                // sibling as a top-level module would break its own relative
-                // imports, including generated runtime helpers.
-                Stmt::Import(i)
-                    if self.level > 0
-                        && i.names
-                            .iter()
-                            .all(|name| self.local_roots.contains(name.name.as_str())) =>
-                {
-                    *stmt = Stmt::ImportFrom(StmtImportFrom {
-                        node_index: Default::default(),
-                        range: i.range,
-                        module: None,
-                        names: std::mem::take(&mut i.names),
-                        level: self.level,
-                        is_lazy: i.is_lazy,
-                    });
-                }
+                Stmt::ImportFrom(i) if i.level == 1 && i.module.is_some() => i.level = 0,
                 _ => walk_stmt(self, stmt),
             }
         }
         fn visit_expr(&self, _: &mut ruff_python_ast::Expr) {}
     }
-    AdjustImports { level, local_roots }.visit_body(body);
+    Flatten.visit_body(body);
+}
+
+#[derive(Default)]
+struct AdjustedImports {
+    lazy_from: Vec<(String, bool)>,
+    preserve_order: bool,
+}
+
+struct PackageImports<'a> {
+    level: u32,
+    local_modules: &'a std::collections::HashSet<String>,
+    // Stubs have no executable import helpers.
+    prep: Option<&'a tyc_syntax::preprocess::PreprocessResult>,
+    lazy_starts: &'a [u32],
+    global_lazy: bool,
+    preserve_order: &'a mut bool,
+}
+
+impl PackageImports<'_> {
+    fn local(&self, module: &str) -> bool {
+        self.local_modules.contains(module)
+    }
+
+    // Ruff's Transformer gets a slice, but one mixed statement may expand
+    // into several independent imports in any suite, including a handler.
+    fn block(&mut self, body: &mut Vec<ruff_python_ast::Stmt>, top: bool) -> Result<()> {
+        use ruff_python_ast::{ExceptHandler, Stmt};
+
+        let mut output = Vec::with_capacity(body.len());
+        for mut stmt in std::mem::take(body) {
+            match &mut stmt {
+                Stmt::ImportFrom(i)
+                    if i.level == 0
+                        && i.module.as_ref().is_some_and(|m| self.local(m.as_str())) =>
+                {
+                    i.level = self.level;
+                }
+                Stmt::Import(i) if i.names.iter().any(|a| self.local(a.name.as_str())) => {
+                    *self.preserve_order |= i.names.len() > 1;
+                    for alias in std::mem::take(&mut i.names) {
+                        self.import(&mut output, i, alias, top)?;
+                    }
+                    continue;
+                }
+                Stmt::FunctionDef(s) => self.block(&mut s.body, false)?,
+                Stmt::ClassDef(s) => self.block(&mut s.body, false)?,
+                // CPython retains module-level lazy eligibility through
+                // control flow, except in protected try/except suites.
+                Stmt::With(s) => self.block(&mut s.body, top)?,
+                Stmt::If(s) => {
+                    self.block(&mut s.body, top)?;
+                    for c in &mut s.elif_else_clauses {
+                        self.block(&mut c.body, top)?;
+                    }
+                }
+                Stmt::For(s) => {
+                    self.block(&mut s.body, top)?;
+                    self.block(&mut s.orelse, top)?;
+                }
+                Stmt::While(s) => {
+                    self.block(&mut s.body, top)?;
+                    self.block(&mut s.orelse, top)?;
+                }
+                Stmt::Try(s) => {
+                    self.block(&mut s.body, false)?;
+                    for ExceptHandler::ExceptHandler(h) in &mut s.handlers {
+                        self.block(&mut h.body, false)?;
+                    }
+                    self.block(&mut s.orelse, false)?;
+                    self.block(&mut s.finalbody, top)?;
+                }
+                Stmt::Match(s) => {
+                    for c in &mut s.cases {
+                        self.block(&mut c.body, top)?;
+                    }
+                }
+                _ => {}
+            }
+            output.push(stmt);
+        }
+        *body = output;
+        Ok(())
+    }
+
+    fn import(
+        &mut self,
+        output: &mut Vec<ruff_python_ast::Stmt>,
+        stmt: &ruff_python_ast::StmtImport,
+        mut alias: ruff_python_ast::Alias,
+        top: bool,
+    ) -> Result<()> {
+        use ruff_python_ast::{Identifier, Stmt, StmtImport, StmtImportFrom};
+
+        let name = alias.name.as_str();
+        if !self.local(name) || (self.prep.is_none() && name.contains('.')) {
+            output.push(Stmt::Import(StmtImport {
+                names: vec![alias],
+                ..stmt.clone()
+            }));
+            return Ok(());
+        }
+        let module = if let Some((parent, leaf)) = name.rsplit_once('.') {
+            *self.preserve_order = true;
+            let lazy = top
+                && self
+                    .lazy_starts
+                    .binary_search(&stmt.range.start().to_u32())
+                    .is_ok();
+            let global = top && self.global_lazy;
+            if alias.asname.is_none() || !(lazy || stmt.is_lazy || global) {
+                return self.dotted(output, stmt, &alias, global);
+            }
+            let module = Identifier::new(parent, alias.name.range);
+            alias.name = Identifier::new(leaf, alias.name.range);
+            Some(module)
+        } else {
+            None
+        };
+        let relative = StmtImportFrom {
+            node_index: Default::default(),
+            range: stmt.range,
+            module,
+            names: vec![alias],
+            level: self.level,
+            is_lazy: stmt.is_lazy,
+        };
+        output.push(Stmt::ImportFrom(relative));
+        Ok(())
+    }
+
+    // Relative import syntax has no unaliased dotted form. CPython's
+    // __import__ loads the leaf and returns the root for an empty fromlist,
+    // or the leaf for a non-empty one. Use the builtins module explicitly so
+    // user functions named globals, locals or __import__ cannot intercept it.
+    fn dotted(
+        &self,
+        output: &mut Vec<ruff_python_ast::Stmt>,
+        stmt: &ruff_python_ast::StmtImport,
+        alias: &ruff_python_ast::Alias,
+        global_lazy: bool,
+    ) -> Result<()> {
+        use ruff_python_ast::Stmt;
+
+        let name = alias.name.as_str();
+        let (binding, fromlist) = match &alias.asname {
+            Some(binding) => (binding.as_str(), "('__name__',)"),
+            None => (name.split_once('.').unwrap().0, "()"),
+        };
+        let mut helper = String::from("__typhon_import_builtins__");
+        while self.prep.is_some_and(|p| p.python_source.contains(&helper)) {
+            helper.push('_');
+        }
+        // Both names come from parsed import identifiers. No statement
+        // text, comments or user expressions are copied into the template.
+        let eager = format!(
+            "{helper}.__import__({name:?}, {helper}.globals(), {helper}.locals(), {fromlist}, {})",
+            self.level
+        );
+        let value = if global_lazy {
+            // For lazy unaliased imports the root stays bound while the
+            // fromlist defers loading its dotted child until first use.
+            let (root, child) = name.split_once('.').unwrap();
+            format!(
+                "{helper}.__lazy_import__({root:?}, {helper}.globals(), {helper}.locals(), ({child:?},), {}) if {helper}.__import__('sys').get_lazy_imports() == 'all' else {eager}", self.level
+            )
+        } else {
+            eager
+        };
+        let code = format!("import builtins as {helper}\n{binding} = {value}\ndel {helper}\n");
+        let parsed = tyc_syntax::parse_module(&code)
+            .map_err(|e| miette!("cannot lower relative import of {name}: {e}"))?;
+        for mut generated in parsed.into_syntax().body {
+            match &mut generated {
+                Stmt::Import(s) => s.range = stmt.range,
+                Stmt::Assign(s) => s.range = stmt.range,
+                Stmt::Delete(s) => s.range = stmt.range,
+                _ => unreachable!(),
+            }
+            output.push(generated);
+        }
+        Ok(())
+    }
 }
 
 /// Walks `__init__.ty`'s top-level `pub` names, then — if that
@@ -3791,23 +3990,6 @@ fn prefix_native_lazy_imports(src: &str, lazy_imports: &[LazyImport]) -> String 
     out
 }
 
-/// The module-level from-imports the preprocessor stripped a `lazy ` off,
-/// each as its [`import_from_key`].
-fn lazy_from_import_keys(prep: &tyc_syntax::preprocess::PreprocessResult) -> Vec<String> {
-    let lines: Vec<&str> = prep.python_source.lines().collect();
-    prep.stripped
-        .iter()
-        .filter(|s| s.keyword == tyc_syntax::lexer::TyphonKeyword::Lazy)
-        .filter_map(|s| {
-            let first = lines.get(s.line_index)?;
-            if !first.starts_with("from ") {
-                return None;
-            }
-            module_level_import_from_key(&lines, s.line_index).map(|(key, _)| key)
-        })
-        .collect()
-}
-
 /// `from M import a, b as c` in one canonical spelling, whatever the
 /// line breaks and parentheses.
 fn import_from_key(f: &tyc_syntax::ast::StmtImportFrom) -> String {
@@ -3854,7 +4036,7 @@ fn module_level_import_from_key(lines: &[&str], start: usize) -> Option<(String,
 /// Prefix `lazy ` on the first module-level from-import matching each of
 /// `keys` (once each), as [`prefix_native_lazy_imports`] does for
 /// `lazy import`. Line count is unchanged, so the `.py.map` stays valid.
-fn prefix_native_lazy_from_imports(src: &str, keys: &[String]) -> String {
+fn prefix_native_lazy_from_imports(src: &str, keys: &[(String, bool)]) -> String {
     let lines: Vec<&str> = src.split_inclusive('\n').collect();
     let bare: Vec<&str> = lines
         .iter()
@@ -3866,9 +4048,11 @@ fn prefix_native_lazy_from_imports(src: &str, keys: &[String]) -> String {
     while i < lines.len() {
         if bare[i].starts_with("from ") && claimed.iter().any(|c| !c) {
             if let Some((key, span)) = module_level_import_from_key(&bare, i) {
-                if let Some(k) = (0..keys.len()).find(|&k| !claimed[k] && keys[k] == key) {
+                if let Some(k) = (0..keys.len()).find(|&k| !claimed[k] && keys[k].0 == key) {
                     claimed[k] = true;
-                    out.push_str("lazy ");
+                    if keys[k].1 {
+                        out.push_str("lazy ");
+                    }
                 }
                 for line in &lines[i..i + span] {
                     out.push_str(line);

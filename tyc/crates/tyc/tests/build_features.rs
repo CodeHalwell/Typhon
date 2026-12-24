@@ -2653,6 +2653,196 @@ fn package_imports_its_own_runtime_including_nested_modules() {
 }
 
 #[test]
+fn package_mixed_imports_keep_local_modules_in_the_emitted_package() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        r#"import helper, os
+
+def report() -> None:
+    import math, helper as local
+    print(local.answer(), math.floor(2.5))
+
+print(helper.answer(), os.path.basename('example'))
+report()
+"#,
+    );
+    let manifest = root.join("typhon.toml");
+    let config = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(manifest, config.replace("format = false", "format = true")).unwrap();
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::write(
+        root.join("src/helper.ty"),
+        "pub def answer() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    let built = tyc()
+        .current_dir(root)
+        .args(["build", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let output = main_py(root);
+    assert!(
+        output.contains("from . import helper\nimport os"),
+        "{output}"
+    );
+    assert!(
+        output.contains("    import math\n    from . import helper as local"),
+        "{output}"
+    );
+    for path in [None, Some(root.join("build"))] {
+        let mut command = Command::new(&py);
+        command.current_dir(root).args(["-m", "build.main"]);
+        if let Some(path) = path {
+            command.env("PYTHONPATH", path);
+        } else {
+            command.env_remove("PYTHONPATH");
+        }
+        let deployed = command.output().unwrap();
+        assert!(deployed.status.success(), "{deployed:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&deployed.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["Ok(value=42) example", "Ok(value=42) 2"]
+        );
+    }
+}
+
+#[test]
+fn package_dotted_imports_keep_root_and_leaf_bindings_in_direct_python() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        r#"def globals() -> str:
+    return 'user globals'
+
+import math, review_ns.helper
+import review_ns.helper as selected
+import review_ns.plugin as plugin
+from .review_ns import helper as qualified
+from review_ns.plugin import label
+print(review_ns.helper is selected is qualified, selected.answer(), math.floor(2.5), globals())
+print(plugin.label, label)
+"#,
+    );
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::create_dir(root.join("src/review_ns")).unwrap();
+    std::fs::write(
+        root.join("src/review_ns/helper.ty"),
+        "pub def answer() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    let installed = root.join("installed");
+    std::fs::create_dir_all(installed.join("review_ns")).unwrap();
+    std::fs::write(
+        installed.join("review_ns/plugin.py"),
+        "label = 'external'\n",
+    )
+    .unwrap();
+    let built = tyc()
+        .current_dir(root)
+        .args(["build", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let deployed = Command::new(py)
+        .current_dir(root)
+        .env("PYTHONPATH", installed)
+        .args(["-m", "build.main"])
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "{deployed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&deployed.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["True Ok(value=42) 2 user globals", "external external"]
+    );
+}
+
+#[test]
+fn package_native_lazy_imports_defer_local_module_execution() {
+    if !Command::new("python3.15")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(
+            std::env::var_os("TYC_REQUIRE_PYTHON315").is_none(),
+            "Python 3.15 required"
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold_target(root, "3.15", "");
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::create_dir(root.join("src/review_ns")).unwrap();
+    std::fs::write(
+        root.join("src/review_ns/helper.ty"),
+        "print('namespace loaded')\npub def answer() -> int:\n    return 42\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/other.ty"),
+        "print('other loaded')\npub def report() -> int:\n    return 7\n",
+    )
+    .unwrap();
+    let manifest = root.join("typhon.toml");
+    let config = std::fs::read_to_string(&manifest).unwrap();
+    let lazy_all = "\n[optimise]\nlazy-imports = \"all\"\n";
+    for (imports, module, optimise) in [
+        (
+            "lazy import selected = review_ns.helper\nlazy from other import report",
+            "selected",
+            "",
+        ),
+        (
+            "import review_ns.helper as selected\nfrom other import report",
+            "selected",
+            lazy_all,
+        ),
+        (
+            "import review_ns.helper\nfrom other import report",
+            "review_ns.helper",
+            lazy_all,
+        ),
+    ] {
+        std::fs::write(&manifest, format!("{config}{optimise}")).unwrap();
+        std::fs::write(
+            root.join("src/main.ty"),
+            format!("{imports}\nprint('ready')\nprint({module}.answer(), report())\n"),
+        )
+        .unwrap();
+        let built = tyc()
+            .current_dir(root)
+            .args(["build", "--no-sync"])
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        let deployed = Command::new("python3.15")
+            .current_dir(root)
+            .env_remove("PYTHONPATH")
+            .args(["-m", "build.main"])
+            .output()
+            .unwrap();
+        assert!(deployed.status.success(), "{deployed:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&deployed.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["ready", "namespace loaded", "other loaded", "42 7"]
+        );
+    }
+}
+
+#[test]
 fn fallback_preserves_entry_and_mixed_siblings() {
     let Some(py) = python() else { return };
     for project in [false, true] {
