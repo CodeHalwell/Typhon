@@ -101,12 +101,16 @@ jobs:
 
       - name: Test optional checking with Astral ty
         run: |
-          python3.15 -m pip install --quiet ty==1.5.0 pytest==9.0.2
-          python3.15 ../scripts/test-ty-integration.py target/debug/tyc
+          ty_env="$RUNNER_TEMP/ty-integration"
+          python3.15 -m venv "$ty_env"
+          "$ty_env/bin/python" -m pip install --quiet ty==1.5.0 pytest==9.0.2
+          VIRTUAL_ENV="$ty_env" PATH="$ty_env/bin:$PATH" \
+            "$ty_env/bin/python" ../scripts/test-ty-integration.py target/debug/tyc
 
       - name: Run the calculator example with pytest
         env:
           TYC_NO_SYNC: "1"
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/ty-integration
         run: |
           compiler="$PWD/target/debug/tyc"
           examples="$PWD/../examples/testing"
@@ -117,7 +121,7 @@ jobs:
           "$compiler" add pytest --dev --no-sync
           "$compiler" check
           "$compiler" build --no-sync
-          python3.15 -m pytest -q build/test_calculator.py
+          "$RUNNER_TEMP/ty-integration/bin/python" -m pytest -q build/test_calculator.py
 
       - name: Verify compile-fail examples and their repairs
         run: |
