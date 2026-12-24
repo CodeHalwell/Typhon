@@ -214,12 +214,11 @@ features expand what `tyc run` accepts rather than narrowing it.
   does.
 - ✅ **`bytes` repr matches CPython.** `b'hi'` (single quotes by
   default), `b"with 'embedded'"` fallback, `\xNN` for non-printable.
-- ✅ **Native shims for `collections.deque`, `heapq`, `contextlib`,
-  `pydantic`.** Graph / queue / heap algorithms, `@contextmanager`
-  identity decorators, and `model` class declarations all run
-  cleanly. `deque` rides on `Value::List` via new `popleft` /
-  `appendleft` / `extendleft` / `rotate` list methods. `pydantic.BaseModel`
-  is a placeholder in `--no-fallback` mode. Default `tyc run` uses CPython for validation.
+- ✅ **Native shims for `collections.deque`, `heapq` and `contextlib`.**
+  The VM supports graph, queue and heap algorithms and the
+  `@contextmanager` decorator. Default `tyc run` uses CPython for Pydantic
+  validation. `--no-fallback` rejects programs that require Pydantic
+  validation before executing their code.
 - ✅ **`@property` / `@classmethod` / `@staticmethod` / `super()`**
   builtins are present as identity-ish stubs so decorated methods no
   longer crash on import.

@@ -194,7 +194,7 @@ The single canonical design doc is **[the long-term plan](docs/long-term-plan.md
 
 `tyc run` now uses compiled Python for Pydantic validation. If your standalone
 script declares a `model` or imports Pydantic, install Pydantic in the Python
-environment you use to run it. See the [upgrade notes](CHANGELOG.md) for
+environment you use to run it. See the [upgrade notes](https://github.com/CodeHalwell/Typhon/blob/main/CHANGELOG.md) for
 details.
 
 Typhon reached its **first feature-complete alpha** in
