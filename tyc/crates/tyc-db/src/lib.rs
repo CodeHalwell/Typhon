@@ -1007,8 +1007,8 @@ fn build_external_shapes(
                 module_shapes.qualified_class_name(&module, member),
             );
         }
-        if let Some(shape) = module_shapes.class_shapes.get(member) {
-            external.class_shapes.insert(b.name.clone(), shape.clone());
+        if let Some(shape) = module_shapes.imported_class(&module, member, shapes_by_module) {
+            external.class_shapes.insert(b.name.clone(), shape);
             if let Some(tps) = module_shapes.class_type_params.get(member) {
                 external
                     .class_type_params

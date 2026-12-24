@@ -6326,6 +6326,19 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// A factory can return a class that was never imported by name.
+    /// Seed only the accessed receiver and its bases, as for a constructor.
+    fn seed_qualified_shape(&mut self, name: &str) {
+        if !name.contains('.') || self.class_shapes.contains_key(name) {
+            return;
+        }
+        let registry = std::sync::Arc::clone(&self.module_registry);
+        let canonical = self.canonical_class_name(name);
+        if let Some(shape) = qualified_shape(&canonical, &registry) {
+            seed_external_class_with_bases(self, name, shape, &registry);
+        }
+    }
+
     /// Resolve a class/interface shape by name, falling back to the
     /// project-wide [`module_registry`] when the name isn't locally seeded.
     ///
@@ -7808,6 +7821,40 @@ impl ModuleShapes {
     /// A consumer can have an unrelated class with the same bare name.
     pub fn imported_function(&self, module: &str, name: &str) -> Option<ArityInfo> {
         let mut sig = self.function_arities.get(name)?.clone();
+        self.qualify_arity(module, &mut sig);
+        Some(sig)
+    }
+
+    /// Resolve a class's field and method annotations where it was written.
+    /// A facade can re-export the class without exporting its field types.
+    pub fn imported_class(
+        &self,
+        module: &str,
+        name: &str,
+        registry: &HashMap<String, ModuleShapes>,
+    ) -> Option<InterfaceShape> {
+        let mut shape = self.class_shapes.get(name)?.clone();
+        let owner = shape.reexported_from.as_deref().unwrap_or(module);
+        let source = registry.get(owner).unwrap_or(self);
+        for base in &mut shape.bases {
+            if source.class_shapes.contains_key(base) {
+                *base = source.qualified_class_name(owner, base);
+            }
+        }
+        for ty in shape.fields.values_mut().chain(&mut shape.mapping_value) {
+            source.qualify_signature_type(owner, ty);
+        }
+        for method in shape.methods.values_mut() {
+            source.qualify_arity(owner, &mut method.arity_info);
+            for ty in &mut method.param_types {
+                source.qualify_signature_type(owner, ty);
+            }
+            source.qualify_signature_type(owner, &mut method.return_type);
+        }
+        Some(shape)
+    }
+
+    fn qualify_arity(&self, module: &str, sig: &mut ArityInfo) {
         for ty in sig
             .param_types
             .iter_mut()
@@ -7818,7 +7865,6 @@ impl ModuleShapes {
         {
             self.qualify_signature_type(module, ty);
         }
-        Some(sig)
     }
 
     fn qualify_signature_type(&self, module: &str, ty: &mut Type) {
@@ -8321,6 +8367,13 @@ pub fn check_module_with(
     )
 }
 
+fn qualified_shape(name: &str, registry: &HashMap<String, ModuleShapes>) -> Option<InterfaceShape> {
+    let (module, class) = name.rsplit_once('.')?;
+    registry
+        .get(module)?
+        .imported_class(module, class, registry)
+}
+
 /// Variant of [`check_module_with`] that consults a pre-resolved
 /// [`ExternalShapes`] snapshot so constructor + method arity checks
 /// fire across module boundaries. The caller (CLI build / check, LSP
@@ -8342,10 +8395,10 @@ pub fn check_module_with(
 fn seed_external_class_with_bases(
     c: &mut Checker,
     name: &str,
-    shape: &InterfaceShape,
+    shape: InterfaceShape,
     by_module: &HashMap<String, ModuleShapes>,
 ) {
-    let mut stack: Vec<(String, InterfaceShape)> = vec![(name.to_owned(), shape.clone())];
+    let mut stack = vec![(name.to_owned(), shape)];
     while let Some((cur_name, cur_shape)) = stack.pop() {
         if c.class_shapes.contains_key(&cur_name) {
             continue;
@@ -8361,9 +8414,13 @@ fn seed_external_class_with_bases(
             if c.class_shapes.contains_key(base) {
                 continue;
             }
-            for module_shapes in by_module.values() {
-                if let Some(base_shape) = module_shapes.class_shapes.get(base) {
-                    stack.push((base.to_string(), base_shape.clone()));
+            if let Some(base_shape) = qualified_shape(base, by_module) {
+                stack.push((base.clone(), base_shape));
+                continue;
+            }
+            for (module, module_shapes) in by_module {
+                if let Some(base_shape) = module_shapes.imported_class(module, base, by_module) {
+                    stack.push((base.clone(), base_shape));
                     break;
                 }
             }
@@ -8476,7 +8533,7 @@ pub fn check_module_with_imports_and_types(
         let by_module = ext.by_module.as_ref();
         c.class_origins.clone_from(&ext.class_origins);
         for (name, shape) in &ext.class_shapes {
-            seed_external_class_with_bases(&mut c, name, shape, by_module);
+            seed_external_class_with_bases(&mut c, name, shape.clone(), by_module);
         }
         for (name, tps) in &ext.class_type_params {
             c.class_type_params
@@ -24607,6 +24664,9 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                 check_nullable_receiver(c, &a.value, &recv);
             }
             let attr_name = a.attr.as_str();
+            if let Type::Class(name) | Type::Generic(name, _) = &recv {
+                c.seed_qualified_shape(name);
+            }
             if let Type::Class(name) = &recv {
                 if c.find_method(name, attr_name).is_none() {
                     if let Some(base) = c.newtypes.get(name).cloned() {
@@ -24729,9 +24789,8 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     // informative than the unqualified form.
                     // FINDINGS — gemini + codex review of v0.2.0.
                     let qualified = format!("{}.{}", mod_name, attr_name);
-                    if let Some(shape) = shapes.class_shapes.get(attr_name) {
-                        let shape = shape.clone();
-                        c.class_shapes.entry(qualified.clone()).or_insert(shape);
+                    if shapes.class_shapes.contains_key(attr_name) {
+                        c.seed_qualified_shape(&qualified);
                         if let Some(tps) = shapes.class_type_params.get(attr_name) {
                             let tps = tps.clone();
                             c.class_type_params.entry(qualified.clone()).or_insert(tps);

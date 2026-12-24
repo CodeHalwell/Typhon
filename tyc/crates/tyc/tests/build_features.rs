@@ -2658,7 +2658,7 @@ fn imported_signature_parameters_keep_the_producers_class_identity() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let source = r#"import producer as provider
-from producer import Row as ProducerRow, consume, make
+from producer import Container, Row as ProducerRow, consume, make, make_holder
 
 class Row:
     text: str
@@ -2671,9 +2671,16 @@ class Grandchild(Child):
 
 let value = make()
 let child = Grandchild(42)
+let local_container = Container(row=value)
+let qualified_container = provider.Container(row=child)
+let subclass_container = provider.Sub(row=value)
+let via_factory = make_holder()
 print(consume(value, value, selected=value, extra=value))
 print(provider.consume(value, value, selected=value, extra=value))
 print(consume(child, child, selected=child, extra=child))
+print(consume(local_container.row, selected=qualified_container.record))
+print(consume(local_container.echo(value), selected=qualified_container.echo(child)))
+print(consume(via_factory.row, selected=subclass_container.row))
 "#;
     scaffold(root, source);
     std::fs::write(
@@ -2681,8 +2688,28 @@ print(consume(child, child, selected=child, extra=child))
         r#"pub class Row:
     value: int
 
+pub class Container:
+    row: Row
+
+pub class Sub(Container):
+    pass
+
+pub class Holder:
+    row: Row
+
+impl Container:
+    def echo(self, row: Row) -> Row:
+        return row
+
+    @property
+    def record(self) -> Row:
+        return self.row
+
 pub def make() -> Row:
     return Row(42)
+
+pub def make_holder() -> Holder:
+    return Holder(row=make())
 
 pub def consume(row: Row, *rows: Row, selected: Row, **extras: Row) -> int:
     return row.value + selected.value
@@ -2705,7 +2732,7 @@ pub def consume(row: Row, *rows: Row, selected: Row, **extras: Row) -> int:
         String::from_utf8_lossy(&deployed.stdout)
             .lines()
             .collect::<Vec<_>>(),
-        ["84", "84", "84"]
+        ["84", "84", "84", "84", "84", "84"]
     );
     for call in [
         "consume(Row('local'), value, selected=value, extra=value)",
@@ -2713,6 +2740,10 @@ pub def consume(row: Row, *rows: Row, selected: Row, **extras: Row) -> int:
         "consume(value, value, selected=Row('local'), extra=value)",
         "consume(value, value, selected=value, extra=Row('local'))",
         "provider.consume(value, value, selected=Row('local'), extra=value)",
+        "Container(row=Row('local'))",
+        "provider.Container(row=Row('local'))",
+        "provider.Sub(row=Row('local'))",
+        "local_container.echo(Row('local'))",
     ] {
         std::fs::write(root.join("src/main.ty"), format!("{source}{call}\n")).unwrap();
         for args in commands {
