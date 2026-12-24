@@ -1,0 +1,6 @@
+# expect: tyc::nullable_use
+# message: possibly-None value
+
+def increment(counts: dict[str, int]) -> int:
+    # fix: return counts.get("hits", 0) + 1
+    return counts.get("hits") + 1

@@ -1,0 +1,7 @@
+# expect: tyc::type_mismatch
+# message: expected `dict[str, object]`, found `list[str]`
+
+import jsonschema
+
+# fix: let validator = jsonschema.Draft202012Validator(schema={"type": "integer"})
+let validator = jsonschema.Draft202012Validator(schema=["integer"])

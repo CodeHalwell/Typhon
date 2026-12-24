@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str`, found `None`
+# dependencies: click
+
+from click import echo
+
+# fix: echo("status")
+let sent: str = echo("status")

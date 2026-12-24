@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `set_window_title`: `title`
+# dependencies: rich
+
+from rich.console import Console
+
+# fix: Console().set_window_title("Summary")
+Console().set_window_title()

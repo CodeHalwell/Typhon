@@ -50,7 +50,7 @@ pub class AccrueInterest:
     rate: float
 
 
-pub type RejectionReason = NoSuchAccount | AccountIsFrozen | AccountAlreadyExists | InsufficientFunds | NegativeAmount | CurrencyMismatch | AccountClosedAlready | AmlRejection
+pub type RejectionReason = NoSuchAccount | AccountIsFrozen | AccountAlreadyExists | SameAccount | InsufficientFunds | NegativeAmount | CurrencyMismatch | AccountClosedAlready | AmlRejection
 
 
 pub class NoSuchAccount:
@@ -63,6 +63,10 @@ pub class AccountIsFrozen:
 
 
 pub class AccountAlreadyExists:
+    account_id: AccountId
+
+
+pub class SameAccount:
     account_id: AccountId
 
 
@@ -102,6 +106,10 @@ pub def reject_account_exists(account_id: AccountId) -> RejectionReason:
     return AccountAlreadyExists(account_id=account_id)
 
 
+pub def reject_same_account(account_id: AccountId) -> RejectionReason:
+    return SameAccount(account_id=account_id)
+
+
 pub def reject_insufficient(account_id: AccountId, available: Money, requested: Money) -> RejectionReason:
     return InsufficientFunds(account_id=account_id, available=available, requested=requested)
 
@@ -130,6 +138,8 @@ pub def rejection_message(r: RejectionReason) -> str:
             return f"account {str(aid)} is frozen ({reason})"
         case AccountAlreadyExists(aid):
             return f"account {str(aid)} already exists"
+        case SameAccount(aid):
+            return f"cannot transfer account {str(aid)} to itself"
         case InsufficientFunds(aid, avail, req):
             return (
                 f"account {str(aid)}: insufficient funds "

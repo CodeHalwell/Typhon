@@ -1,0 +1,10 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `Request`: expected 2, got 3
+# dependencies: httpx
+
+from httpx import Request, Headers
+
+let headers: Headers = Headers({"X-Test": "yes"})
+
+# fix: Request("POST", "https://example.test", headers=headers, json={"id": 2})
+Request("POST", "https://example.test", headers)

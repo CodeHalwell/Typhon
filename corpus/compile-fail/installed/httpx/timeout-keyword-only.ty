@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `httpx.Timeout`: expected 1, got 2
+# dependencies: httpx
+
+import httpx
+
+# fix: httpx.Timeout(timeout=5.0, connect=1.0)
+httpx.Timeout(5.0, 1.0)

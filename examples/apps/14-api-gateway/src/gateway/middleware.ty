@@ -304,12 +304,12 @@ async def _execute_request(core: GatewayCore, request: HttpRequest) -> Result[Ht
 
 
 pub def standard_chain(core: GatewayCore) -> list[Middleware]:
-    # Outermost first. Logging wraps everything; routing has to be early
-    # enough that auth / rate-limit can read `core.matched`.
+    # Routing runs before consumers of the match. On the reverse pass its
+    # cleanup runs after tracing records the route's metrics.
     return [
         make_logging_middleware(core),
-        make_tracing_middleware(core),
         make_routing_middleware(core),
+        make_tracing_middleware(core),
         make_auth_middleware(core),
         make_rate_limit_middleware(core),
     ]

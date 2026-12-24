@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typhon_runtime import Ok, Err, Result
+from typhon_runtime import Ok, Err
 import pytest
 from calculator import DivideByZero, add, average, div, mul, sub
 

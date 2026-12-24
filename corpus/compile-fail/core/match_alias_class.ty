@@ -1,0 +1,11 @@
+# expect: tyc::alias_not_a_class
+# message: `Flag` is a type alias
+
+type Flag = int | str
+
+
+def show(value: object) -> None:
+    match value:
+        # fix: case int() | str():
+        case Flag():
+            print(value)

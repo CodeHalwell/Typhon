@@ -1,0 +1,7 @@
+# expect: tyc::type_mismatch
+# message: expected `an iterable`
+
+def display(total: int) -> None:
+    # fix: for i in range(total):
+    for i in total:
+        print(i)

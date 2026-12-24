@@ -1,0 +1,14 @@
+# HTTP error and application/router configuration with string tags.
+class HTTPException:
+    status_code: int
+    detail: object = None
+
+class APIRouter:
+    prefix: str = ""
+
+class FastAPI:
+    title: str = "FastAPI"
+    debug: bool = False
+
+impl FastAPI:
+    def include_router(self, router: fastapi.APIRouter, *, prefix: str = "", tags: list[str]? = None) -> None: ...

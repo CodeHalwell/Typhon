@@ -1,0 +1,8 @@
+# expect: ty::invalid-assignment
+# message: `int` is not assignable to `str`
+# run: offline
+from math import factorial
+
+# fix: let permutations: int = factorial(5)
+let permutations: str = factorial(5)
+assert int(permutations) == 120

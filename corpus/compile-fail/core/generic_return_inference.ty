@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: expected `str`, found `int`
+
+def identity[T](value: T) -> T:
+    return value
+
+
+# fix: let name: str = identity("Ada")
+let name: str = identity(42)

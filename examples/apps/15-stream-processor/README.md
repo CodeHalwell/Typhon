@@ -50,13 +50,7 @@ A production-shaped real-time stream processing engine with:
 
 ## Running
 
-Build `tyc` first if it isn't on PATH:
-
-```bash
-export PATH=/home/user/Typhon/tyc/target/release:$PATH
-```
-
-Then:
+Run these commands from the repository root with `tyc` on `PATH`.
 
 ```bash
 cd examples/apps/15-stream-processor
@@ -69,3 +63,8 @@ python3.13 build/main.py describe   # prints the topology DAG
 
 Python 3.13+ is required at runtime (PEP 695 `type` aliases). The build/runtime
 chain is otherwise dependency-free — stdlib only.
+
+The demo runs the source, map, price filter, symbol grouping, tumbling window
+and sink as concurrent stages. The reduce and join builders appear in `describe`.
+Run the async demo on CPython with `python3.13 build/main.py demo` or
+`tyc run -- demo`, which selects CPython for the concurrent stages.

@@ -18,15 +18,15 @@ def _require_api_key() -> str:
         raise RuntimeError(
             "ANTHROPIC_API_KEY is not set — refusing to start without a real API key"
         )
-    if len(key) == 0:
+    if not key.strip():
         raise RuntimeError(
             "ANTHROPIC_API_KEY is empty — refusing to start without a real API key"
         )
     return key
 
 
-let store: NoteStore = open_store(DB_PATH)
 let client: Anthropic = Anthropic(api_key=_require_api_key())
+let store: NoteStore = open_store(DB_PATH)
 let agent: Agent = Agent(client=client, store=store)
 
 

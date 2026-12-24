@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `parse`: `timestr`
+# dependencies: python-dateutil
+
+from dateutil.parser import parser
+
+# fix: parser().parse("2026-01-01")
+parser().parse()

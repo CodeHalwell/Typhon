@@ -69,11 +69,11 @@ To debug LSP traffic, set the trace level in your editor. For VS Code, settings:
 
 ```json
 {
-  "typhon.lsp.trace.server": "verbose"
+  "typhon.trace.server": "verbose"
 }
 ```
 
-Output appears in `View → Output → Typhon`. Other editors have similar settings.
+Output appears in `View → Output → Typhon Language Server`. Other editors have similar settings.
 
 ## Underlying transport
 
@@ -89,7 +89,7 @@ The LSP picks up project settings from `typhon.toml` automatically (it walks up 
 
 ## Common issues
 
-- **LSP doesn't start.** Check that `tyc` is on the PATH the *editor process* sees. Set `typhon.lsp.path` to an absolute path if needed.
+- **LSP doesn't start.** Check that `tyc` is on the PATH the *editor process* sees. Set `typhon.server.path` to an absolute path if needed.
 - **Stale diagnostics.** Save the file (or close-and-reopen). If still stale, check the trace logs.
 - **Slow completion.** Completion latency is bounded by the Salsa check time for the active file. Start the server with `--log-level debug` to see its status messages in the editor's output channel.
 

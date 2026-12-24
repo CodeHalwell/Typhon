@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+
+import pandas as pd
+
+let frame = pd.read_csv("report.csv")
+# fix: let preview = frame.head(n=5)
+let preview = frame.head(n="five")

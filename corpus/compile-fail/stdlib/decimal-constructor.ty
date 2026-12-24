@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: constructor `Decimal.__new__`
+from decimal import Decimal
+
+# fix: let amount = Decimal("10")
+let amount = Decimal([10])

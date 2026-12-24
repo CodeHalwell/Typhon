@@ -86,7 +86,9 @@ impl[T] GeneratorSource[T]:
         mut produced: int = 0
         while t < end_t and produced < 32:
             state = _lcg(state)
-            let sym_idx: int = state % len(self.symbols)
+            # The low bits repeat quickly because each tick advances the
+            # generator twice. Use the upper bits to visit every symbol.
+            let sym_idx: int = (state >> 16) % len(self.symbols)
             let symbol: str = self.symbols[sym_idx]
             state = _lcg(state)
             # Price walks in cents around 10000 ± up to ~500

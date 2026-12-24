@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `str`, found `int`
+# dependencies: httpx
+
+from httpx import Request
+
+# fix: Request(method="GET", url="https://example.test")
+Request(3, "https://example.test")

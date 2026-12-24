@@ -1,0 +1,7 @@
+# expect: ty::missing-argument
+# message: required parameter `item`
+import heapq
+
+let heap = [3, 4]
+# fix: heapq.heappush(heap, 5)
+heapq.heappush(heap)

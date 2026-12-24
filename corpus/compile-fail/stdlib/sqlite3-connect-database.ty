@@ -1,0 +1,7 @@
+# expect: ty::invalid-argument-type
+# message: function `connect`
+import sqlite3
+
+# fix: with sqlite3.connect(":memory:") as db:
+with sqlite3.connect(42) as db:
+    db.commit()

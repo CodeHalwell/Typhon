@@ -216,8 +216,10 @@ stress/round-2026-09-01/types/s11_try_fallthrough.ty
 stress/round-2026-09-01/types/s13_iface_field_variance.ty
 stress/round-2026-09-01/types/s17_result_match_partial.ty
 stress/round-2026-09-01/types/s1_append.ty
+stress/round-2026-09-01/types/s1b_extend.ty
 stress/round-2026-09-01/types/s1c_augassign.ty
 stress/round-2026-09-01/types/s1d_update.ty
+stress/round-2026-09-01/types/s1e_setdefault.ty
 stress/round-2026-09-01/types/s1f_setadd.ty
 stress/round-2026-09-01/types/s1g_nested_append.ty
 stress/round-2026-09-01/types/s26_bool_exhaust.ty
@@ -231,6 +233,7 @@ stress/round-2026-09-01/types/s4_dictget_default.ty
 stress/round-2026-09-01/types/s4b_dictget_default.ty
 stress/round-2026-09-01/types/s5_isinstance_tuple.ty
 stress/round-2026-09-01/types/s6_param_union_elem.ty
+stress/round-2026-09-01/types/s7_unpack_arity.ty
 stress/round-2026-09-01/types/s8_for_noiter.ty
 stress/round-2026-09-01/types/s9_default_type.ty
 stress/round-2026-09-01/types/t12_sync_iface_async_impl.ty
@@ -251,7 +254,6 @@ stress/tests/04_result_basic.ty
 stress/tests/07_frozen.ty
 stress/tests/08_sealed_match.ty
 stress/tests/09_generics.ty
-stress/tests/102_match_or_var.ty
 stress/tests/10_interface.ty
 stress/tests/112_complex_decorator.ty
 stress/tests/119_let_in_for.ty

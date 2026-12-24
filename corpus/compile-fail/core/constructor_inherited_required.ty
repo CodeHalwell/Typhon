@@ -1,0 +1,13 @@
+# expect: tyc::missing_argument
+# message: `Message`: `sequence`
+
+class Event:
+    sequence: int
+
+
+class Message(Event):
+    text: str
+
+
+# fix: let event: Message = Message(sequence=1, text="ready")
+let event: Message = Message(text="ready")

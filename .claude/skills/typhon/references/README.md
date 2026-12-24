@@ -37,9 +37,11 @@ authoritative prose for a feature, follow the cross-reference back into the skil
 
 ```bash
 tyc check references/07-error-handling.ty     # type-check only
-tyc run   references/07-error-handling.ty     # execute via the in-process VM
-tyc build references/07-error-handling.ty     # emit build/…py + .py.map sidecars
+tyc run references/07-error-handling.ty       # use the default runner
+tyc run --compile references/07-error-handling.ty  # use CPython
 ```
+
+Run those commands from the installed skill directory. For examples 06 and 12, select an interpreter with Pydantic installed using `tyc run --python /path/to/python references/06-classes-and-models.ty`. For persistent Python output, copy one example to `src/main.ty` in a fresh project and run `tyc build` there.
 
 ## Installing this skill into another project
 

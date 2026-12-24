@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `pad`: `pad_width`
+# dependencies: numpy
+
+from numpy import pad
+
+# fix: pad([1, 2], 1)
+pad([1, 2])

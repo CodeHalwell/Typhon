@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: `defaultdict.__init__`
+from collections import defaultdict
+
+# fix: let counts = defaultdict(int)
+let counts = defaultdict(0)

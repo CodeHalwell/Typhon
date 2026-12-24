@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: constructor `Fraction.__new__`
+from fractions import Fraction
+
+# fix: let half = Fraction(1, 2)
+let half = Fraction(1, "2")

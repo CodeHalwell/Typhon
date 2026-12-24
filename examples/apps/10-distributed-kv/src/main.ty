@@ -43,7 +43,7 @@ def main() -> None:
     print(f"\nleader elected: node {int(leader)}")
     print(cluster.snapshot())
 
-    # Submit a batch of client puts and one delete.
+    # Submit a batch of puts, including an overwrite of k1.
     let puts: list[tuple[int, str, str]] = [
         (1, "k1", "v1"),
         (2, "k2", "v2"),

@@ -1,0 +1,13 @@
+# expect: tyc::missing_field_init
+# message: instance of `Ticket`
+
+class Ticket:
+    number: int
+    title: str
+
+
+def draft() -> Ticket:
+    let ticket: Ticket = Ticket.__new__(Ticket)
+    ticket.number = 1
+    # fix-json: "ticket.title = \"Draft\"\nreturn ticket"
+    return ticket

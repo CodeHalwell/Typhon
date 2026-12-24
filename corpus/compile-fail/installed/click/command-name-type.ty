@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str | None`, found `int`
+# dependencies: click
+
+from click import Command
+
+# fix: Command(name="demo")
+Command(name=12)

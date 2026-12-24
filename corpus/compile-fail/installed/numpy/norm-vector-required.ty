@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `norm`: `x`
+# dependencies: numpy
+
+from numpy.linalg import norm
+
+# fix: norm([3.0, 4.0])
+norm()

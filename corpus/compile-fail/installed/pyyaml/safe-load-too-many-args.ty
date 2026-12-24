@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `safe_load`: expected 1, got 2
+# dependencies: PyYAML
+
+from yaml import safe_load
+
+# fix: safe_load("items: []")
+safe_load("items: []", None)

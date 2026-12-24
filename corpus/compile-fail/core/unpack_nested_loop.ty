@@ -1,0 +1,7 @@
+# expect: tyc::type_mismatch
+# message: tuple of length 2
+
+def display(rows: list[tuple[str, tuple[int, int]]]) -> None:
+    # fix: for name, (x, y) in rows:
+    for name, (x, y, z) in rows:
+        print(name, x, y)

@@ -1,0 +1,8 @@
+# expect: tyc::attribute_not_found
+# message: attribute `rendr` is not defined
+
+import jinja2
+
+let template = jinja2.Template(source="Welcome")
+# fix: let html = template.render()
+let html = template.rendr()

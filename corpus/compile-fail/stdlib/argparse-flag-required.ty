@@ -1,0 +1,7 @@
+# expect: ty::invalid-argument-type
+# message: .add_argument` is incorrect
+from argparse import ArgumentParser
+
+let parser = ArgumentParser()
+# fix: parser.add_argument("--port", required=True)
+parser.add_argument("--port", required="yes")

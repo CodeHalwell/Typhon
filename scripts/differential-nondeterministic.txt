@@ -57,3 +57,10 @@ examples/58-context-managers/context_managers.ty
 # neutered; `tyc run` takes the compiled path for it anyway (the pre-run scan
 # finds `asyncio.as_completed` / `shield` / `wait` unmodelled).
 stress/round-2026-09-01/vm/p8.ty
+
+# The logging demo includes local and UTC timestamps in both of its formats.
+examples/20-logging/logging_setup.ty
+
+# The dashboard shows a random notification count and schedules a background
+# task. Completion order can change between runs.
+examples/24-async-gather-and-go/async_gather_and_go.ty

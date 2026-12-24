@@ -1,0 +1,7 @@
+# expect: tyc::type_mismatch
+# message: expected `jinja2.FileSystemLoader | None`, found `str`
+
+import jinja2
+
+# fix: let templates = jinja2.Environment(loader=jinja2.FileSystemLoader("templates"))
+let templates = jinja2.Environment(loader="templates")

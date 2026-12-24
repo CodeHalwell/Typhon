@@ -1,0 +1,7 @@
+# expect: ty::invalid-assignment
+# message: read-only property `year`
+from datetime import date
+
+let start = date(2025, 3, 1)
+# fix: let postponed = start.replace(year=2026)
+start.year = 2026

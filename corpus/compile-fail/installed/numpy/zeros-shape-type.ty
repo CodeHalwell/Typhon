@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `typing.SupportsIndex
+# dependencies: numpy
+
+import numpy as np
+
+# fix: np.zeros(shape=[2, 3], dtype="i", order="F", device="cpu")
+np.zeros("two")

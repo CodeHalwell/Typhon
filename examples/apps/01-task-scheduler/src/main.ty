@@ -4,7 +4,6 @@ import sys
 import uvicorn
 
 from transport import STATE, app
-from runtime import Worker
 
 
 async def _serve() -> None:
@@ -15,21 +14,9 @@ async def _serve() -> None:
     await server.serve()
 
 
-async def _amain() -> None:
-    for wid in STATE.worker_ids:
-        let w: Worker = Worker(
-            id=wid,
-            scheduler=STATE.scheduler,
-            registry=STATE.registry,
-        )
-        go w.loop()
-    go STATE.scheduler.promote_pending()
-    await _serve()
-
-
 def main() -> None:
     try:
-        asyncio.run(_amain())
+        asyncio.run(_serve())
     except KeyboardInterrupt:
         STATE.scheduler.shutdown.set()
     sys.exit(0)

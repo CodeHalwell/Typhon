@@ -1,0 +1,10 @@
+# expect: tyc::non_exhaustive_match
+# message: missing case(s) False
+
+def describe(value: bool, verbose: bool) -> None:
+    match value:
+        case True:
+            print("enabled")
+        # fix: case False:
+        case False if verbose:
+            print("disabled")

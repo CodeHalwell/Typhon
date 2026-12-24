@@ -1,0 +1,15 @@
+# expect: tyc::missing_argument
+# message: `add`: `amount`
+
+class Counter:
+    total: int = 0
+
+
+impl Counter:
+    def add(self, amount: int) -> None:
+        self.total += amount
+
+
+let counter: Counter = Counter()
+# fix: counter.add(2)
+counter.add()

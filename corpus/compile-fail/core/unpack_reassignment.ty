@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: tuple of length 1
+
+def reset() -> None:
+    mut left: int = 1
+    mut right: int = 2
+    # fix: left, right = (0, 0)
+    left, right = (0,)
+    print(left, right)

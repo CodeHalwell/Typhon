@@ -1,0 +1,15 @@
+# expect: tyc::missing_argument
+# message: `n`
+# run: offline
+
+class Worker:
+    pass
+
+impl Worker:
+    def send(self, n: int) -> int:
+        return n + 1
+
+let worker = Worker()
+let send = worker.send
+# fix: print(send(n=2))
+print(send())

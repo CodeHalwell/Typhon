@@ -1,0 +1,7 @@
+# expect: tyc::type_mismatch
+# message: expected `bytes`, found `str`
+
+from click import style as colorize
+
+# fix: let label: str = colorize("ready", fg="green")
+let label: bytes = colorize("ready", fg="green")

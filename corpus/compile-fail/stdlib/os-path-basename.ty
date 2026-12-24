@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: function `basename`
+import os.path
+
+# fix: let filename = os.path.basename("a/b.txt")
+let filename = os.path.basename(7)

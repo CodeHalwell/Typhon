@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `exec_driver_sql`: `statement`
+
+from sqlalchemy import create_engine
+
+let engine = create_engine("sqlite://")
+let connection = engine.connect()
+# fix: let result = connection.exec_driver_sql("SELECT 1")
+let result = connection.exec_driver_sql()

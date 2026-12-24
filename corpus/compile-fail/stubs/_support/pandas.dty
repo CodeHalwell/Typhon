@@ -1,0 +1,9 @@
+# CSV reads use a local path and always yield a frame.
+class DataFrame:
+    empty: bool = False
+
+impl DataFrame:
+    def head(self, n: int = 5) -> pandas.DataFrame: ...
+    def to_csv(self, path_or_buf: str, *, index: bool = True) -> None: ...
+
+def read_csv(filepath_or_buffer: str, *, sep: str = ",", nrows: int? = None) -> pandas.DataFrame: ...

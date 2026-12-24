@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+# message: found `int | None`
+
+def lookup(entries: dict[str, int], name: str) -> int:
+    # fix: return entries.get(name, 0)
+    return entries.get(name)

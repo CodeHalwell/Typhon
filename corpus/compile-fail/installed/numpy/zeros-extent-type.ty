@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `typing.SupportsIndex
+# dependencies: numpy
+
+from numpy import zeros
+
+# fix: zeros(range(2))
+zeros((2, 3.5))

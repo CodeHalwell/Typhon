@@ -1,0 +1,5 @@
+# expect: tyc::type_mismatch
+# message: expected `list[int]`
+
+# fix: let counts: list[int] = [1, 2]
+let counts: list[int] = [1, "2"]

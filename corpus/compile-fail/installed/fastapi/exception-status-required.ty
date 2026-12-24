@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `HTTPException`: `status_code`
+# dependencies: fastapi
+
+from fastapi import HTTPException
+
+# fix: HTTPException(400)
+HTTPException()

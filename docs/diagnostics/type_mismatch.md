@@ -38,6 +38,17 @@ def main() -> None:
 ```
 
 
+## Unpacking a fixed-length tuple
+
+A tuple with a known length must supply one value per plain target.
+
+```ty
+let (key, value) = ("size", 1, True)  # error: expected 2 values to unpack
+```
+
+Use three targets to retain all three values, or capture the remainder with
+`let (key, value, *rest) = ("size", 1, True)`.
+
 ## `await` on a value that is not awaitable
 
 `await` needs a coroutine, a task, a future, or an object with `__await__`.

@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str | None`, found `int`
+# dependencies: SQLAlchemy
+
+from sqlalchemy import bindparam
+
+# fix: bindparam("item")
+bindparam(12)

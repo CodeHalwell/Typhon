@@ -77,6 +77,7 @@ fn catalog_codes() -> &'static [&'static str] {
         "cyclic_type_alias",
         "deprecated",
         "div_by_zero_literal",
+        "duplicate_argument",
         "duplicate_class",
         "duplicate_method",
         "empty_collection_no_annotation",
@@ -198,6 +199,9 @@ fn catalog_entry(short_code: &str) -> Option<&'static str> {
         "cyclic_type_alias" => include_str!("../../../../../docs/diagnostics/cyclic_type_alias.md"),
         "div_by_zero_literal" => {
             include_str!("../../../../../docs/diagnostics/div_by_zero_literal.md")
+        }
+        "duplicate_argument" => {
+            include_str!("../../../../../docs/diagnostics/duplicate_argument.md")
         }
         "duplicate_class" => include_str!("../../../../../docs/diagnostics/duplicate_class.md"),
         "duplicate_method" => include_str!("../../../../../docs/diagnostics/duplicate_method.md"),

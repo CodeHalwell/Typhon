@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `url`
+from urllib.parse import urljoin
+
+# fix: let url = urljoin("https://example.org/", "docs")
+let url = urljoin("https://example.org/")

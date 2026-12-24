@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `bool`, found `str`
+# dependencies: rich
+
+from rich.panel import Panel
+
+# fix: Panel("hello", expand=True)
+Panel("hello", expand="yes")

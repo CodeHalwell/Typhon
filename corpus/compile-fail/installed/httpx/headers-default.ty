@@ -1,0 +1,14 @@
+# expect: tyc::type_mismatch
+# message: found `str | None`
+# dependencies: httpx
+# run: offline
+
+from httpx import Headers as HttpHeaders
+
+let headers = HttpHeaders({"name": "Ada"})
+let missing: str? = headers.get("missing", default=None)
+let size: str | int = headers.get(key="size", default=0)
+let name: str = headers.get("name", "anonymous")
+# fix: let trace_id: str = headers.get("x-trace", default="local")
+let trace_id: str = headers.get("x-trace")
+assert missing is None and size == 0 and name == "Ada" and trace_id == "local"

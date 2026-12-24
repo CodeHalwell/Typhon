@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'shapes' to `zeros`
+# dependencies: numpy
+
+from numpy import zeros
+
+# fix: zeros(shape=3)
+zeros(3, shapes=1)

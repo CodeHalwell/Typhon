@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+# message: at least 2 values to unpack
+
+# fix: let first, *middle, last = (1, 2)
+let first, *middle, last = (1,)
+print(first, middle, last)

@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Version`: `version`
+# dependencies: packaging
+
+from packaging.version import Version
+
+# fix: Version("1.2.3")
+Version()

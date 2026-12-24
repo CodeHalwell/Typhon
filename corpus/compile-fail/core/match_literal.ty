@@ -1,0 +1,13 @@
+# expect: tyc::non_exhaustive_match
+# message: missing case(s) "restart"
+
+type Action = "start" | "stop" | "restart"
+
+
+def run(action: Action) -> None:
+    match action:
+        case "start":
+            print("start")
+        # fix: case "stop" | "restart":
+        case "stop":
+            print(action)

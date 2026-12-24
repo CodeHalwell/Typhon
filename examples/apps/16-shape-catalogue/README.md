@@ -30,7 +30,7 @@ cross-module shapes that single-file examples cannot — the ones the
 
 ```bash
 tyc check src
-tyc build --no-sync && python3 build/main.py
+tyc build --no-sync && python3.13 build/main.py
 tyc run              # the VM must print exactly the same lines
 ```
 

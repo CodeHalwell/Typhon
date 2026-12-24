@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+# message: expected `list[list[int]]`
+
+def grid() -> list[list[int]]:
+    # fix: return [[1]]
+    return [["1"]]

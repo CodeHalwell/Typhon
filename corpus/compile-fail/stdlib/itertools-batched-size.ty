@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: constructor `batched.__new__`
+from itertools import batched
+
+# fix: let pairs = batched([1, 2, 3], 2)
+let pairs = batched([1, 2, 3], "2")

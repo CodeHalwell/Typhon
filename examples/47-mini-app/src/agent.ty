@@ -58,13 +58,20 @@ class Agent:
 impl Agent:
     def dispatch(self, name: str, args: dict[str, object]) -> tuple[str, bool]:
         if name == "save_note":
-            match self.store.save(str(args["title"]), str(args["body"])):
+            let title = args.get("title")
+            let body = args.get("body")
+            if not isinstance(title, str) or not isinstance(body, str):
+                return (json.dumps({"error": "title and body must be strings"}), False)
+            match self.store.save(title, body):
                 case Ok(note):
                     return (json.dumps({"saved_id": note.id}), True)
                 case Err(e):
                     return (json.dumps({"error": e.reason}), False)
         if name == "search_notes":
-            let hits = self.store.search(str(args["query"]))
+            let query = args.get("query")
+            if not isinstance(query, str):
+                return (json.dumps({"error": "query must be a string"}), False)
+            let hits = self.store.search(query)
             return (
                 json.dumps({
                     "hits": [

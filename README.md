@@ -58,6 +58,9 @@ def main() -> None:
             print(f"missing: {path}")
         case Err(Timeout(after_ms)):
             print(f"timed out after {after_ms}ms")
+
+if __name__ == "__main__":
+    main()
 ```
 
 Add a third variant to `LoadError` and every `match` that lists its variants turns red
@@ -88,11 +91,17 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalw
 iwr -useb https://raw.githubusercontent.com/codehalwell/typhon/main/install.ps1 | iex
 ```
 
-The installers detect your platform, resolve the latest release, verify the SHA-256 checksum (and, when the GitHub CLI is installed, the archive's [build provenance](docs/install.md#verifying-a-download)), and drop `tyc` into a per-user directory (`$HOME/.local/bin` on macOS/Linux; `%LOCALAPPDATA%\Programs\Typhon` on Windows). On macOS the Gatekeeper quarantine attribute is cleared automatically; on Windows the install directory is added to your `PATH`.
+The installers detect your platform, select a release, verify the SHA-256 checksum (and, when the GitHub CLI is installed, the archive's [build provenance](docs/install.md#verifying-a-download)), and check the executable’s version before installing `tyc` into a per-user directory (`$HOME/.local/bin` on macOS/Linux; `%LOCALAPPDATA%\Programs\Typhon` on Windows). On macOS the Gatekeeper quarantine attribute is cleared automatically; on Windows the install directory is added to your `PATH`.
+
+On macOS and Linux, automatic release selection requires `jq` or Python 3. You can [pin a version](docs/install.md#pinning-a-version) without either tool.
 
 `tyc` runs anywhere a modern Rust toolchain produces a binary; the emitted Python **requires CPython 3.13 or newer** at runtime. Prefer to build from source? See [Get started](#get-started) below. Longer-form install guide (custom dir, pinned version, uninstall, troubleshooting): [docs/install.md](docs/install.md).
 
 ## Get started
+
+**Using beta.8?** Keep `build/` separate from `src/`. Using `--out src` can overwrite handwritten Python. If you replace the last `.ty` file with Python, use a fresh build directory. Run from the project root, use `tyc run --compile` for Pydantic validation, and avoid nested format specifications until you upgrade.
+
+New projects target CPython 3.15. Use a matching `python` for the final command. To support CPython 3.13 or 3.14, set `target` in the `[python]` section of `typhon.toml` before you build.
 
 ```bash
 tyc init myapp        # scaffold typhon.toml + src/main.ty + tests/
@@ -126,7 +135,7 @@ handful of rules diverge on purpose. Pick the path that fits how you like to lea
 |---|---|---|
 | 🚀 **[Zero to Hero](docs/zero-to-hero/README.md)** | A fast, end-to-end tour — 10 short lessons from install to a capstone program | [Lesson 1 →](docs/zero-to-hero/lesson-01-getting-started.md) |
 | 📚 **[Programming guides](docs/guides/README.md)** | Going deep, one feature at a time, with the emitted Python shown side-by-side | [Guide 1 →](docs/guides/01-hello-world.md) |
-| 🧪 **[Examples](examples/README.md)** | Learning by reading real code — 32 focused exercises + 15 production-shaped apps | [Browse →](examples/README.md) |
+| 🧪 **[Examples](examples/README.md)** | 32 focused examples and 16 multi-file apps | [Browse →](examples/README.md) |
 | ⚡ **[Cheat sheet](docs/cheatsheet.md)** | A 30-second syntax refresher (also `tyc cheatsheet`) | [Open →](docs/cheatsheet.md) |
 
 **New here? Read [The eight rules every Typhon program follows](docs/language.md#the-eight-rules-every-typhon-program-follows).**
@@ -148,7 +157,7 @@ One binary is the whole workflow. The commands you'll reach for daily:
 |---------|---------|
 | `tyc check` | Parse + type-check only, no emission — the recommended CI gate |
 | `tyc build` | Full pipeline → `build/*.py` + source maps. `--check` dry-runs it; `-O` turns on the optimisation profile |
-| `tyc run` | Execute in the in-process tree-walking VM (no `.py`, no CPython spawn). `--compile` falls back to build-then-exec |
+| `tyc run` | Use the in-process VM for supported programs. `--compile` selects CPython explicitly. See [automatic fallback](docs/cli.md#tyc-run) |
 | `tyc fmt` | Normalise `.ty` whitespace, then wrap `ruff format` when on `PATH` |
 | `tyc init` | Scaffold a new project (`typhon.toml`, `src/`, `tests/`) with a worked example |
 | `tyc lsp` | Run as a Language Server on stdio (diagnostics, hover, go-to-def, completions) |
@@ -211,7 +220,7 @@ safer handling of untrusted projects, a credential gate on `comptime env()`,
 limits that stop hostile input crashing the checker, and a hardened
 installer and release pipeline.
 
-- ✅ **The production path is stable.** `tyc build` → CPython 3.13+ carries no runtime dependency on the toolchain; the full `examples/` + `examples/apps/` corpus builds to runnable Python and checks clean.
+- **Deployment.** Run the output of `tyc build` on your target CPython with your application dependencies installed. Test the built program with the arguments, data and environment you plan to use in production.
 - ✅ **The language is additive on *correct* programs** across the whole v0.3.0 → v1.0.0-alpha line — every program that type-checked *and ran correctly* continues to behave identically. (A few deliberate diagnostics reject only code that already crashed at runtime.) The deliberate exceptions in v1.0.0-beta.1, chiefly `[strictness] nullable-use` now defaulting to `"error"`, are listed in the compatibility policy.
 - ✅ **The surface is frozen for the beta line.** From `v1.0.0-beta.1` the forms listed in the **[compatibility policy](docs/compatibility.md)** keep their syntax and meaning in every beta release, and the policy says how a deprecation or breaking change is made.
 - ⏳ **Still deferred:** embedded in-process `ty` (the subprocess `[checker] external = "ty"` path ships), typeshed-backed checking for pure-extension libraries, and the function-level HKT tail.
@@ -232,10 +241,10 @@ src = "src"
 out = "build"
 
 [python]
-target = "3.13"          # required: 3.13+ only
+target = "3.15"          # new projects target 3.15. Omitting target means 3.13.
 
 [strictness]
-unused-import = "error"
+unused-import = "warn"
 exhaustive-match = "error"
 ```
 
@@ -273,7 +282,10 @@ Typhon is released under the [MIT License](LICENSE).
 
 It vendors a fork of [Ruff](https://github.com/astral-sh/ruff) under `tyc/vendor/`,
 redistributed under Ruff's own MIT license (© 2022 Charlie Marsh) — see
-[`tyc/vendor/LICENSE`](tyc/vendor/LICENSE). The release archives ship both notices.
+[`tyc/vendor/LICENSE`](tyc/vendor/LICENSE). The [valid-programs corpus](corpus/valid/README.md)
+adapts CPython modules under their [upstream license](corpus/valid/LICENSE-CPython.txt).
+Archives built by the current release workflow include `LICENSE-ruff`,
+`THIRD-PARTY-NOTICES.txt` and `COPYRIGHT-library.html` alongside `LICENSE`.
 
 ## Security
 

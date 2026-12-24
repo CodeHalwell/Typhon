@@ -3,7 +3,7 @@ name: Auto-tag on main
 # On every push to `main` (which is what a PR merge produces), look at
 # the workspace version in `tyc/Cargo.toml`. If there is no matching
 # `v<version>` tag yet, create one at this commit and trigger the
-# Release workflow so the macOS binaries + GitHub Release get
+# Release workflow so the five native binaries and GitHub Release get
 # published automatically.
 #
 # Why this isn't just `git push origin <tag>`:
@@ -44,6 +44,7 @@ jobs:
     # otherwise reach this privileged job (contents+actions write) and check
     # out the fork's commit. The head-repository guard closes that.
     if: >-
+      github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     steps:
@@ -58,13 +59,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Take the first `version = "X.Y.Z"` line in workspace.package.
-          # tyc/Cargo.toml is small and the workspace.package block is
-          # the only one that uses the literal `version = "…"` shape
-          # (every crate uses `version.workspace = true`).
-          version="$(grep -m1 -E '^version = "' tyc/Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')"
-          if [ -z "$version" ]; then
-            echo "::error::could not read workspace version from tyc/Cargo.toml"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("tyc/Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "::error::invalid release version in tyc/Cargo.toml"
             exit 1
           fi
           tag="v${version}"
@@ -76,7 +73,7 @@ jobs:
         id: check
         shell: bash
         # `TAG` is passed through the environment, never interpolated into the
-        # script body with `${{ }}`: the value is derived from a `grep` over
+        # script body with `${{ }}`: the value is derived from
         # `tyc/Cargo.toml`, so treating it as data (not code) keeps a crafted
         # version string from running as a shell command substitution.
         env:
@@ -115,12 +112,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # `release.yml`'s `workflow_dispatch` accepts a `tag` input
-          # and (optionally) a `ref`. Now that the tag exists, leave
-          # `ref` empty so the release workflow checks out the tag
-          # itself — guaranteeing the build matches the commit that
-          # the tag points at.
-          gh workflow run release.yml \
-            --ref main \
-            -f tag="${TAG}"
+          # Dispatch on the tag itself. The event SHA is part of the signed
+          # provenance and must be the commit we just tested, even if main moved.
+          gh workflow run release.yml --ref "${TAG}"
           echo "Dispatched Release workflow for ${TAG}"

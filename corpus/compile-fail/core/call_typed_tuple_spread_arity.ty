@@ -1,0 +1,10 @@
+# expect: tyc::missing_argument
+# message: `right`
+# run: offline
+
+def add(left: int, right: int) -> int:
+    return left + right
+
+# fix: let args: tuple[int, int] = (1, 2)
+let args: tuple[int] = (1,)
+print(add(*args))

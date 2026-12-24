@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: expected `iterable`, found `int`
+# run: offline
+
+def add(number: int) -> int:
+    return number + 1
+
+# fix: print(add(*(1,)))
+print(add(*1))

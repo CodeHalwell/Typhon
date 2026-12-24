@@ -1,0 +1,6 @@
+# expect: ty::invalid-assignment
+# message: `float` is not assignable to `str`
+from statistics import harmonic_mean
+
+# fix: let average: float = harmonic_mean([2.0, 3.0])
+let average: str = harmonic_mean([2.0, 3.0])

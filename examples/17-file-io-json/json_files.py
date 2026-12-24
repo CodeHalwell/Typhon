@@ -1,8 +1,12 @@
 from __future__ import annotations
-from pydantic import BaseModel, ConfigDict
-from typhon_runtime import Ok, Err, Result
+
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pydantic import BaseModel, ConfigDict
+from typhon_runtime import Err, Ok, Result
+from typhon_runtime.cast import checked_cast as __typhon_checked_cast__
 
 
 class Address(BaseModel):
@@ -21,24 +25,28 @@ class Person(BaseModel):
     tags: list[str] = []
 
 
-def write_json(path: Path, data: dict[str, object]) -> Result[None, str]:
+def write_json(path: Path, data: list[dict[str, object]]) -> Result[None, str]:
     try:
         path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return Ok(None)
-    except OSError as e:
+    except (OSError, TypeError, ValueError) as e:
         return Err(f"write failed: {e}")
 
 
 def load_people(path: Path) -> Result[list[Person], str]:
     try:
         raw: str = path.read_text(encoding="utf-8")
-        parsed: list[dict[str, object]] = json.loads(raw)
+        parsed: list[dict[str, object]] = __typhon_checked_cast__(
+            json.loads(raw), list[dict[str, object]]
+        )
         return Ok([Person.model_validate(p) for p in parsed])
     except FileNotFoundError:
         return Err(f"missing: {path}")
     except json.JSONDecodeError as e:
         return Err(f"invalid json: {e}")
-    except Exception as e:
+    except OSError as e:
+        return Err(f"read failed: {e}")
+    except (TypeError, ValueError) as e:
         return Err(f"validation error: {e}")
 
 
@@ -57,7 +65,6 @@ def by_country(people: list[Person]) -> dict[str, list[str]]:
 
 
 def main() -> None:
-    path: Path = Path("typhon-people.json")
     sample: list[dict[str, object]] = [
         {
             "name": "Ada Lovelace",
@@ -75,17 +82,22 @@ def main() -> None:
         },
         {"name": "Kid Genius", "age": 12, "email": "kid@example.com", "address": None},
     ]
-    write_json(path, {"people": sample})
-    payload: Path = Path("typhon-people-array.json")
-    payload.write_text(json.dumps(sample), encoding="utf-8")
-    match load_people(payload):
+    with TemporaryDirectory() as directory:
+        path: Path = Path(directory) / "people.json"
+        match write_json(path, sample):
+            case Err(msg):
+                raise RuntimeError(msg)
+            case Ok(_):
+                pass
+        loaded: Result[list[Person], str] = load_people(path)
+    match loaded:
         case Ok(people):
             print(f"loaded {len(people)} people")
             for adult in adults(people):
                 print(f"  adult: {adult.name} ({adult.age})")
             print(by_country(people))
         case Err(msg):
-            print(f"error: {msg}")
+            raise RuntimeError(msg)
 
 
 if __name__ == "__main__":

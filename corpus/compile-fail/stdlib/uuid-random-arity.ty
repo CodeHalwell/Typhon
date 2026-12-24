@@ -1,0 +1,6 @@
+# expect: ty::too-many-positional-arguments
+# message: function `uuid4`
+from uuid import uuid4
+
+# fix: let identifier = uuid4()
+let identifier = uuid4("seed")

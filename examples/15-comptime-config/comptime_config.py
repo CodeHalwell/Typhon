@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import dataclasses
 
 APP_NAME: str = "research-assistant"
@@ -34,11 +35,11 @@ def build_config() -> Config:
 def main() -> None:
     cfg: Config = build_config()
     print(f"{cfg.app_name} on port {cfg.port}")
-    print(f"  log level:      {cfg.log_level}")
-    print(f"  production:     {cfg.is_prod}")
-    print(f"  auth feature:   {cfg.auth_enabled}")
-    print(f"  billing feature:{cfg.billing_enabled}")
-    print(f"  langs:          {SUPPORTED_LANGS}")
+    print(f"  log level:       {cfg.log_level}")
+    print(f"  production:      {cfg.is_prod}")
+    print(f"  auth feature:    {cfg.auth_enabled}")
+    print(f"  billing feature: {cfg.billing_enabled}")
+    print(f"  langs:           {SUPPORTED_LANGS}")
 
 
 if __name__ == "__main__":

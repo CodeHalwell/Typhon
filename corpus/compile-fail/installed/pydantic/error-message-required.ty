@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `PydanticUserError`: `message`
+# dependencies: pydantic
+
+from pydantic.errors import PydanticUserError
+
+# fix: PydanticUserError("Type is incomplete", code="type-not-fully-defined")
+PydanticUserError(code="type-not-fully-defined")

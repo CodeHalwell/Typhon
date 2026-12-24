@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: function `quote`
+from urllib.parse import quote
+
+# fix: let escaped = quote("a b", safe="/")
+let escaped = quote("a b", safe=3)

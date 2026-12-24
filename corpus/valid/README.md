@@ -10,21 +10,20 @@ CI job, which fails if any unit here stops checking clean or changes behaviour
 
 ## Provenance
 
-Seeded from CPython 3.13's standard library (PSF-2.0, same licence family as
-the corpus sources). Each file keeps its upstream docstrings and comments;
+Adapted from CPython 3.13's standard library. See the [upstream license](LICENSE-CPython.txt). Each file keeps its upstream docstrings and comments;
 only the minimum edits needed for `tyc check` were made, and every semantic
 deviation from upstream is listed below. Line counts are for the `.ty` files
-including the 4-line provenance header.
+including each provenance header.
 
 | unit | upstream | lines | hand-fix summary |
 | --- | --- | --- | --- |
-| `bisect.ty` | `Lib/bisect.py` | 151 | `[T]` generics, `hi: int?`, `key: Callable[[T], T]?`, `mut` loop cursors, `hi_resolved` rename |
-| `colorsys.ty` | `Lib/colorsys.py` | 171 | float annotations, pre-declared `mut` tuple unpacks, `hue_wrapped`, `margin: str?` + `guard`, `_is_nonspace` helper (a `lambda` with a default is not expressible) |
-| `copy.ty` | `Lib/copy.py` | 310 | `dict[type, object]` dispatch tables (temp `d` inlined), `object()` unique-sentinel default for `_nil`, `memo_table` None-narrowing, `seq`/`args_gen`/`copied`/`key2` renames, `as!` only where noted below |
-| `fnmatch.ty` | `Lib/fnmatch.py` | 194 | `str \| bytes` entry preserved with an `object` return for the bound `.match`, `empty_collection` annotations, `fixed_str`/`joined` renames, `as! str` after `is not STAR` guards (the guard cannot narrow `object`) |
-| `heapq.ty` | `Lib/heapq.py` | 635 | `[T]` generics over `list[T]` (bare-`T` `<` comparisons check), `cur` loop temporaries, `heappushpop` swap via early `return smallest`, `merge` as `-> Iterator[object]` with hoisted `object`-typed dispatch slots, `nsmallest`/`nlargest` with hoisted `mut it` and per-path `pairs`/`triples`/`top`/`top2` names |
-| `string.ty` | `Lib/string.py` | 329 | valueless `pattern: _re.Pattern[str]` class declaration (non-default first), `__init_subclass__` early-return restructure (a custom *string* `pattern` still compiles with `cls.flags`, as upstream), `auto_arg_index: int \| bool` via `auto_index`, fixed-arity `tuple[str, int \| bool]` plumbing, `field_str`/`expanded`/`auto_next` renames |
-| `textwrap.ty` | `Lib/textwrap.py` | 502 | annotated class-level patterns (`re.Pattern[str]`, `dict[int, str]`), `_split_chunks -> list[str]` (a migrate transcription slip, not upstream), `dedent` via `guard` + `cleaned`, `_is_nonspace` helper |
+| `bisect.ty` | `Lib/bisect.py` | 155 | `[T]` generics, `hi: int?`, `key: Callable[[T], T]?`, `mut` loop cursors, `hi_resolved` rename |
+| `colorsys.ty` | `Lib/colorsys.py` | 175 | float annotations, pre-declared `mut` tuple unpacks, `hue_wrapped`, `margin: str?` + `guard`, `_is_nonspace` helper (a `lambda` with a default is not expressible) |
+| `copy.ty` | `Lib/copy.py` | 314 | `dict[type, object]` dispatch tables (temp `d` inlined), `object()` unique-sentinel default for `_nil`, `memo_table` None-narrowing, `seq`/`args_gen`/`copied`/`key2` renames, `as!` only where noted below |
+| `fnmatch.ty` | `Lib/fnmatch.py` | 198 | `str \| bytes` entry preserved with an `object` return for the bound `.match`, `empty_collection` annotations, `fixed_str`/`joined` renames, `as! str` after `is not STAR` guards (the guard cannot narrow `object`) |
+| `heapq.ty` | `Lib/heapq.py` | 639 | `[T]` generics over `list[T]` (bare-`T` `<` comparisons check), `cur` loop temporaries, `heappushpop` swap via early `return smallest`, `merge` as `-> Iterator[object]` with hoisted `object`-typed dispatch slots, `nsmallest`/`nlargest` with hoisted `mut it` and per-path `pairs`/`triples`/`top`/`top2` names |
+| `string.ty` | `Lib/string.py` | 333 | valueless `pattern: _re.Pattern[str]` class declaration (non-default first), implicit class-method binding and early return for `__init_subclass__` (a custom *string* `pattern` still compiles with `cls.flags`, as upstream), `auto_arg_index: int \| bool` via `auto_index`, fixed-arity `tuple[str, int \| bool]` plumbing, `field_str`/`expanded`/`auto_next` renames |
+| `textwrap.ty` | `Lib/textwrap.py` | 506 | annotated class-level patterns (`re.Pattern[str]`, `dict[int, str]`), `_split_chunks -> list[str]` (a migrate transcription slip, not upstream), `dedent` via `guard` + `cleaned`, `_is_nonspace` helper |
 
 Total: ~2,300 lines. The corpus is a seed, not a ceiling — add more migrated
 libraries over time (see below).
@@ -54,7 +53,7 @@ libraries over time (see below).
 
 All seven programs exit successfully with matching output under `tyc run`
 and compiled Python. The valid-corpus check rejects matching failures and
-incomparable runs. Output agreement can include automatic fallback to Python,
+incomparable runs. Agreement can include automatic fallback to Python,
 as in `string.ty` and `textwrap.ty`, which import `re`.
 
 The CLI pipeline test `implicit_class_methods_bind_the_class_once` also
@@ -83,6 +82,5 @@ tyc check corpus/valid/
 scripts/vm-differential.sh --scope valid --baseline scripts/valid-corpus-baseline.txt
 ```
 
-New divergences go through the same triage as the main differential baseline:
-a divergence is a VM/emitter bug, a unit bug, or an environment fact
-(`vacuous`) — never silently baselined.
+Investigate any failure before changing the baseline. Reproduce the unit on
+its own and distinguish a compiler defect from a fixture or environment issue.

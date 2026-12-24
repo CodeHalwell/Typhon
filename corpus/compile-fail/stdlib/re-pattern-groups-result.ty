@@ -1,0 +1,6 @@
+# expect: ty::invalid-assignment
+# message: `int` is not assignable to `str`
+import re
+
+# fix: let count: int = re.compile("(.*)").groups
+let count: str = re.compile("(.*)").groups

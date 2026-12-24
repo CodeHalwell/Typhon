@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `wait_fixed`: `wait`
+# dependencies: tenacity
+
+from tenacity import wait_fixed
+
+# fix: wait_fixed(0.1)
+wait_fixed()

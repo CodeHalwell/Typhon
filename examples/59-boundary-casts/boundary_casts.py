@@ -1,13 +1,17 @@
 from __future__ import annotations
-from typhon_runtime import try_result
-from typhon_runtime import Ok, Err, Result
-from typhon_runtime.cast import checked_cast as __typhon_checked_cast__
-from typhon_runtime import Err as __typhon_Err__
+
 import json
+
+from typhon_runtime import Err, Ok, Result, try_result
+from typhon_runtime import Err as __typhon_Err__
+from typhon_runtime.cast import checked_cast as __typhon_checked_cast__
 
 
 def parse_json(text: str) -> Result[dict[str, object], str]:
-    return try_result(lambda: json.loads(text), lambda e: f"invalid JSON: {e}")
+    return try_result(
+        lambda: __typhon_checked_cast__(json.loads(text), dict[str, object]),
+        lambda e: f"invalid JSON: {e}",
+    )
 
 
 def read_service(text: str) -> Result[str, str]:
@@ -15,11 +19,14 @@ def read_service(text: str) -> Result[str, str]:
     if isinstance(__typhon_q_0__, __typhon_Err__):
         return __typhon_q_0__
     raw: dict[str, object] = __typhon_q_0__.value
-    name: str = __typhon_checked_cast__(raw["name"], str)
-    port: int = __typhon_checked_cast__(raw["port"], int)
-    hosts: list[str] = __typhon_checked_cast__(raw["hosts"], list[str])
-    limits: dict[str, int] = __typhon_checked_cast__(raw["limits"], dict[str, int])
-    return Ok(describe(name, port, hosts, limits["rps"]))
+    try:
+        name: str = __typhon_checked_cast__(raw["name"], str)
+        port: int = __typhon_checked_cast__(raw["port"], int)
+        hosts: list[str] = __typhon_checked_cast__(raw["hosts"], list[str])
+        limits: dict[str, int] = __typhon_checked_cast__(raw["limits"], dict[str, int])
+        return Ok(describe(name, port, hosts, limits["rps"]))
+    except (KeyError, TypeError) as e:
+        return Err(f"invalid service: {e}")
 
 
 def describe(name: str, port: int, hosts: list[str], rps: int) -> str:

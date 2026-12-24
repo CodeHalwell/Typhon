@@ -5270,9 +5270,9 @@ fn parse_rescue_block_header(body: &str) -> Option<(String, String)> {
 /// Output:
 ///
 /// ```text
-///     let __typhon_unpack_N__ = EXPR
-///     let A: TA = __typhon_unpack_N__[0]
-///     let B: TB = __typhon_unpack_N__[1]
+///     let (__typhon_unpack_N__0__, __typhon_unpack_N__1__) = EXPR
+///     let A: TA = __typhon_unpack_N__0__
+///     let B: TB = __typhon_unpack_N__1__
 /// ```
 ///
 /// The pass is line-based and idempotent: it scans only lines whose
@@ -5281,7 +5281,7 @@ fn parse_rescue_block_header(body: &str) -> Option<(String, String)> {
 /// `let NAME = …`, regular Python statements) are emitted verbatim.
 ///
 /// One untyped capture mixed with typed ones is allowed —
-/// `let (a: int, b) = pair()` emits `let b = __typhon_unpack_N__[1]`
+/// `let (a: int, b) = pair()` emits `let b = __typhon_unpack_N__1__`
 /// with the inferred type.
 ///
 /// Multi-line RHS expressions (the literal spans multiple physical
@@ -5356,62 +5356,35 @@ pub fn expand_typed_let_unpack_mapped(source: &str) -> (String, Vec<usize>) {
             Some(rewrite) => {
                 let tmp = format!("__typhon_unpack_{}__", counter);
                 counter += 1;
-                let has_star = rewrite.captures.iter().any(|c| c.starred);
-                if has_star {
-                    // A starred form lowers through a *real* starred
-                    // assignment into hidden slots, so Python's own arity
-                    // rule applies (`ValueError: not enough values to
-                    // unpack (expected at least 2, got 1)`) and `*rest`
-                    // is the list Python makes of it — slicing the temp
-                    // silently bound both ends of a one-element sequence
-                    // to the same element.
-                    out.push_str(indent);
-                    out.push_str("let (");
-                    for (i, capture) in rewrite.captures.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        if capture.starred {
-                            out.push('*');
-                        }
-                        out.push_str(&format!("{tmp}{i}__"));
+                // Lower through one real assignment. Indexing the RHS would
+                // skip Python's length check and reject iterator inputs.
+                out.push_str(indent);
+                out.push_str("let (");
+                for (i, capture) in rewrite.captures.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
                     }
-                    out.push_str(") = ");
-                    out.push_str(&rewrite.rhs);
-                    out.push_str(nl);
-                    for (i, capture) in rewrite.captures.iter().enumerate() {
-                        out.push_str(indent);
-                        out.push_str("let ");
-                        out.push_str(&capture.name);
-                        if let Some(ty) = &capture.annotation {
-                            out.push_str(": ");
-                            out.push_str(ty);
-                        }
-                        out.push_str(&format!(" = {tmp}{i}__"));
-                        out.push_str(nl);
+                    if capture.starred {
+                        out.push('*');
                     }
-                } else {
+                    out.push_str(&format!("{tmp}{i}__"));
+                }
+                if rewrite.captures.len() == 1 {
+                    out.push(',');
+                }
+                out.push_str(") = ");
+                out.push_str(&rewrite.rhs);
+                out.push_str(nl);
+                for (i, capture) in rewrite.captures.iter().enumerate() {
                     out.push_str(indent);
                     out.push_str("let ");
-                    out.push_str(&tmp);
-                    out.push_str(" = ");
-                    out.push_str(&rewrite.rhs);
-                    out.push_str(nl);
-                    for (i, capture) in rewrite.captures.iter().enumerate() {
-                        out.push_str(indent);
-                        out.push_str("let ");
-                        out.push_str(&capture.name);
-                        if let Some(ty) = &capture.annotation {
-                            out.push_str(": ");
-                            out.push_str(ty);
-                        }
-                        out.push_str(" = ");
-                        out.push_str(&tmp);
-                        out.push('[');
-                        out.push_str(&i.to_string());
-                        out.push(']');
-                        out.push_str(nl);
+                    out.push_str(&capture.name);
+                    if let Some(ty) = &capture.annotation {
+                        out.push_str(": ");
+                        out.push_str(ty);
                     }
+                    out.push_str(&format!(" = {tmp}{i}__"));
+                    out.push_str(nl);
                 }
             }
             None => {
@@ -5538,7 +5511,10 @@ fn parse_typed_let_unpack(body: &str) -> Option<TypedLetUnpack> {
     };
     // Split captures by top-level commas (commas inside `[...]` /
     // `(...)` stay grouped so `dict[str, int]` survives).
-    let raw_captures = split_top_level_commas_lite(inside);
+    // As in Python, a trailing comma terminates the last capture. For
+    // singleton patterns the comma is what requests unpacking.
+    let inside = inside.trim_end();
+    let raw_captures = split_top_level_commas_lite(inside.strip_suffix(',').unwrap_or(inside));
     if raw_captures.is_empty() {
         return None;
     }
@@ -12552,19 +12528,19 @@ def f() -> None:
         // Regression for N4 (2026-05-22): `let (a: int, b: str) = func()`
         // used to be rejected because the parser doesn't accept typed
         // tuple unpacking patterns. The pre-pass should rewrite it into
-        // a single temp + per-element typed lets.
+        // a single unpack followed by per-element typed lets.
         let src = "def f() -> None:\n    let (a: int, b: str) = pair()\n";
         let out = expand_typed_let_unpack(src);
         assert!(
-            out.contains("__typhon_unpack_0__ = pair()"),
+            out.contains("(__typhon_unpack_0__0__, __typhon_unpack_0__1__) = pair()"),
             "expected temp + RHS, got:\n{out}"
         );
         assert!(
-            out.contains("let a: int = __typhon_unpack_0__[0]"),
+            out.contains("let a: int = __typhon_unpack_0__0__"),
             "expected first capture, got:\n{out}"
         );
         assert!(
-            out.contains("let b: str = __typhon_unpack_0__[1]"),
+            out.contains("let b: str = __typhon_unpack_0__1__"),
             "expected second capture, got:\n{out}"
         );
     }
@@ -12577,11 +12553,11 @@ def f() -> None:
         let src = "def f() -> None:\n    let (xs: list[int], m: dict[str, int]) = build()\n";
         let out = expand_typed_let_unpack(src);
         assert!(
-            out.contains("let xs: list[int] = __typhon_unpack_0__[0]"),
+            out.contains("let xs: list[int] = __typhon_unpack_0__0__"),
             "list[int] annotation got mangled, output:\n{out}"
         );
         assert!(
-            out.contains("let m: dict[str, int] = __typhon_unpack_0__[1]"),
+            out.contains("let m: dict[str, int] = __typhon_unpack_0__1__"),
             "dict[str, int] annotation got mangled, output:\n{out}"
         );
     }
@@ -12594,11 +12570,11 @@ def f() -> None:
         let src = "def f() -> None:\n    let (a: int, b) = pair()\n";
         let out = expand_typed_let_unpack(src);
         assert!(
-            out.contains("let a: int = __typhon_unpack_0__[0]"),
+            out.contains("let a: int = __typhon_unpack_0__0__"),
             "got:\n{out}"
         );
         assert!(
-            out.contains("let b = __typhon_unpack_0__[1]"),
+            out.contains("let b = __typhon_unpack_0__1__"),
             "got:\n{out}"
         );
     }
@@ -15874,15 +15850,15 @@ string content
         let src = "let (a, b): tuple[int, str] = pair()\n";
         let out = expand_typed_let_unpack(src);
         assert!(
-            out.contains("let __typhon_unpack_0__ = pair()"),
+            out.contains("let (__typhon_unpack_0__0__, __typhon_unpack_0__1__) = pair()"),
             "expected temp binding; got:\n{out}"
         );
         assert!(
-            out.contains("let a: int = __typhon_unpack_0__[0]"),
+            out.contains("let a: int = __typhon_unpack_0__0__"),
             "expected `a: int` element; got:\n{out}"
         );
         assert!(
-            out.contains("let b: str = __typhon_unpack_0__[1]"),
+            out.contains("let b: str = __typhon_unpack_0__1__"),
             "expected `b: str` element; got:\n{out}"
         );
     }
@@ -15891,9 +15867,9 @@ string content
     fn outer_annotation_tuple_unpack_three_elements() {
         let src = "let (a, b, c): tuple[int, str, bool] = triple()\n";
         let out = expand_typed_let_unpack(src);
-        assert!(out.contains("let a: int = __typhon_unpack_0__[0]"));
-        assert!(out.contains("let b: str = __typhon_unpack_0__[1]"));
-        assert!(out.contains("let c: bool = __typhon_unpack_0__[2]"));
+        assert!(out.contains("let a: int = __typhon_unpack_0__0__"));
+        assert!(out.contains("let b: str = __typhon_unpack_0__1__"));
+        assert!(out.contains("let c: bool = __typhon_unpack_0__2__"));
     }
 
     #[test]

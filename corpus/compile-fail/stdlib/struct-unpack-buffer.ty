@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `buffer`
+import struct
+
+# fix: let fields = struct.unpack(">H", b"AB")
+let fields = struct.unpack(">H")

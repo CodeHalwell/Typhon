@@ -1,0 +1,7 @@
+# expect: tyc::not_a_context_manager
+# message: `bool` is not a context manager
+
+def read(ready: bool) -> None:
+    # fix: if ready:
+    with ready:
+        print("ok")

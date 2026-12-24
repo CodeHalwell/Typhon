@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'follow_redirect'
+
+import httpx
+
+let client = httpx.Client(base_url="https://example.invalid")
+# fix: let response = client.get("/health", follow_redirects=True)
+let response = client.get("/health", follow_redirect=True)

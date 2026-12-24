@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import dataclasses
 import json
 import logging
@@ -19,6 +20,8 @@ class JsonFormatter(logging.Formatter):
         }
         if record.exc_info is not None:
             payload["exc"] = self.formatException(record.exc_info)
+        if hasattr(record, "code"):
+            payload["code"] = record.code
         return json.dumps(payload)
 
 
@@ -43,7 +46,7 @@ def process_batch(log: logging.Logger, items: list[int]) -> int:
             total = total + 100 // item
         except ZeroDivisionError:
             log.warning(f"skipping zero at index {i}")
-        except Exception as e:
+        except Exception:
             log.exception(f"unexpected error at index {i}")
     log.info(f"batch done: total={total}")
     return total

@@ -2910,6 +2910,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_format_fields_retain_their_own_spec_and_conversion() {
+        for prefix in ["f", "t"] {
+            let src = format!(r#"text = {prefix}"{{7:{{5:02d}}d}} {{2:{{5!s}}}}""#);
+            let out = round_trip(&src);
+            assert!(out.contains("{7:{5:02d}d} {2:{5!s}}"), "{out}");
+        }
+    }
+
     /// A walrus as a binary-operator operand needs its parentheses.
     #[test]
     fn walrus_operand_keeps_parentheses() {

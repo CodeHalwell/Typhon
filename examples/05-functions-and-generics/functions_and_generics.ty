@@ -11,6 +11,8 @@ def greet(name: str, greeting: str = "Hello") -> str:
 
 def stats(values: list[float]) -> tuple[float, float, float]:
     let n: int = len(values)
+    if n == 0:
+        raise ValueError("stats requires at least one value")
     let total: float = sum(values)
     let mean: float = total / n
     let lo: float = min(values)

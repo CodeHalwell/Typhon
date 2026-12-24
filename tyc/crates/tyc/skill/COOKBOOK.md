@@ -1,8 +1,8 @@
 # Typhon Cookbook — Canonical Patterns
 
-Extracted from `/home/user/Typhon/examples/`. Each pattern is a near-verbatim snippet from a real, type-checked example. When in doubt about how to write something idiomatically, find the closest pattern here and copy from it.
+These patterns are excerpts from the Typhon repository. The complete sources in `examples/` include the imports and surrounding definitions.
 
-The repo ships 32 curated stdlib-only exercises (`examples/NN-*/`, sparsely numbered 01–68) plus 15 production-shaped multi-file apps (`examples/apps/01..15-*/`) — 259 `.ty` files in total. Every `.ty` file ships with a paired `.py` showing the lowering.
+The repo ships 32 numbered examples and 16 multi-file apps. The single-file examples have paired `.py` files showing the lowering. See `examples/README.md` for dependencies and run commands.
 
 ---
 
@@ -1054,6 +1054,10 @@ def div(a: float, b: float) -> Result[float, DivideByZero]:
 ```
 
 ```python
+import pytest
+from calculator import DivideByZero, average, div
+
+
 def test_div_by_zero() -> None:
     match div(1.0, 0.0):
         case Ok(_):
@@ -1075,13 +1079,13 @@ def test_average_parametrised(xs: list[float], expected: float) -> None:
             pytest.fail("unexpected Err")
 ```
 
-Test files use `.ty`. Pattern-match Result in tests; `pytest.fail` on the unexpected branch.
+See [PACKAGING.md](PACKAGING.md#8-tests) for the complete nine-test calculator recipe. Build both files in one unit so they use the same generated runtime.
 
 ---
 
 ## 30. Production-shaped apps (`examples/apps/`)
 
-The 15 apps under `examples/apps/01..15-*/` are the templates for non-trivial multi-file Typhon. Each is a complete `typhon.toml` + `src/` project with grouped subdirectories (`domain/`, `runtime/`, `storage/`, `transport/`, etc.) and `pub *` aggregation via `__init__.ty`.
+The 16 projects in `examples/apps/` include their own build and run instructions. Check each README for dependencies and external services.
 
 Pick the closest app for your shape:
 
@@ -1090,18 +1094,19 @@ Pick the closest app for your shape:
 | `01-task-scheduler` | `gather:` + `go`, newtype IDs, sealed-union events |
 | `02-trading-engine` | Newtypes for money/price/qty, `frozen class`, `pub`, exhaustive match |
 | `03-ml-orchestrator` | `lazy import` numpy/torch, PEP-695 generics over pipeline stages |
-| `04-event-banking` | Event sourcing with sealed unions, projections, `Result` chains |
+| `04-event-sourced-banking` | Event sourcing with sealed unions, projections, `Result` chains |
 | `05-web-crawler` | `gather(strategy="best-effort")`, `go`, rate limits |
 | `06-graphql-server` | Generic `class[K, V]` + `impl[K, V]`, recursive query AST, `Callable` fields |
 | `07-game-ecs` | Newtype `EntityId`, component dataclasses, system functions |
 | `08-mini-compiler` | 13-variant recursive `Expr`, cross-module recursive types, 4-stage `Result` pipeline with heterogeneous errors via `.map_err` |
 | `09-search-engine` | Inverted index, ranking, async query path |
 | `10-distributed-kv` | 7-variant Raft `Message` union, role state machine |
-| `11-game-server` | Real-time, async I/O, structured spawn |
+| `11-realtime-game-server` | Real-time, async I/O, structured spawn |
 | `12-static-site-gen` | File pipelines, SQLite manifest, `@contextmanager` |
 | `13-vector-db` | Generic `Collection[D]`, sealed-union `Metric` + `FilterExpr`, `async with` RW-lock |
 | `14-api-gateway` | `Callable`-field middleware pipeline, circuit-breaker state machine, `Callable[[Req], Awaitable[Resp]]` |
 | `15-stream-processor` | Generic `ListSource[T]` / `Operator[I, O]`, watermark arithmetic via `newtype WatermarkTs` |
+| `16-shape-catalogue` | Package-relative imports, `pub *` facades and cross-module sealed-union checks |
 
 Each app exercises a distinct corner of the language. When in doubt about how to structure something, find the closest app and copy its layout.
 
@@ -1141,4 +1146,4 @@ Each app exercises a distinct corner of the language. When in doubt about how to
 | Context managers | `58-context-managers` |
 | JSON-RPC builder | `68-json-rpc-builder` |
 | Pytest + Result | `testing/` |
-| Production-shaped multi-file | `apps/01..15-*/` |
+| Production-shaped multi-file | `apps/` |

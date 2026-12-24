@@ -6,7 +6,7 @@
 #
 # Flags:
 #   --help                 Show this help
-#   --version=v0.x.y       Install a specific release tag (default: latest)
+#   --version=v0.x.y       Install a specific release tag
 #   --dir=/some/path       Install directory (default: $HOME/.local/bin)
 #
 # Env vars (equivalent to flags):
@@ -62,7 +62,7 @@ For Windows, use install.ps1 from PowerShell — see docs/install.md.
 
 Options:
   --help               Show this help and exit
-  --version=vX.Y.Z     Install a specific release tag (default: latest)
+  --version=vX.Y.Z     Install a specific release tag
   --dir=/path          Install directory (default: $HOME/.local/bin)
 
 Environment variables:
@@ -71,6 +71,10 @@ Environment variables:
   TYPHON_REQUIRE_ATTESTATION
                        Set to 1 to refuse the install unless the archive's
                        build provenance verifies (see below). Default: 0.
+
+Automatic selection needs jq or Python 3. It picks the newest stable v1+
+release, or the newest public tag (including previews) until 1.0 ships.
+Pin a version to skip automatic selection.
 
 Verification:
   The archive's SHA-256 is always checked against the release's SHA256SUMS
@@ -216,30 +220,68 @@ fi
 # Resolve version
 # ---------------------------------------------------------------------------
 
+# Prior to v1, older v0.x releases were marked stable. Using /releases/latest
+# alone could silently downgrade users. Parse the JSON and paginate until a
+# stable v1+ release is found, or fall back to the newest preview.
+release_candidates() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -er '
+            if type != "array" then error("expected a release list") else . end |
+            (.[] | select(.draft == false) |
+             select(.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+(-[A-Za-z0-9.-]+)?$")) |
+             if .prerelease == false and (.tag_name | test("^v[1-9][0-9]*[.][0-9]+[.][0-9]+$"))
+             then "stable " + .tag_name else "preview " + .tag_name end),
+            (if length == 100 then "more" else "end" end)'
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -IS -c '
+import json, re, sys
+releases = json.load(sys.stdin)
+if not isinstance(releases, list):
+    sys.exit("expected a release list")
+for release in releases:
+    tag = release["tag_name"]
+    if release["draft"] or not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+(-[A-Za-z0-9.-]+)?", tag):
+        continue
+    stable = not release.get("prerelease") and re.fullmatch(r"v[1-9][0-9]*[.][0-9]+[.][0-9]+", tag)
+    print("stable" if stable else "preview", tag)
+print("more" if len(releases) == 100 else "end")'
+    else
+        die "install jq or Python 3 to select a release, or use --version=vX.Y.Z"
+    fi
+}
+
 if [ -z "$version" ]; then
     say "Resolving latest release from GitHub API"
-    # /releases/latest excludes pre-releases, and every alpha/beta tag is
-    # (correctly) published as a pre-release — so it would resolve to a
-    # stale build during the pre-1.0 line. The release list is ordered
-    # newest-first and includes pre-releases. Unauthenticated requests
-    # never receive draft releases, but filter them defensively anyway:
-    # within each release object `tag_name` precedes `draft`, so remember
-    # the most recent tag and emit it at the first `"draft": false`.
-    api_url="https://api.github.com/repos/$REPO/releases?per_page=5"
-    version="$(
-        curl -fsSL --proto '=https' --tlsv1.2 "$api_url" \
-        | awk -F'"' '
-            /"tag_name":/          { tag = $4 }
-            /"draft":[[:space:]]*false/ { if (tag != "") { print tag; exit } }
-          '
-    )"
-    if [ -z "$version" ]; then
-        die "could not determine latest release tag from $api_url"
-    fi
+    page=1
+    preview=""
+    while :; do
+        api_url="https://api.github.com/repos/$REPO/releases?per_page=100&page=$page"
+        response="$(curl -fsSL --proto '=https' --tlsv1.2 "$api_url")" \
+            || die "could not fetch releases from $api_url"
+        candidates="$(printf '%s' "$response" | release_candidates)" \
+            || die "could not read releases from $api_url"
+        version="$(printf '%s\n' "$candidates" | awk '$1 == "stable" {print $2; exit}')"
+        if [ -n "$version" ]; then break; fi
+        if [ -z "$preview" ]; then
+            preview="$(printf '%s\n' "$candidates" | awk '$1 == "preview" {print $2; exit}')"
+        fi
+        if ! printf '%s\n' "$candidates" | grep -qx more; then
+            version="$preview"
+            break
+        fi
+        page=$((page + 1))
+    done
+    [ -n "$version" ] || die "could not determine latest release tag from $api_url"
     say "Latest release: $version"
 else
     say "Using requested version: $version"
 fi
+
+case "$version" in
+    *[!A-Za-z0-9.-]*) die "invalid release tag" ;;
+esac
+printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$' \
+    || die "expected a release tag like v1.0.0 or v1.0.0-beta.8"
 
 # Strip leading `v` (release-asset filenames embed the bare version).
 version_no_v="${version#v}"
@@ -288,13 +330,16 @@ fi
 say "Verifying SHA-256 checksum"
 (
     cd "$tmpdir"
-    # Filter the combined SHA256SUMS to just our tarball line to keep
-    # output clean. `grep -F` so the `.` in the filename is matched
-    # literally rather than as a regex metachar, and the leading two
-    # spaces match the `<hash>  <file>` format both `shasum` and
-    # `sha256sum` emit.
-    grep -F "  $tarball_name" "$checksums_name" > "$tarball_name.sha256" \
-        || die "no checksum entry for $tarball_name in $checksums_name"
+    # Require exactly one well-formed entry naming this archive.
+    awk -v name="$tarball_name" '
+        $2 == name {
+            if (NF != 2 || length($1) != 64 || $1 !~ /^[a-fA-F0-9]+$/) exit 1
+            print $1 "  " name
+            matches++
+        }
+        END { if (matches != 1) exit 1 }
+    ' "$checksums_name" > "$tarball_name.sha256" \
+        || die "expected one checksum entry for $tarball_name in $checksums_name"
     # shellcheck disable=SC2086
     $sha_cmd -c "$tarball_name.sha256" \
         || die "SHA-256 checksum mismatch for $tarball_name; refusing to install"
@@ -326,7 +371,14 @@ elif ! gh attestation verify --help </dev/null >/dev/null 2>&1; then
     attestation_skipped "build provenance not checked: this gh has no 'attestation verify' command (too old)."
 else
     say "Verifying build provenance (gh attestation verify)"
-    if gh attestation verify "$tmpdir/$tarball_name" --repo "$ATTESTATION_REPO" \
+    # beta.8 was dispatched from main. Later builds must attest this tag.
+    set -- --repo "$ATTESTATION_REPO"
+    case "$version" in
+        v0.*|v1.0.0-alpha*|v1.0.0-beta.[1-8]) ;;
+        *) set -- "$@" --source-ref "refs/tags/$version" \
+            --signer-workflow "$ATTESTATION_REPO/.github/workflows/release.yml" ;;
+    esac
+    if gh attestation verify "$tmpdir/$tarball_name" "$@" \
         </dev/null > "$tmpdir/attestation.log" 2>&1; then
         say "Build provenance OK (built by $ATTESTATION_REPO)"
     else
@@ -426,26 +478,25 @@ tmp_dest="$(mktemp "$install_dir/.tyc.XXXXXX")" \
     || die "could not create a temporary file in $install_dir"
 cp "$extracted_bin" "$tmp_dest"
 chmod 0755 "$tmp_dest"
-mv -f "$tmp_dest" "$dest"
-tmp_dest=""
 
 if [ "$is_linux" = "0" ]; then
     # Clear the macOS Gatekeeper quarantine attribute so the user is not
     # prompted on first run. Ignore failure: the xattr may not be set if
     # the tarball was downloaded via curl rather than a browser.
     say "Clearing Gatekeeper quarantine attribute (best-effort)"
-    xattr -d com.apple.quarantine "$dest" 2>/dev/null || true
+    xattr -d com.apple.quarantine "$tmp_dest" 2>/dev/null || true
 fi
 
-# ---------------------------------------------------------------------------
-# Smoke-test + PATH hint
-# ---------------------------------------------------------------------------
-
+# Execute the staged copy on the destination filesystem before replacing an
+# existing tool. This catches loader errors, noexec mounts and mislabeled assets.
+reported="$("$tmp_dest" --version)" || die "staged tyc --version failed; installation unchanged"
+[ "$reported" = "tyc $version_no_v" ] \
+    || die "expected tyc $version_no_v, got '$reported'; installation unchanged"
+[ ! -d "$dest" ] || die "$dest is a directory"
+mv -f "$tmp_dest" "$dest"
+tmp_dest=""
 say "Installed $dest"
-
-if "$dest" --version >/dev/null 2>&1; then
-    "$dest" --version 2>&1 | sed 's/^/    /'
-fi
+printf '    %s\n' "$reported"
 
 # PATH check — print exact export lines for bash and zsh if missing.
 case ":$PATH:" in

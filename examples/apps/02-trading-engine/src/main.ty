@@ -11,7 +11,7 @@ from runtime import (
     new_engine,
 )
 from runtime import generate_tape
-from domain import Symbol, TraderId
+from domain import Symbol, TraderId, opposite
 from domain import Notional, Qty
 from domain import TraderAccount, new_account
 from runtime import RiskGate, RiskLimits
@@ -81,8 +81,11 @@ def main() -> None:
         let fills: list[Fill] = engine.submit(event.order, event.tif)
         for fill in fills:
             total_fills = total_fills + 1
-            let trader_acct: TraderAccount = accounts[str(event.order.trader)]
-            trader_acct.apply_fill(symbol, event.order.side, fill.qty, fill.price)
+            if event.order.trader != fill.maker_trader:
+                let taker: TraderAccount = accounts[str(event.order.trader)]
+                let maker: TraderAccount = accounts[str(fill.maker_trader)]
+                taker.apply_fill(symbol, event.order.side, fill.qty, fill.price)
+                maker.apply_fill(symbol, opposite(event.order.side), fill.qty, fill.price)
 
     let book: OrderBook = engine.book_for(symbol)
     print()

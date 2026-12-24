@@ -14,6 +14,8 @@ def classify(score: int) -> str:
 
 
 def factorial(n: int) -> int:
+    if n < 0:
+        raise ValueError("factorial requires a nonnegative integer")
     acc: int = 1
     i: int = 2
     while i <= n:

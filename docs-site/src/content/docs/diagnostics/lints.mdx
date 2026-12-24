@@ -68,11 +68,11 @@ output. Two forms report it:
   inlines into the emitted Python as a literal — reported by `tyc build`.
 
 ```python
-let DB_PASSWORD: str = "hunter2"                        # ⚠ looks like a credential
-comptime let API_KEY: str = env("API_KEY", "dev-key")   # ❌ blocked by default
+let DB_PASSWORD: str = "hunter2"                           # ⚠ looks like a credential
+comptime let API_KEY: str = env("DOCS_SAMPLE", "dev-key")  # ⚠ at tyc build
 ```
 
-By default the compiler refuses to read credential-named environment variables at compile time, even with a fallback value. The warning applies if you explicitly allow the read with `[env] allow` or `required`.
+The second example uses a public sample input because [`env("API_KEY")`](/Typhon/configuration/env/) fails by default, even with a fallback value. The binding name `API_KEY` triggers the warning when the compiler inlines the sample value.
 
 **Fix:** read the value at runtime (`os.environ["API_KEY"]`).
 `[strictness] allow-secret-comptime = true` silences both forms. The full

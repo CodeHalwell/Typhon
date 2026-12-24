@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `str`, found `int`
+
+def normalize(value: int | str) -> str:
+    if isinstance(value, str):
+        return value
+    # fix: return str(value)
+    return value

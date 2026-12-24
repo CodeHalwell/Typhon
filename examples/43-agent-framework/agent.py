@@ -1,11 +1,13 @@
 from __future__ import annotations
-from typhon_runtime import Ok, Err, Result
-import dataclasses
+
 import ast
+import dataclasses
 import json
 import os
 from typing import Callable
+
 from anthropic import Anthropic
+from typhon_runtime import Err, Ok, Result
 
 
 def _eval_arith(node: object) -> float:
@@ -101,7 +103,7 @@ class Agent:
                     out: str = (
                         tool.run(dict(tool_block.input))
                         if tool is not None
-                        else f'{{"error": "unknown tool {tool_block.name}"}}'
+                        else json.dumps({"error": f"unknown tool {tool_block.name}"})
                     )
                     tool_results.append(
                         {
@@ -127,7 +129,10 @@ def search_tool() -> Tool:
     }
 
     def run(args: dict[str, object]) -> str:
-        query: str = str(args["query"]).lower()
+        raw = args.get("query")
+        if not isinstance(raw, str):
+            return json.dumps({"error": "query must be a string"})
+        query: str = raw.lower()
         hits: list[dict[str, str]] = []
         for k, v in docs.items():
             if query in k or query in v.lower():
@@ -149,7 +154,9 @@ def search_tool() -> Tool:
 def calc_tool() -> Tool:
 
     def run(args: dict[str, object]) -> str:
-        expr: str = str(args["expression"])
+        expr = args.get("expression")
+        if not isinstance(expr, str):
+            return json.dumps({"error": "expression must be a string"})
         try:
             tree = ast.parse(expr, mode="eval")
             return json.dumps({"value": _eval_arith(tree.body)})
@@ -183,7 +190,7 @@ def make_agent(client: Anthropic) -> Agent:
 
 def main() -> None:
     key: str | None = os.environ.get("ANTHROPIC_API_KEY")
-    if key is None:
+    if key is None or not key.strip():
         print("ANTHROPIC_API_KEY not set — skipping")
         return
     agent: Agent = make_agent(Anthropic(api_key=key))

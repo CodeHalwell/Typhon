@@ -1,0 +1,7 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `numpy.linspace`: `stop`
+
+import numpy as np
+
+# fix: let samples = np.linspace(start=0.0, stop=1.0, num=10)
+let samples = np.linspace(start=0.0, num=10)

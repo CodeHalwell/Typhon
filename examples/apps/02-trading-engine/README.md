@@ -5,8 +5,8 @@ services — everything in-process so the focus stays on Typhon's
 type system, sealed unions, and pattern matching.
 
 - **Limit-order book** (bids + asks, sorted by price-time priority)
-- **Matching engine** that produces fills and book-state diffs
-- **Risk gate** with per-symbol position and notional limits
+- **Matching engine** that produces fills and updates the book
+- **Risk gate** checking submitted orders against current positions and per-symbol limits
 - **Trader accounts** with simple cash + position accounting
 - **Market-data fan-out** modelled as a sealed-union event stream
 - **Backtest runner** that replays a synthetic order tape
@@ -27,15 +27,12 @@ type system, sealed unions, and pattern matching.
 
 ## Features exercised
 
-- `newtype` for **every** ID and unit (Price, Qty, Notional, Symbol, OrderId, TraderId)
-  — wrong-axis bugs are unrepresentable
-- `frozen class` for value types — Order, Fill, MarketEvent
+- `newtype` for prices, quantities, notional values and IDs
+- Frozen value types for `Order` and `Fill`
 - `pub` markers throughout for an explicit public surface
-- `freeze let` venue configuration (tick size, lot size, fees)
-- `comptime let` for build-time constants (currency code, version)
+- `freeze let` for tick and lot sizes
 - Sealed-union order types + exhaustive `match`
 - `Result[T, RiskError]` from the risk gate
-- `with`-chained `?` for `submit → risk-check → match → settle` flow
 - `interface` for the market-event sink so the engine doesn't depend on the printer
 
 ## Running
@@ -48,4 +45,7 @@ python build/main.py
 ```
 
 The backtest writes a one-line summary per fill plus an aggregate P&L
-table at the end.
+table at the end. Both parties to each trade settle at the resting order’s
+price. Across all three accounts, quantities should sum to zero and cash
+should total 3,000,000 cents. The risk gate checks positions at submission
+and does not reserve capacity for outstanding orders.

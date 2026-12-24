@@ -12,7 +12,7 @@
 #                                                     → (stdout_vm,      exit_vm)
 #   3. diverges iff stdout or exit code differ.
 #
-# Units that do not survive `tyc build` are pinned in
+# Units rejected by `tyc build` (exit 1) are pinned in
 # scripts/nobuild-baseline.txt — mostly diagnostic probes written to be
 # rejected. That list is not a burn-down, but it must not drift silently:
 # a unit that stops building is a regression, and one that starts building
@@ -33,14 +33,10 @@
 # probe below is probabilistic — a coarse enough value repeats on both sides
 # and is then reported as a new divergence. See that file's header.
 #
-# A unit where BOTH sides fail with empty stdout proves nothing, so it is
-# never counted as a pass. The two reasons are reported apart, because they
-# say different things: `vacuous` is an import this machine does not have
-# (an environment fact), while `vacuous-runtime` means the program
-# type-checked, built, and then crashed *the same way* on both surfaces —
-# the VM is a faithful drop-in there and the accepted program is the problem.
-# The stdlib-only valid corpus must actually run. Matching failures,
-# even after partial output, and incomparable units fail that gate.
+# Only exit zero can be an agreement. Executable examples and valid programs
+# must succeed. The examples below that start services, use external APIs or
+# require optional packages are compiled and reported separately. Stress
+# programs include negative tests, inventoried in differential-failures.tsv.
 #
 # Everything is network-free (TYC_NO_SYNC / TYC_NO_INTROSPECT) and needs only
 # bash, coreutils, a release `tyc`, and python3.13.
@@ -78,7 +74,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 2
 
 TYC="${TYC:-$REPO_ROOT/tyc/target/release/tyc}"
 PYTHON313="${PYTHON313:-python3.13}"
@@ -105,10 +101,15 @@ while [ $# -gt 0 ]; do
         --report)   REPORT="$2"; shift 2 ;;
         --update)   UPDATE=1; shift ;;
         --keep)     KEEP=1; shift ;;
-        -h|--help)  sed -n '2,49p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help)  sed -n '2,/^set -uo pipefail/{ /^set -uo pipefail/!p; }' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+if [ "$UPDATE" = "1" ] && { [ -n "$FILTER" ] || [ "$SCOPE" != all ]; }; then
+    echo "error: --update requires the entire examples + stress corpus." >&2
+    exit 2
+fi
 
 if [ "$UPDATE" = "1" ] && [ -n "$EXTRA_BASELINE" ]; then
     echo "error: --update rewrites --baseline only; drop --extra-baseline and edit" >&2
@@ -245,7 +246,7 @@ echo
 
 # ----------------------------------------------------------------- the work --
 # One worker per unit. Writes exactly one TSV line to $SCRATCH/results/<n>.
-mkdir -p "$SCRATCH/results"
+mkdir -p "$SCRATCH/fallback"
 export REPO_ROOT TYC PYTHON313 TIMEOUT SCRATCH DECLARED KEEP
 
 # Wrapper: runs the unit, then drops its scratch workdir unless --keep. Without
@@ -270,7 +271,10 @@ run_unit() {
 run_unit_inner() {
     unit="$1"
     work="$2"
-    rm -rf "$work"; mkdir -p "$work"
+    # A setup failure must never appear as a compiler diagnostic. An empty
+    # worker result fails the unit reconciliation below.
+    rm -rf "$work" || return 2
+    mkdir -p "$work" || return 2
 
     # Declared nondeterministic by construction? Then the VM-vs-CPython
     # comparison is meaningless for this unit and must not produce a verdict.
@@ -281,14 +285,14 @@ run_unit_inner() {
 
     if [ "${unit%/}" != "$unit" ]; then
         # project unit — copy so the working tree is never mutated
-        cp -r "$REPO_ROOT/${unit%/}/." "$work/"
-        rm -rf "$work/build" "$work/.venv"
+        cp -R "$REPO_ROOT/${unit%/}/." "$work/" || return 2
+        rm -rf "$work/build" "$work/.venv" || return 2
         vm_target="."
     else
         # standalone file — synthesise a minimal project around it
-        mkdir -p "$work/src"
-        cp "$REPO_ROOT/$unit" "$work/src/main.ty"
-        cat > "$work/typhon.toml" <<'TOML'
+        mkdir -p "$work/src" || return 2
+        cp "$REPO_ROOT/$unit" "$work/src/main.ty" || return 2
+        cat > "$work/typhon.toml" <<'TOML' || return 2
 [project]
 name = "diffunit"
 version = "0.1.0"
@@ -312,18 +316,20 @@ TOML
     fi
 
     # -- 1. build ------------------------------------------------------------
-    ( cd "$work" && TYC_NO_SYNC=1 TYC_NO_INTROSPECT=1 \
+    ( cd "$work" || exit 2
+      TYC_NO_SYNC=1 TYC_NO_INTROSPECT=1 \
         timeout "$TIMEOUT" "$TYC" build --no-sync >build.log 2>&1 )
     bcode=$?
+    # tyc returns 1 for a diagnostic. Never let a listed rejection hide a
+    # Rust panic (101), command error, timeout, signal or other failure.
+    if [ "$bcode" -gt 1 ]; then
+        printf 'execution-failed\t%s\tunexpected tyc build exit=%s\n' "$unit" "$bcode"
+        return
+    fi
     if [ $bcode -ne 0 ]; then
         printf '%s\t%s\t%s\n' "nobuild" "$unit" "tyc build exit=$bcode"
         return
     fi
-    if [ ! -f "$work/build/main.py" ]; then
-        printf '%s\t%s\t%s\n' "noentry" "$unit" "no build/main.py emitted"
-        return
-    fi
-
     common_env=(env PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1 TZ=UTC LC_ALL=C.UTF-8)
 
     # -- 1b. every emitted file must COMPILE ---------------------------------
@@ -344,9 +350,47 @@ TOML
         return
     fi
 
+    if [ ! -f "$work/build/main.py" ]; then
+        printf '%s\t%s\t%s\n' "noentry" "$unit" "no build/main.py emitted"
+        return
+    fi
+
+    # These examples need a running service or external dependencies.
+    # Always compile their complete output, but never start a server or
+    # contact a paid API from the offline differential suite.
+    case "$unit" in
+        examples/28-fastapi-server/*|examples/47-mini-app/|examples/apps/01-task-scheduler/|examples/apps/11-realtime-game-server/|examples/apps/13-vector-db/|examples/apps/14-api-gateway/)
+            printf 'build-only\t%s\tserver integration\n' "$unit"; return ;;
+        examples/38-llm-anthropic/*|examples/40-llm-tool-use/*|examples/43-agent-framework/*|examples/apps/05-web-crawler/)
+            printf 'build-only\t%s\texternal network integration\n' "$unit"; return ;;
+        examples/testing/test_calculator.ty)
+            printf 'build-only\t%s\tpytest with sibling module\n' "$unit"; return ;;
+        examples/29-numpy-arrays/*|examples/apps/03-ml-orchestrator/) needs=numpy ;;
+        examples/33-pytorch-tensors/*) needs=torch ;;
+        *) needs="" ;;
+    esac
+    if [ -n "$needs" ] && ! "$PYTHON313" -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)' "$needs"; then
+        printf 'build-only\t%s\toptional dependency %s unavailable\n' "$unit" "$needs"
+        return
+    fi
+    script_args=()
+    # The core examples must keep working in the native interpreter.
+    # An automatic fallback here would compare CPython with itself.
+    vm_flags=()
+    case "$unit" in
+        examples/0[1-5]-*/*|examples/0[7-9]-*/*|examples/10-*/*) vm_flags=(--no-fallback) ;;
+    esac
+    vm_args=()
+    if [ "$unit" = examples/21-cli-tool/todo_cli.ty ]; then
+        mkdir -p "$work/home"
+        common_env+=("HOME=$work/home")
+        script_args=(list)
+        vm_args=(-- list)
+    fi
+
     # -- 2. CPython side -----------------------------------------------------
     ( cd "$work" && "${common_env[@]}" \
-        timeout "$TIMEOUT" "$PYTHON313" build/main.py \
+        timeout "$TIMEOUT" "$PYTHON313" build/main.py "${script_args[@]}" \
         </dev/null >cpy.out 2>cpy.err )
     ccode=$?
 
@@ -358,9 +402,32 @@ TOML
     # would differ on the *environment* rather than on semantics.
     # `PYTHON313` is exported so the fallback execs the same interpreter.
     ( cd "$work" && "${common_env[@]}" TYC_NO_SYNC=1 TYC_NO_INTROSPECT=1 \
-        timeout "$TIMEOUT" "$TYC" run --python "$PYTHON313" "$vm_target" \
+        timeout "$TIMEOUT" "$TYC" run "${vm_flags[@]}" --python "$PYTHON313" "$vm_target" "${vm_args[@]}" \
         </dev/null >vm.out 2>vm.err )
     vcode=$?
+    if grep -qF 'running via `--compile`' "$work/vm.err"; then
+        touch "$SCRATCH/fallback/$slug"
+    fi
+
+    # A differing partial stdout or a nondeterministic example cannot
+    # turn a failed run into coverage.
+    case "$unit" in
+        examples/*|corpus/valid/*)
+            if [ "$ccode" -ne 0 ] || [ "$vcode" -ne 0 ]; then
+                printf 'execution-failed\t%s\texit cpython=%s vm=%s\n' "$unit" "$ccode" "$vcode"
+                return
+            fi ;;
+    esac
+
+    # All examples except the declared clock/RNG/scheduling demonstrations
+    # must be reproducible. An unexpected variation is a test failure.
+    case "$unit" in
+        examples/*)
+            if [ "$declared" = "1" ]; then
+                printf 'nondeterministic\t%s\tdeclared; both exited 0\n' "$unit"
+                return
+            fi ;;
+    esac
 
     # 124 is GNU timeout's "killed on timeout".
     if [ $ccode -eq 124 ] && [ $vcode -eq 124 ]; then
@@ -369,21 +436,13 @@ TOML
     fi
 
     if cmp -s "$work/cpy.out" "$work/vm.out" && [ "$ccode" = "$vcode" ]; then
-        # Agreement is only meaningful if at least one side actually produced
-        # output or succeeded. Both-crash-with-empty-stdout agreement is a
-        # vacuous pass; count it separately so the summary cannot overstate
-        # real coverage. The two reasons are very different, so say which:
-        # an uninstalled third-party import is an environment fact, while a
-        # *shared runtime failure* means the program type-checked, built and
-        # then crashed the same way on both surfaces — a compiler limitation
-        # rather than a missing package.
-        if [ ! -s "$work/cpy.out" ] && [ "$ccode" -ne 0 ]; then
+        if [ "$ccode" -ne 0 ]; then
             if grep -qE '^(ModuleNotFoundError|ImportError)' "$work/cpy.err"; then
-                printf '%s\t%s\t%s\n' "vacuous" "$unit" "both failed, empty stdout — uninstalled import (exit=$ccode)"
+                printf '%s\t%s\t%s\n' "vacuous" "$unit" "both failed — import error (exit=$ccode)"
             else
                 reason=$(grep -oE '^[A-Za-z_.]*(Error|Exception)[A-Za-z]*' "$work/cpy.err" | tail -1)
                 [ -z "$reason" ] && reason="no exception"
-                printf '%s\t%s\t%s\n' "vacuous-runtime" "$unit" "both failed the same way at runtime — $reason (exit=$ccode)"
+                printf '%s\t%s\t%s\n' "vacuous-runtime" "$unit" "both failed at runtime — $reason (exit=$ccode)"
             fi
         elif [ "$declared" = "1" ]; then
             # Listed as nondeterministic, yet both sides agreed this run. Weak
@@ -401,21 +460,23 @@ TOML
     # randomness, tempfile paths, address-dependent repr, task scheduling).
     # A unit that disagrees with *itself* cannot be used to judge the VM, so it
     # is excluded and reported rather than allowed to flake the gate red.
+    variation=nondeterministic
+    case "$unit" in examples/*|corpus/valid/*) variation=execution-failed ;; esac
     for _i in 1 2; do
         ( cd "$work" && "${common_env[@]}" \
-            timeout "$TIMEOUT" "$PYTHON313" build/main.py \
+            timeout "$TIMEOUT" "$PYTHON313" build/main.py "${script_args[@]}" \
             </dev/null >cpy2.out 2>/dev/null )
         c2code=$?
         if ! cmp -s "$work/cpy.out" "$work/cpy2.out" || [ "$ccode" != "$c2code" ]; then
-            printf '%s\t%s\t%s\n' "nondeterministic" "$unit" "CPython disagrees with itself"
+            printf '%s\t%s\t%s\n' "$variation" "$unit" "CPython disagrees with itself"
             return
         fi
         ( cd "$work" && "${common_env[@]}" TYC_NO_SYNC=1 TYC_NO_INTROSPECT=1 \
-            timeout "$TIMEOUT" "$TYC" run --python "$PYTHON313" "$vm_target" \
+            timeout "$TIMEOUT" "$TYC" run "${vm_flags[@]}" --python "$PYTHON313" "$vm_target" "${vm_args[@]}" \
             </dev/null >vm2.out 2>/dev/null )
         v2code=$?
         if ! cmp -s "$work/vm.out" "$work/vm2.out" || [ "$vcode" != "$v2code" ]; then
-            printf '%s\t%s\t%s\n' "nondeterministic" "$unit" "VM disagrees with itself"
+            printf '%s\t%s\t%s\n' "$variation" "$unit" "VM disagrees with itself"
             return
         fi
     done
@@ -480,15 +541,15 @@ NOCOMPILE_LIST="$SCRATCH/noncompiling.txt"
 awk -F'\t' '$1 == "noncompiling"' "$RESULTS" | sort > "$NOCOMPILE_LIST"
 
 if [ -n "$REPORT" ]; then
-    cp "$RESULTS" "$REPORT"
+    cp "$RESULTS" "$REPORT" || exit 2
     echo "full per-unit report → $REPORT"
 fi
 
 echo "results over $TOTAL unit(s):"
-printf '  %-18s %5d   %s\n' "ok"               "$N_OK"      "stdout + exit code agree"
+printf '  %-18s %5d   %s\n' "ok"               "$N_OK"      "both exited 0 with identical stdout"
 printf '  %-18s %5d   %s\n' "diverge"          "$N_DIV"     "VM disagrees with CPython"
 printf '  %-18s %5d   %s\n' "vacuous"          "$N_VAC"     "agree only because an import is not installed here"
-printf '  %-18s %5d   %s\n' "vacuous-runtime"  "$N_VACRT"   "agree only because both crashed the same way at runtime"
+printf '  %-18s %5d   %s\n' "vacuous-runtime"  "$N_VACRT"   "both returned a nonzero status"
 printf '  %-18s %5d   %s\n' "noncompiling"     "$N_NOCOMPILE" "emitted .py that CPython cannot compile — an EMITTER bug"
 printf '  %-18s %5d   %s\n' "nobuild"          "$N_NOBUILD" "tyc build failed — not comparable"
 printf '  %-18s %5d   %s\n' "noentry"          "$N_NOENTRY" "built but emitted no build/main.py"
@@ -496,23 +557,32 @@ printf '  %-18s %5d   %s\n' "nondeterministic" "$N_ND"      "not comparable (sel
 printf '  %-18s %5d   %s\n' "both-timeout"     "$N_TMO"     "both sides hit the ${TIMEOUT}s limit"
 echo
 
-if [ "$N_VAC" -gt 0 ] || [ "$N_VACRT" -gt 0 ]; then
-    echo "note: $((N_VAC + N_VACRT)) unit(s) 'agree' only because both execution paths failed"
-    echo "      with empty stdout. They are NOT counted as passes; they are not real"
-    echo "      differential coverage."
-    if [ "$N_VAC" -gt 0 ]; then
-        echo "      $N_VAC of them fail on an import this machine does not have — an"
-        echo "      environment fact, not a compiler one."
-    fi
-    if [ "$N_VACRT" -gt 0 ]; then
-        echo "      $N_VACRT type-checked, built, and then crashed *the same way* on both"
-        echo "      surfaces. The VM is doing its job there; the accepted program is"
-        echo "      the problem. Each maps to a known limitation in the beta-readiness"
-        echo "      review — list them with:"
-        echo "          scripts/vm-differential.sh --report /tmp/r.tsv \\"
-        echo "            && grep '^vacuous-runtime' /tmp/r.tsv"
-    fi
-    echo
+printf '  %-18s %5d   %s\n' "build-only" "$(count build-only)" "optional dependency or integration example"
+printf '  %-18s %5d   %s\n' "execution-failed" "$(count execution-failed)" "failed or unexpectedly unstable run"
+echo "  automatic CPython fallbacks: $(find "$SCRATCH/fallback" -type f | wc -l | tr -d ' ')"
+echo
+# A divergence baseline cannot excuse a crash or a missing entry point.
+# A valid library must also remain deterministic and agree on both paths.
+if ! awk -F '\t' '
+    $1 == "noncompiling" || $1 == "execution-failed" || $1 == "noentry" || $1 == "both-timeout" ||
+    ($2 ~ /^corpus\/valid\// && ($1 != "ok" || $3 != "exit=0")) ||
+    ($2 ~ /^examples\// && $1 != "ok" && $1 != "build-only" && $1 != "nondeterministic") {
+        print "FAIL: " $0; failed = 1
+    }
+    END { exit failed }
+' "$RESULTS"; then
+    exit 1
+fi
+# Stress includes deliberate runtime errors and third-party imports.
+# Require explicit review of every new shared failure, even if it printed.
+if ! awk -F '\t' '
+    FILENAME == ARGV[1] { expected[$2] = $1; next }
+    ($1 == "vacuous" || $1 == "vacuous-runtime") && expected[$2] != $1 {
+        print "FAIL: unexpected shared failure: " $0; failed = 1
+    }
+    END { exit failed }
+' scripts/differential-failures.tsv "$RESULTS"; then
+    exit 1
 fi
 
 # --------------------------------------------------------------- baselining --
@@ -542,10 +612,7 @@ if [ "$UPDATE" = "1" ]; then
         echo "# verify this baseline with the same package set importable:"
         echo "#     pydantic, PyYAML"
         echo "# (CI installs pinned versions in the differential job — see"
-        echo "# .github/workflows/ci.yml.) On a machine missing them, affected"
-        echo "# baseline entries are reported as 'unverifiable here' and skipped"
-        echo "# rather than failed; affected non-baseline units may show up as new"
-        echo "# divergences the recording environment would not produce."
+        echo "# .github/workflows/ci.yml.) Unexpected import failures fail the gate."
         echo "#"
         echo "# Generated $(date -u +%Y-%m-%d) against $("$TYC" --version 2>/dev/null | head -1)"
         echo "# Scope: $SCOPE${FILTER:+  filter=/$FILTER/}"
@@ -553,18 +620,6 @@ if [ "$UPDATE" = "1" ]; then
         cat "$DIVERGED"
     } > "$BASELINE"
     echo "baseline rewritten: ${BASELINE#$REPO_ROOT/}  ($N_DIV entry/entries)"
-    # Every scope shares one nobuild baseline. Keep the entries for units
-    # this run did not cover, so `--scope valid` / `--scope examples` /
-    # `--filter` with `--update` rewrites only its own slice instead of
-    # erasing the rest of the list.
-    NB_MERGED="$SCRATCH/nobuild_merged.txt"
-    if [ -f "$NOBUILD_BASELINE" ]; then
-        grep -vE '^\s*(#|$)' "$NOBUILD_BASELINE" | sed 's/[[:space:]]*$//' | sort -u \
-            | comm -23 - <(sort -u "$UNITS") > "$NB_MERGED"
-    else
-        : > "$NB_MERGED"
-    fi
-    sort -u "$NB_MERGED" "$NOBUILT" -o "$NB_MERGED"
     {
         echo "# scripts/nobuild-baseline.txt"
         echo "#"
@@ -582,9 +637,9 @@ if [ "$UPDATE" = "1" ]; then
         echo "# Generated $(date -u +%Y-%m-%d) against $("$TYC" --version 2>/dev/null | head -1)"
         echo "# Scope: $SCOPE${FILTER:+  filter=/$FILTER/}"
         echo "#"
-        cat "$NB_MERGED"
+        cat "$NOBUILT"
     } > "$NOBUILD_BASELINE"
-    echo "baseline rewritten: ${NOBUILD_BASELINE#$REPO_ROOT/}  ($(wc -l < "$NB_MERGED" | tr -d ' ') entry/entries)"
+    echo "baseline rewritten: ${NOBUILD_BASELINE#$REPO_ROOT/}  ($(wc -l < "$NOBUILT" | tr -d ' ') entry/entries)"
     exit 0
 fi
 
@@ -662,20 +717,6 @@ N_FIXED=$(wc -l < "$FIXED" | tr -d ' ')
 N_UNVER=$(wc -l < "$UNVERIFIABLE" | tr -d ' ')
 
 status="$DECL_STATUS"
-
-# A matching failure is useful information for a stress probe but never a
-# successful run of a known-good library. Leave actual disagreements to
-# the divergence baseline below.
-if [ "$SCOPE" = "valid" ]; then
-    INVALID="$SCRATCH/invalid-runs.tsv"
-    awk -F'\t' '$1 != "diverge" && ($1 != "ok" || $3 != "exit=0")' "$RESULTS" > "$INVALID"
-    if [ -s "$INVALID" ]; then
-        status=1
-        echo "FAIL: valid programs must run successfully on both sides:"
-        sed 's/^/  ! /' "$INVALID"
-        echo
-    fi
-fi
 
 # An emitted `.py` CPython cannot compile is an EMITTER bug, and is never
 # baselined: the whole contract is that every `.ty` emits valid Python.
@@ -777,7 +818,6 @@ if [ "$N_UNVER" -gt 0 ]; then
 fi
 
 if [ "$status" -eq 0 ]; then
-    echo "PASS: $N_DIV divergence(s), all accounted for in the baseline."
-    echo "      Burn the baseline down: every entry is a VM bug."
+    echo "PASS: $N_DIV divergence(s), no unexpected results."
 fi
 exit "$status"

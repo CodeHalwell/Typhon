@@ -1,0 +1,18 @@
+# expect: tyc::interface_not_conforming
+# message: interface `Drawable`
+
+interface Drawable:
+    def draw(self) -> None
+
+
+class Button:
+    label: str
+
+
+impl Button:
+    # fix: def draw(self) -> None:
+    def render(self) -> None:
+        print(self.label)
+
+
+let widget: Drawable = Button(label="OK")

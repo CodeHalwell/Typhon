@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: function `bisect_left`
+from bisect import bisect_left
+
+# fix: let position = bisect_left([1, 3, 5], 4)
+let position = bisect_left([1, 3, 5])

@@ -1,0 +1,12 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `httpx.Client`: expected 0, got 1
+# dependencies: httpx
+
+import httpx
+
+let url: httpx.URL = httpx.URL("https://example.test")
+
+# fix: let client: httpx.Client = httpx.Client(base_url=url, http1=True, http2=False, trust_env=False)
+let client: httpx.Client = httpx.Client(url)
+assert client.base_url.host == "example.test"
+client.close()

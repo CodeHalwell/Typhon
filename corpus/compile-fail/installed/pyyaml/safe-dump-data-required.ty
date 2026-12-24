@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `safe_dump`: `data`
+# dependencies: PyYAML
+
+from yaml import safe_dump
+
+# fix: safe_dump({"value": 1})
+safe_dump()

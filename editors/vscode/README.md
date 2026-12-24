@@ -21,12 +21,12 @@ Language support for [Typhon](https://github.com/codehalwell/typhon) — a stati
 ## Install
 
 This extension is not yet on the VS Code Marketplace. Install it from a
-packaged `.vsix`:
+packaged `.vsix`. Use VS Code 1.138 or later and Node.js 22 or later for packaging. The package script fetches the same pinned `vsce` as CI.
 
 ```bash
 cd editors/vscode
-npm install
-npx @vscode/vsce package        # produces typhon-<version>.vsix
+npm ci
+npm run package        # produces typhon-<version>.vsix
 code --install-extension typhon-*.vsix
 ```
 
@@ -63,7 +63,7 @@ If `tyc` is not found the extension falls back to grammar-only highlighting.
 
 ```bash
 cd editors/vscode
-npm install
+npm ci
 npm run compile
 # Press F5 in VS Code to launch an Extension Development Host
 ```
@@ -82,8 +82,7 @@ VSCODE_EXECUTABLE=/usr/share/code/code TYC=../../tyc/target/release/tyc \
 To package a `.vsix`:
 
 ```bash
-npm install -g @vscode/vsce
-vsce package
+npm run package
 ```
 
 ## License

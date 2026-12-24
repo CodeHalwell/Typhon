@@ -1,0 +1,10 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'prot'
+
+class Server:
+    host: str
+    port: int = 443
+
+
+# fix: let api: Server = Server("example.org", port=80)
+let api: Server = Server("example.org", prot=80)

@@ -1,0 +1,10 @@
+# expect: tyc::type_mismatch
+# message: expected `str`, found `int`
+
+from sqlalchemy import create_engine
+
+let engine = create_engine("sqlite://")
+let connection = engine.connect()
+let result = connection.exec_driver_sql("SELECT 1")
+# fix: let rows: int = result.rowcount
+let rows: str = result.rowcount

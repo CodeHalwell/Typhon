@@ -116,7 +116,7 @@
     "compile": "tsc -p ./",
     "test:host": "npm run compile && sh test/host.sh",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package"
+    "package": "npx --yes @vscode/vsce@3.2.1 package"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

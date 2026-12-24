@@ -1,0 +1,15 @@
+# expect: tyc::type_mismatch
+# message: expected `typing.SupportsIndex
+# dependencies: numpy
+# run: offline
+
+import numpy as np
+from numpy import int64 as Dimension
+
+def allocate(n: np.int64, m: Dimension, dims: np.ndarray) -> None:
+    assert np.zeros(n).shape == (3,)
+    assert np.empty(dims).shape == (3, 2)
+    # fix: assert np.zeros((n, m)).shape == (3, 2)
+    assert np.zeros((n, "2")).shape == (3, 2)
+
+allocate(np.int64(3), Dimension(2), np.array([3, 2]))

@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `data`
+import statistics
+
+# fix: let average = statistics.mean([1, 2, 3])
+let average = statistics.mean()

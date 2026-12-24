@@ -45,7 +45,9 @@ impl TraderAccount:
             pos.cost_basis = 0
             return
 
-        if (pos.qty >= 0 and signed > 0) or (pos.qty <= 0 and signed < 0):
+        if (pos.qty > 0 and new_qty < 0) or (pos.qty < 0 and new_qty > 0):
+            pos.cost_basis = int(price)
+        elif (pos.qty >= 0 and signed > 0) or (pos.qty <= 0 and signed < 0):
             # Same-direction accumulation
             let prior_notional: int = pos.qty * pos.cost_basis
             let added_notional: int = signed * int(price)

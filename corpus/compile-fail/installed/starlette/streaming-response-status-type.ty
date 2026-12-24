@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `int`, found `str`
+# dependencies: starlette
+
+from starlette.responses import StreamingResponse
+
+# fix: StreamingResponse(iter(["ready"]), status_code=200)
+StreamingResponse(iter(["ready"]), status_code="200")

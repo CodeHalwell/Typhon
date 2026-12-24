@@ -1,0 +1,8 @@
+# expect: ty::invalid-explicit-return
+# message: Return type does not match returned value
+from urllib.parse import urlsplit
+
+
+def host(url: str) -> str:
+    # fix: return urlsplit(url).hostname or ""
+    return urlsplit(url).hostname

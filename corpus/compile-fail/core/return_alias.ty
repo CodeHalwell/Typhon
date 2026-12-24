@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: expected `Port`, found `str`
+
+type Port = int
+
+
+def port() -> Port:
+    # fix: return 443
+    return "443"

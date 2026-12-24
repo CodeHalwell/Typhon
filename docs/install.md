@@ -2,11 +2,11 @@
 
 This guide covers installing the `tyc` compiler binary on **macOS,
 Linux, and Windows**. Pre-built binaries ship on every GitHub Release
-since v0.3.0; the current release is
+since v0.3.0. These instructions use the published example
 [v1.0.0-beta.9](https://github.com/CodeHalwell/Typhon/releases/tag/v1.0.0-beta.9).
 If your platform isn't listed (FreeBSD, Linux MUSL, Windows ARM64),
 build from source — see the
-[Quick start](../README.md#quick-start) section of the README.
+[Get started](../README.md#get-started) section of the README.
 
 ## Supported platforms
 
@@ -25,15 +25,13 @@ under `gcompat` or build from source.
 
 ## Prerequisites
 
-- **CPython 3.13 or newer** at runtime. **This is a hard requirement** —
-  Typhon rejects any `[python] target` below 3.13 at config-load time
-  with `unsupported [python] target`. Valid values are `"3.13"`,
-  `"3.13t"` (free-threaded), `"3.14"`, `"3.14t"`. The bundled `init`
-  scaffold defaults to `"3.13"`. The emitted code is plain CPython —
-  there is no Typhon runtime to install.
-- macOS / Linux: `curl`, `tar`, and `shasum` or `sha256sum`. All ship
-  with the platform by default; on minimal Linux containers you may
-  need to install `tar` and `coreutils`.
+- **CPython 3.13 or newer** to run the emitted code. `tyc init` sets
+  `[python] target` to `"3.15"`. Choose `"3.13"` or `"3.14"` for an older
+  interpreter. All three targets support a `t` suffix for free-threaded
+  builds. Omitting `target` selects 3.13.
+- On macOS and Linux, install `curl`, `tar` and either `shasum` or
+  `sha256sum`. Automatic release selection requires `jq` or `python3`.
+  [Pin a release](#pinning-a-version) to skip that step.
 - Windows: PowerShell 5.1+ (built into Windows 10/11). `iwr` / `iex`
   are aliases for `Invoke-WebRequest` / `Invoke-Expression`.
 
@@ -41,6 +39,10 @@ under `gcompat` or build from source.
 > code. You only need Python to *run* the emitted `.py` output.
 
 ## One-line install
+
+The installers select the newest published preview until a stable v1 or
+later release is available. They then follow stable releases by default.
+Pin a tag to install a particular build, including a prerelease.
 
 ### macOS / Linux
 
@@ -53,7 +55,7 @@ The installer:
 1. Detects your OS + CPU architecture and chooses the matching tarball
    (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
    `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu`).
-2. Resolves the latest GitHub Release tag via the GitHub API.
+2. Selects a release through the GitHub API unless you specify a tag.
 3. Downloads `tyc-<version>-<target>.tar.gz` and the matching
    `SHA256SUMS` file from the release assets.
 4. Verifies the SHA-256 checksum with `shasum -a 256 -c` (macOS) or
@@ -62,12 +64,12 @@ The installer:
    signed build provenance with `gh attestation verify` — see
    [Verifying a download](#verifying-a-download).
 6. Checks that the archive holds only regular files and directories
-   under relative paths, extracts it, and installs `tyc` to
+   under relative paths, extracts it, checks the staged executable reports the requested version, and installs `tyc` to
    `$HOME/.local/bin` by default (no `sudo` needed).
 7. On macOS only: clears the `com.apple.quarantine` extended attribute
    so Gatekeeper doesn't prompt you on first run.
 
-Re-running the script upgrades to the latest release in place.
+Re-running the script upgrades in place.
 
 ### Windows (PowerShell)
 
@@ -80,21 +82,21 @@ The installer:
 1. Detects your CPU architecture and chooses the matching zip
    (`x86_64-pc-windows-msvc` today; ARM64 is not yet a pre-built
    target — build from source).
-2. Resolves the latest GitHub Release tag via the GitHub API.
+2. Selects a release through the GitHub API unless you specify a tag.
 3. Downloads `tyc-<version>-<target>.zip` and the matching
    `SHA256SUMS` file from the release assets.
 4. Verifies the SHA-256 checksum using `Get-FileHash`.
 5. If the GitHub CLI (`gh`) is on your `PATH`, verifies the archive's
    signed build provenance with `gh attestation verify` — see
    [Verifying a download](#verifying-a-download).
-6. Extracts the zip and installs `tyc.exe` to
+6. Extracts the zip, checks the staged executable reports the requested version and installs `tyc.exe` to
    `%LOCALAPPDATA%\Programs\Typhon\` by default (no admin rights
    needed).
 7. Adds the install directory to your **user-level** `PATH` via
    `[Environment]::SetEnvironmentVariable`. Open a new terminal for
    the PATH change to take effect.
 
-Re-running the script upgrades to the latest release in place.
+Re-running the script upgrades in place.
 
 ### Pinning a version
 
@@ -167,15 +169,19 @@ first always and the second when they can.
 SHA-256 of every archive. Download it next to the archive and compare:
 
 ```bash
-# Set this to the exact archive you downloaded.
+# Example for Linux x86_64. Set archive to the exact filename you downloaded.
 archive='tyc-1.0.0-beta.9-x86_64-unknown-linux-gnu.tar.gz'
-# On macOS replace sha256sum with shasum -a 256.
-awk -v file="$archive" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum -c -
+# On macOS, replace sha256sum -c - with shasum -a 256 -c -.
+awk -v archive="$archive" '
+  $2 == archive { matches++; hash = $1 }
+  END { if (matches != 1) exit 1; print hash "  " archive }
+' SHA256SUMS | sha256sum -c -
 ```
 
-This catches a corrupted or truncated download. It does not protect
-against a tampered release, because `SHA256SUMS` comes from the same
-place as the archive.
+Continue only if the command succeeds and prints `OK` for your exact
+filename. Missing or duplicate entries fail verification. A checksum
+alone cannot establish provenance because `SHA256SUMS` comes from the
+same place as the archive.
 
 **2. Build provenance.** Releases **after v1.0.0-beta.7** also carry a
 signed [build-provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations)
@@ -184,12 +190,14 @@ for every archive, produced by the release workflow itself. With the
 (`gh auth login`):
 
 ```bash
-gh attestation verify tyc-<version>-<target>.tar.gz --repo CodeHalwell/Typhon
+gh attestation verify "$archive" --repo CodeHalwell/Typhon
 ```
 
 (Use the `.zip` name on Windows.) Success means the archive was built
 by a GitHub Actions run in `CodeHalwell/Typhon`; the output names the
-workflow and the source commit.
+workflow and the source commit. For tags after `v1.0.0-beta.8`, also pass
+`--source-ref refs/tags/<tag> --signer-workflow CodeHalwell/Typhon/.github/workflows/release.yml`
+to bind the check to the release tag and workflow.
 
 The installers run this check for you when `gh` is on your `PATH`:
 
@@ -230,43 +238,55 @@ list while Typhon is pre-1.0.)
 2. Download the archive and the `SHA256SUMS` file.
 3. Verify the checksum:
 
-   On macOS and Linux, set `archive` and run the [checksum command](#verifying-a-download) above. Continue only if it reports `OK` for that archive.
+   macOS / Linux:
+
+   Follow the [checksum instructions](#verifying-a-download) above. Use your
+   exact archive filename and keep `archive` set for extraction.
 
    Windows:
 
    ```powershell
-   $name = 'tyc-1.0.0-beta.9-x86_64-pc-windows-msvc'  # use your release
+   $name = 'tyc-1.0.0-beta.9-x86_64-pc-windows-msvc'
    $archive = "$name.zip"
-   $line = Get-Content SHA256SUMS | Where-Object { $_.EndsWith("  $archive") }
-   $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash
-   if (!$line -or $actual -ne ($line -split '\s+')[0]) { throw 'Checksum mismatch' }
+   $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash
+   $lines = @(Get-Content -LiteralPath SHA256SUMS -ErrorAction Stop |
+       Where-Object { $_.EndsWith("  $archive", [StringComparison]::Ordinal) })
+   if ($lines.Count -ne 1 -or $hash -ne ($lines[0] -split '\s+')[0]) {
+       throw 'Missing, duplicate or incorrect checksum'
+   }
    ```
 
    For releases after v1.0.0-beta.7, also check the build provenance
    (see [Verifying a download](#verifying-a-download)):
 
    ```bash
-   gh attestation verify tyc-<version>-<target>.tar.gz --repo CodeHalwell/Typhon
+   gh attestation verify "$archive" --repo CodeHalwell/Typhon
    ```
 
-4. Extract and move the binary onto your `PATH`:
+4. Extract the verified archive. These examples use beta.9. For another release, change the expected version to match your download.
 
    macOS / Linux:
 
    ```bash
    tar -xzf "$archive" &&
    mkdir -p "$HOME/.local/bin" &&
-   mv "${archive%.tar.gz}/tyc" "$HOME/.local/bin/tyc" &&
-   chmod +x "$HOME/.local/bin/tyc"
+   chmod +x "${archive%.tar.gz}/tyc" &&
+   version=$("${archive%.tar.gz}/tyc" --version) &&
+   [ "$version" = "tyc 1.0.0-beta.9" ] &&
+   mv "${archive%.tar.gz}/tyc" "$HOME/.local/bin/tyc"
    ```
 
    Windows (PowerShell):
 
    ```powershell
    Expand-Archive -LiteralPath $archive -DestinationPath . -ErrorAction Stop
+   $version = & ".\$name\tyc.exe" --version
+   if ($LASTEXITCODE -ne 0 -or $version -ne 'tyc 1.0.0-beta.9') {
+       throw 'Unexpected compiler version'
+   }
    $install = "$env:LOCALAPPDATA\Programs\Typhon"
-   New-Item -ItemType Directory -Path $install -Force | Out-Null
-   Copy-Item ".\$name\tyc.exe" $install
+   New-Item -ItemType Directory -Path $install -Force -ErrorAction Stop | Out-Null
+   Copy-Item -LiteralPath ".\$name\tyc.exe" -Destination $install -ErrorAction Stop
    ```
 
 5. **macOS only — clear the Gatekeeper quarantine attribute.** macOS

@@ -1,6 +1,8 @@
 from __future__ import annotations
-from typhon_runtime import Ok, Err, Result
+
 import dataclasses
+
+from typhon_runtime import Err, Ok, Result
 from typhon_runtime import Err as __typhon_Err__
 
 
@@ -11,7 +13,7 @@ class ParseError:
 
 
 def parse_port(raw: str) -> Result[int, ParseError]:
-    if not raw.isdigit():
+    if not raw.isascii() or not raw.isdigit():
         return Err(ParseError(field="port", reason=f"not a number: {raw}"))
     n: int = int(raw)
     if n < 1 or n > 65535:

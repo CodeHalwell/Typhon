@@ -299,9 +299,10 @@ impl Rect:
 
 ## `tyc::not_a_context_manager`
 
-The subject of a `with` (or `async with`) is a class from this module that
-lacks `__enter__` / `__exit__` (or `__aenter__` / `__aexit__`). CPython raises
-`TypeError` at the `with` statement.
+The subject of `with` lacks `__enter__` or `__exit__`. For `async with`,
+the required methods are `__aenter__` and `__aexit__`. The check applies to
+concrete built-in values such as `bool` and to locally defined classes with
+known ancestry. CPython raises `TypeError` at the `with` statement.
 
 ```python
 class Plain:

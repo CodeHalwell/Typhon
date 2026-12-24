@@ -1,0 +1,8 @@
+# expect: ty::invalid-argument-type
+# message: function `sleep`
+import asyncio
+
+
+async def pause() -> None:
+    # fix: await asyncio.sleep(1.0)
+    await asyncio.sleep("1")

@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `bytes`, found `bytes | None`
+
+from redis import Redis
+
+let cache = Redis()
+# fix: let value: bytes? = cache.get("color")
+let value: bytes = cache.get("color")

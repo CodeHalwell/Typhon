@@ -58,7 +58,7 @@ installed.
 cd examples/apps/01-task-scheduler
 tyc check src/        # parse + resolve + type-check
 tyc build             # emit clean Python to build/
-python build/main.py  # run it (after `tyc sync` for runtime deps)
+uv run python build/main.py  # use the project environment
 ```
 
 ## Reading the source

@@ -1,0 +1,11 @@
+# expect: tyc::frozen_assign
+# message: frozen class `Label`
+
+class Label frozen:
+    text: str
+
+
+mut label: Label = Label(text="old")
+# fix: label = Label(text="new")
+label.text = "new"
+print(label.text)

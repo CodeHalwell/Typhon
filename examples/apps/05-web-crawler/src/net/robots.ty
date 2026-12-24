@@ -15,7 +15,7 @@ pub class RobotsRules:
 
 pub class RobotsCache:
     rules: dict[str, RobotsRules]
-    lock: asyncio.Lock
+    locks: dict[str, asyncio.Lock]
 
 
 def _parse_robots(text: str, user_agent: str) -> list[str]:
@@ -39,7 +39,7 @@ def _parse_robots(text: str, user_agent: str) -> list[str]:
 
 pub def host_of(url: Url) -> Host:
     let parsed = urlparse(str(url))
-    return Host(parsed.netloc)
+    return Host(f"{parsed.scheme}://{parsed.netloc}")
 
 
 pub def path_of(url: Url) -> str:
@@ -56,33 +56,29 @@ impl RobotsCache:
         config: CrawlConfig,
     ) -> RobotsRules:
         let key: str = str(host)
-        async with self.lock:
+        let lock: asyncio.Lock = self.locks.setdefault(key, asyncio.Lock())
+        async with lock:
             let existing: RobotsRules? = self.rules.get(key)
             if existing is not None:
                 return existing
-
-        # Fetch outside the lock so other hosts can proceed in parallel.
-        let robots_url: str = f"https://{key}/robots.txt"
-        mut disallows: list[str] = []
-        try:
-            let resp: httpx.Response = await client.get(
-                robots_url,
-                headers={"User-Agent": config.user_agent},
-                timeout=config.fetch_timeout_seconds,
+            mut disallows: list[str] = []
+            try:
+                let resp: httpx.Response = await client.get(
+                    f"{key}/robots.txt",
+                    headers={"User-Agent": config.user_agent},
+                    timeout=config.fetch_timeout_seconds,
+                )
+                if resp.status_code == 200:
+                    disallows = _parse_robots(resp.text, config.user_agent)
+                elif resp.status_code not in (404, 410):
+                    disallows = ["/"]
+            except httpx.RequestError:
+                disallows = ["/"]
+            let rules: RobotsRules = RobotsRules(
+                host=host, disallows=disallows, fetched=True,
             )
-            if resp.status_code == 200:
-                disallows = _parse_robots(resp.text, config.user_agent)
-        except Exception:
-            pass
-
-        let rules: RobotsRules = RobotsRules(
-            host=host,
-            disallows=disallows,
-            fetched=True,
-        )
-        async with self.lock:
             self.rules[key] = rules
-        return rules
+            return rules
 
     def is_allowed(self, rules: RobotsRules, url: Url) -> bool:
         let path: str = path_of(url)
@@ -93,4 +89,4 @@ impl RobotsCache:
 
 
 pub def new_robots_cache() -> RobotsCache:
-    return RobotsCache(rules={}, lock=asyncio.Lock())
+    return RobotsCache(rules={}, locks={})

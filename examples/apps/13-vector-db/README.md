@@ -51,7 +51,7 @@ A production-shaped in-memory vector database with:
 cd examples/apps/13-vector-db
 tyc check src/
 tyc build
-python build/main.py
+uv run python build/main.py
 # in another shell:
 curl -X POST localhost:8001/collections \
      -H 'content-type: application/json' \

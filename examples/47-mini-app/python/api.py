@@ -1,12 +1,14 @@
 from __future__ import annotations
-from typhon_runtime import Ok, Err, Result
+
 import os
 from pathlib import Path
-from anthropic import Anthropic
-from fastapi import FastAPI, HTTPException, Depends
+
 from agent import Agent
+from anthropic import Anthropic
+from fastapi import Depends, FastAPI, HTTPException
 from models import AskRequest, AskResponse, NoteOut
 from store import NoteStore, open_store
+from typhon_runtime import Err, Ok
 
 DB_PATH: Path = Path(os.environ.get("NOTES_DB", "/tmp/typhon-notes.db"))
 
@@ -17,15 +19,15 @@ def _require_api_key() -> str:
         raise RuntimeError(
             "ANTHROPIC_API_KEY is not set — refusing to start without a real API key"
         )
-    if len(key) == 0:
+    if not key.strip():
         raise RuntimeError(
             "ANTHROPIC_API_KEY is empty — refusing to start without a real API key"
         )
     return key
 
 
-store: NoteStore = open_store(DB_PATH)
 client: Anthropic = Anthropic(api_key=_require_api_key())
+store: NoteStore = open_store(DB_PATH)
 agent: Agent = Agent(client=client, store=store)
 app: FastAPI = FastAPI(title="Typhon Research Assistant")
 

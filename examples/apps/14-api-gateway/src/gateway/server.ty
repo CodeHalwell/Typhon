@@ -95,12 +95,15 @@ def _collect_upstreams(state: AppState) -> list[Upstream]:
     return out
 
 
-pub def reload_routes(state: AppState) -> Result[int, str]:
-    match load_routes_file(state.config.routes_path):
+pub async def reload_routes(state: AppState) -> Result[int, str]:
+    match await asyncio.to_thread(load_routes_file, state.config.routes_path):
         case Ok(pair):
             let (table, balancers) = pair
             state.core.table = table
             state.core.balancers = balancers
+            let registry: HealthRegistry? = state.health
+            if registry is not None:
+                registry.upstreams = _collect_upstreams(state)
             return Ok(len(table.routes))
         case Err(le):
             return Err(f"{le.path}: {le.reason}")
@@ -155,8 +158,8 @@ pub def build_app(config: GatewayConfig) -> FastAPI:
         return Response(content=body, media_type="text/plain; version=0.0.4")
 
     @app.post("/_gateway/reload")
-    def reload_endpoint() -> ReloadResponse:
-        match reload_routes(state):
+    async def reload_endpoint() -> ReloadResponse:
+        match await reload_routes(state):
             case Ok(n):
                 return ReloadResponse(ok=True, routes_loaded=n, error=None)
             case Err(msg):
@@ -175,6 +178,7 @@ pub def build_app(config: GatewayConfig) -> FastAPI:
             client_id=_client_id_from(headers),
             method=request.method,
             path="/" + full_path,
+            query=str(request.url.query),
             headers=headers,
             body=raw_body,
         )

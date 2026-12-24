@@ -32,6 +32,7 @@ pub mod ffi;
 pub mod hashes;
 pub mod interp;
 pub mod limits;
+mod list_sort;
 pub mod oom;
 mod osrandom;
 pub(crate) mod pydict;
@@ -4064,6 +4065,122 @@ except ValueError as e:
     }
 
     #[test]
+    fn typed_unpack_consumes_an_iterator_once_and_stops_after_an_excess_item() {
+        let src = r#"
+def values():
+    yield 4
+    yield 5
+
+let (first: int, second: int) = values()
+let (single: int,) = iter([7])
+if (first, second, single) != (4, 5, 7):
+    raise AssertionError("incorrect typed unpack")
+let items = iter([1, 2, 3, 4])
+try:
+    let (left: int, right: int) = items
+    raise AssertionError("accepted an extra item")
+except ValueError:
+    if next(items) != 4:
+        raise AssertionError("drained the iterator")
+try:
+    let (a: int, b: int) = [1]
+    raise AssertionError("accepted a short sequence")
+except ValueError:
+    pass
+"#;
+        assert_eq!(run_capturing(src).unwrap(), 0);
+    }
+
+    #[test]
+    fn context_manager_unwinds_entered_items_on_header_failure() {
+        let src = r#"
+mut events: list[str] = []
+class Guard:
+    name: str
+impl Guard:
+    def __enter__(self):
+        events.append("enter " + self.name)
+        if self.name == "fails":
+            raise RuntimeError("entry")
+        return [1]
+    def __exit__(self, kind, error, trace):
+        events.append("exit " + self.name)
+        if self.name == "suppress":
+            return kind == ValueError
+        if self.name == "replace":
+            raise RuntimeError("exit")
+        if self.name == "outer" and kind != RuntimeError:
+            raise AssertionError("wrong exception passed to outer exit")
+        return False
+
+with Guard("suppress") as (a, b):
+    raise AssertionError("entered despite wrong arity")
+try:
+    with Guard("outer"), Guard("fails"):
+        raise AssertionError("entered despite failing manager")
+except RuntimeError:
+    pass
+try:
+    with Guard("outer"), Guard("replace"):
+        raise ValueError("body")
+except RuntimeError:
+    pass
+if events != ["enter suppress", "exit suppress", "enter outer", "enter fails", "exit outer", "enter outer", "enter replace", "exit replace", "exit outer"]:
+    raise AssertionError(str(events))
+"#;
+        assert_eq!(run_capturing(src).unwrap(), 0);
+    }
+
+    #[test]
+    fn context_manager_requires_the_requested_protocol_before_entering() {
+        let src = r#"
+import asyncio
+class Half:
+    pass
+impl Half:
+    def __enter__(self):
+        raise AssertionError("called enter before checking exit")
+class Sync:
+    pass
+impl Sync:
+    def __enter__(self):
+        raise AssertionError("used synchronous enter for async with")
+    def __exit__(self, *args):
+        pass
+class BadAsync:
+    pass
+impl BadAsync:
+    def __aenter__(self):
+        return 1
+    async def __aexit__(self, *args):
+        raise AssertionError("exit after failed enter")
+class BadExit:
+    pass
+impl BadExit:
+    async def __aenter__(self):
+        return 1
+    def __aexit__(self, *args):
+        return False
+
+try:
+    with Half():
+        raise AssertionError("accepted a missing exit")
+except TypeError:
+    pass
+async def use():
+    for cm in [Sync(), BadAsync(), BadExit()]:
+        try:
+            async with cm:
+                pass
+            raise AssertionError("accepted invalid async protocol")
+        except TypeError:
+            pass
+asyncio.run(use())
+"#;
+        assert_eq!(run_capturing(src).unwrap(), 0);
+    }
+
+    #[test]
     fn user_dict_pop_rejects_a_second_default() {
         let src = r#"
 from collections import UserDict
@@ -5577,6 +5694,33 @@ def main() -> None:
             raise ValueError(f"strict message should name the span: {e}")
 
 main()
+"#;
+        assert_eq!(run_capturing(src).unwrap(), 0);
+    }
+
+    #[test]
+    fn vm_date_accepts_index_and_format_keyword() {
+        let src = r#"
+from datetime import date, datetime
+from enum import IntEnum
+
+class Year(IntEnum):
+    Leap = 2024
+
+plain class February:
+    def __index__(self) -> int:
+        return 2
+
+let day = date(Year.Leap, February(), 29)
+assert day.strftime(format="%Y-%m-%d") == "2024-02-29"
+assert day.replace(month=February()).month == 2
+assert datetime(Year.Leap, February(), True).strftime(format="%Y-%m-%d") == "2024-02-01"
+assert date(True, True, True).isoformat() == "0001-01-01"
+try:
+    date(2024, 2.0, 1)
+    raise ValueError("a float must not be truncated")
+except TypeError:
+    pass
 "#;
         assert_eq!(run_capturing(src).unwrap(), 0);
     }

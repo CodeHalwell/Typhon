@@ -1,0 +1,7 @@
+# expect: tyc::not_a_context_manager
+# message: __aenter__
+
+async def process(messages: list[str]) -> None:
+    # fix: if messages:
+    async with messages:
+        print(messages)

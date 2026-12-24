@@ -1,0 +1,11 @@
+# expect: tyc::use_of_uninitialised
+# message: `fee` may be used before
+
+def price(member: bool) -> int:
+    let fee: int
+    if member:
+        fee = 5
+    else:
+        # fix: fee = 10
+        pass
+    return fee

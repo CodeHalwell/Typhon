@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `float | None`, found `str`
+# dependencies: click
+
+from click import IntRange
+
+# fix: IntRange(min=0)
+IntRange(min="0")

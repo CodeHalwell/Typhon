@@ -5390,26 +5390,60 @@ impl Interpreter {
             }
         }
         let mut kwargs: Vec<(String, Value)> = Vec::with_capacity(c.arguments.keywords.len());
-        for kw in c.arguments.keywords.iter() {
-            match &kw.arg {
-                Some(name) => {
-                    kwargs.push((name.as_str().to_owned(), self.eval_expr(&kw.value, env)?));
-                }
-                None => {
-                    // **kwargs spread
-                    let v = self.eval_expr(&kw.value, env)?;
-                    let Some(pairs) = self.mapping_pairs(&v)? else {
-                        return Err(type_error("** argument must be a mapping"));
-                    };
-                    for (k, val) in pairs {
-                        if let HashKey::Str(s) = k {
-                            kwargs.push(((*s).clone(), val));
-                        } else {
-                            return Err(type_error("keywords must be strings"));
-                        }
+        if c.arguments.keywords.iter().all(|kw| kw.arg.is_some()) {
+            for kw in &c.arguments.keywords {
+                let name = kw.arg.as_ref().unwrap().as_str();
+                kwargs.push((name.to_owned(), self.eval_expr(&kw.value, env)?));
+            }
+            return Ok((args, kwargs));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut insert = |key: String, value: Value| -> Result<(), Unwind> {
+            if !seen.insert(key.clone()) {
+                return Err(type_error(format!(
+                    "got multiple values for keyword argument '{key}'"
+                )));
+            }
+            kwargs.push((key, value));
+            Ok(())
+        };
+        // CPython evaluates a contiguous group of named arguments before
+        // merging it with preceding ** mappings. Stop before evaluating
+        // the next mapping if that merge finds a duplicate.
+        let mut named = Vec::new();
+        let mut nonstring_key = false;
+        let mut other_keys = std::collections::HashSet::new();
+        for kw in &c.arguments.keywords {
+            if let Some(name) = &kw.arg {
+                let value = self.eval_expr(&kw.value, env)?;
+                named.push((name.as_str().to_owned(), value));
+                continue;
+            }
+            for (key, value) in named.drain(..) {
+                insert(key, value)?;
+            }
+            let value = self.eval_expr(&kw.value, env)?;
+            let Some(pairs) = self.mapping_pairs(&value)? else {
+                return Err(type_error("** argument must be a mapping"));
+            };
+            for (key, value) in pairs {
+                if let HashKey::Str(text) = key {
+                    insert((*text).clone(), value)?;
+                } else {
+                    nonstring_key = true;
+                    // DICT_MERGE still rejects duplicate non-string keys.
+                    // The final call validates the remaining key types.
+                    if !other_keys.insert(key) {
+                        return Err(type_error("keywords must be strings"));
                     }
                 }
             }
+        }
+        for (key, value) in named {
+            insert(key, value)?;
+        }
+        if nonstring_key {
+            return Err(type_error("keywords must be strings"));
         }
         Ok((args, kwargs))
     }
@@ -6030,6 +6064,12 @@ impl Interpreter {
                 kwargs_left.shift_remove(name)
             };
             if let Some(v) = pos_iter.next() {
+                if by_keyword.is_some() {
+                    return Err(type_error(format!(
+                        "{}() got multiple values for argument '{name}'",
+                        f.effective_qualname()
+                    )));
+                }
                 env.set(name, v);
             } else if let Some(v) = by_keyword {
                 env.set(name, v);
@@ -9512,24 +9552,37 @@ impl Interpreter {
     }
 
     fn assign_unpack(&mut self, elts: &[Expr], value: Value, env: &EnvRef) -> Result<(), Unwind> {
+        let star_idx = elts.iter().position(|e| matches!(e, Expr::Starred(_)));
         let mut items: Vec<Value> = match value {
             Value::Tuple(t) => t.as_ref().clone(),
             Value::List(l) => l.borrow().clone(),
             other => {
-                // Iterate.
                 let iter = self.make_iter(other)?;
                 let mut out = Vec::new();
-                self.drain_iter(&iter, &mut out)?;
+                if star_idx.is_some() {
+                    self.drain_iter(&iter, &mut out)?;
+                } else {
+                    // Python reads one extra item to prove an excess. Do not
+                    // consume the rest of a shared (possibly infinite) iterator.
+                    for _ in 0..=elts.len() {
+                        let Some(v) = self.iter_next(&iter)? else {
+                            break;
+                        };
+                        out.push(v);
+                    }
+                }
                 out
             }
         };
-        // Look for a starred target.
-        let star_idx = elts.iter().position(|e| matches!(e, Expr::Starred(_)));
         if let Some(s) = star_idx {
             let before = s;
             let after = elts.len() - s - 1;
             if items.len() < before + after {
-                return Err(value_error("not enough values to unpack"));
+                return Err(value_error(format!(
+                    "not enough values to unpack (expected at least {}, got {})",
+                    before + after,
+                    items.len()
+                )));
             }
             let mid_count = items.len() - before - after;
             let after_items: Vec<Value> = items.drain(items.len() - after..).collect();
@@ -9544,9 +9597,15 @@ impl Interpreter {
             }
             Ok(())
         } else {
-            if items.len() != elts.len() {
+            if items.len() > elts.len() {
                 return Err(value_error(format!(
-                    "expected {} values to unpack, got {}",
+                    "too many values to unpack (expected {})",
+                    elts.len()
+                )));
+            }
+            if items.len() < elts.len() {
+                return Err(value_error(format!(
+                    "not enough values to unpack (expected {}, got {})",
                     elts.len(),
                     items.len()
                 )));
@@ -11321,110 +11380,111 @@ impl Interpreter {
 
     // ── with ───────────────────────────────────────────────────────────────
 
+    fn context_method(&mut self, cm: &Value, name: &str, is_async: bool) -> Result<Value, Unwind> {
+        self.get_attr(cm, name).map_err(|error| {
+            if !crate::builtins::is_attribute_error_unwind(&error) {
+                return error;
+            }
+            let protocol = if is_async { "asynchronous " } else { "" };
+            let detail = if matches!(name, "__exit__" | "__aexit__") {
+                format!(" (missed {name} method)")
+            } else {
+                String::new()
+            };
+            type_error(format!(
+                "'{}' object does not support the {protocol}context manager protocol{detail}",
+                await_type_name(cm)
+            ))
+        })
+    }
+
+    fn call_context_method(
+        &mut self,
+        method: Value,
+        args: Vec<Value>,
+        name: &str,
+        is_async: bool,
+    ) -> Result<Value, Unwind> {
+        let result = self.call_value(method, args, &[])?;
+        if !is_async {
+            return Ok(result);
+        }
+        if !self.is_awaitable(&result) {
+            return Err(type_error(format!(
+                "'async with' received an object from {name} that does not implement __await__: {}",
+                await_type_name(&result)
+            )));
+        }
+        self.force_awaitable(result)
+    }
+
     fn exec_with(&mut self, w: &ast::StmtWith, env: &EnvRef) -> Result<(), Unwind> {
-        // `async with` shares the sync path: `__aenter__` / `__aexit__` are
-        // preferred when present, and awaitable results are forced (the VM
-        // runs awaits sequentially).
-        let is_async = w.is_async;
-        // Each context-manager value must support .__enter__ / .__exit__.
-        // Re-entering a generator suspended inside the body skips the
-        // `__enter__` phase: the managers are already entered.
-        let entered: Vec<Value> = match self.pop_resume_frame() {
-            Some(ResumeFrame::WithBody { entered }) => entered,
+        let (enter_name, exit_name) = if w.is_async {
+            ("__aenter__", "__aexit__")
+        } else {
+            ("__enter__", "__exit__")
+        };
+        let (mut exits, resume) = match self.pop_resume_frame() {
+            Some(ResumeFrame::WithBody { exits }) => (exits, true),
             Some(other) => return Err(resume_mismatch(&other)),
-            None => {
-                let mut entered: Vec<Value> = Vec::with_capacity(w.items.len());
+            None => (Vec::with_capacity(w.items.len()), false),
+        };
+        // Each item behaves like a nested with-statement. Failures in a
+        // later header or in destructuring an entry value must unwind every
+        // manager that has already entered, even if the body never ran.
+        let mut pending = (|| {
+            if !resume {
                 for item in &w.items {
                     let cm = self.eval_expr(&item.context_expr, env)?;
-                    // An `@asynccontextmanager` factory call arrives as a
-                    // coroutine thunk; force it before probing the protocol.
-                    let cm = if matches!(cm, Value::Coroutine(_)) {
-                        self.force_awaitable(cm)?
-                    } else {
-                        cm
-                    };
-                    // Strict context-manager protocol: __enter__ must exist.
-                    // The file shim in `ffi.rs` returns the file object itself
-                    // from __enter__, so a `with open(...) as f:` block binds
-                    // `f` to the file. A value without the protocol (a bare
-                    // generator missing its `@contextmanager`, an int, …) is
-                    // CPython's TypeError, not an AttributeError.
-                    let enter = if is_async {
-                        self.get_attr(&cm, "__aenter__")
-                            .or_else(|_| self.get_attr(&cm, "__enter__"))
-                    } else {
-                        self.get_attr(&cm, "__enter__")
-                    };
-                    let enter = match enter {
-                        Ok(e) => e,
-                        Err(e) if crate::builtins::is_attribute_error_unwind(&e) => {
-                            let tn = match &cm {
-                                Value::Instance(i) => i.class.name.clone(),
-                                other => other.type_name().to_owned(),
-                            };
-                            return Err(type_error(format!(
-                                "'{tn}' object does not support the {}context manager protocol",
-                                if is_async { "asynchronous " } else { "" }
-                            )));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let val = self.call_value(enter, vec![], &[])?;
-                    let val = self.force_awaitable(val)?;
-                    if let Some(t) = &item.optional_vars {
-                        self.assign_target(t, val, env, None)?;
+                    let enter = self.context_method(&cm, enter_name, w.is_async)?;
+                    let exit = self.context_method(&cm, exit_name, w.is_async)?;
+                    let value = self.call_context_method(enter, vec![], enter_name, w.is_async)?;
+                    exits.push(exit);
+                    if let Some(target) = &item.optional_vars {
+                        self.assign_target(target, value, env, None)?;
                     }
-                    entered.push(cm);
                 }
-                entered
             }
-        };
-        let mut body_res = self.exec_block(&w.body, env);
-        if let Err(Unwind::Yield(v)) = body_res {
-            // Suspended inside the body: `__exit__` runs when the generator
-            // resumes and the body completes (or is closed).
-            self.record_suspend(ResumeFrame::WithBody { entered });
-            return Err(Unwind::Yield(v));
+            self.exec_block(&w.body, env)
+        })();
+        if let Err(Unwind::Yield(value)) = pending {
+            self.record_suspend(ResumeFrame::WithBody { exits });
+            return Err(Unwind::Yield(value));
         }
-        // Call __exit__ on each, in reverse order. When the body raised, pass
-        // the exception info `(exc_type, exc_value, None)` and honour a truthy
-        // return value by SUPPRESSING the exception (CPython protocol).
-        for cm in entered.into_iter().rev() {
-            let exit_attr = if is_async {
-                self.get_attr(&cm, "__aexit__")
-                    .or_else(|_| self.get_attr(&cm, "__exit__"))
-            } else {
-                self.get_attr(&cm, "__exit__")
+        for exit in exits.into_iter().rev() {
+            let (kind, value) = match &pending {
+                Err(Unwind::Exception(exc)) => {
+                    self.active_exceptions.push(exc.clone());
+                    let kind = match &exc.value {
+                        Some(Value::Instance(i)) => Value::Class(i.class.clone()),
+                        _ => crate::builtins::make_builtin_type(&exc.kind),
+                    };
+                    (kind, exception_binding_value(exc))
+                }
+                _ => (Value::None, Value::None),
             };
-            if let Ok(exit) = exit_attr {
-                let (et, ev) = match &body_res {
-                    Err(Unwind::Exception(exc)) => {
-                        let value = match &exc.value {
-                            Some(v) => v.clone(),
-                            None => Value::Exception {
-                                kind: Rc::new(exc.kind.clone()),
-                                message: Rc::new(exc.message.clone()),
-                                args: Rc::new(exc_fallback_args(&exc.message)),
-                                chain: None,
-                            },
-                        };
-                        let etype = match &exc.value {
-                            Some(Value::Instance(i)) => Value::Class(i.class.clone()),
-                            _ => crate::builtins::make_builtin_type(&exc.kind),
-                        };
-                        (etype, value)
-                    }
-                    _ => (Value::None, Value::None),
-                };
-                let raised = matches!(&body_res, Err(Unwind::Exception(_)));
-                let suppressed = self.call_value(exit, vec![et, ev, Value::None], &[])?;
-                let suppressed = self.force_awaitable(suppressed)?;
-                if raised && self.is_truthy(&suppressed)? {
-                    body_res = Ok(());
+            let result = self.call_context_method(
+                exit,
+                vec![kind, value, Value::None],
+                exit_name,
+                w.is_async,
+            );
+            // Only exceptions can be suppressed. An exit hook (or even
+            // its result's __bool__) can raise; outer managers must see
+            // that new exception instead of skipping the rest of cleanup.
+            if let Err(Unwind::Exception(exc)) = &pending {
+                let suppress = result.and_then(|v| self.is_truthy(&v));
+                self.active_exceptions.pop();
+                match suppress {
+                    Ok(true) => pending = Ok(()),
+                    Ok(false) => {}
+                    Err(error) => pending = chain_context(Err(error), exc),
                 }
+            } else if let Err(error) = result {
+                pending = Err(error);
             }
         }
-        body_res
+        pending
     }
 
     // ── match ──────────────────────────────────────────────────────────────
@@ -13448,7 +13508,7 @@ fn int_true_div(a: &VmInt, b: &VmInt) -> Result<f64, Unwind> {
     use num_integer::Integer;
     use num_traits::{ToPrimitive, Zero};
     let (a, b) = (a.to_bigint(), b.to_bigint());
-    let negative = a.is_negative() != b.is_negative() && !a.is_zero();
+    let negative = a.is_negative() != b.is_negative();
     let (a, b) = (a.abs(), b.abs());
     let exact = |n: &BigInt| n.bits() <= 53;
     let magnitude = if exact(&a) && exact(&b) {

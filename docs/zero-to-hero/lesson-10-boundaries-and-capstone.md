@@ -200,7 +200,7 @@ That's the Typhon value proposition in ~50 lines: the type system did the bookke
 You now know enough to write real Typhon. To go deeper:
 
 - **The numbered programming guides** ([`docs/guides/`](../guides/README.md)) — one focused chapter per feature, each with the emitted Python and diagnostics.
-- **The example corpus** ([`examples/`](../../examples/)) — runnable exercises plus 15 production-shaped multi-file apps under [`examples/apps/`](../../examples/apps/).
+- **The example corpus** ([`examples/`](../../examples/)) — runnable exercises plus 16 multi-file apps under [`examples/apps/`](../../examples/apps/).
 - **The language reference** ([`docs/language.md`](../language.md)) — the canonical spec.
 - **The cheatsheet** ([`docs/cheatsheet.md`](../cheatsheet.md) or `tyc cheatsheet`) and the **CLI reference** ([`docs/cli.md`](../cli.md)).
 - **`tyc explain <code>`** — your in-terminal tutor for any diagnostic.

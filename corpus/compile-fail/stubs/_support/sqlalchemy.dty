@@ -1,0 +1,17 @@
+# Synchronous Core engine and driver SQL.
+class CursorResult:
+    rowcount: int
+
+class Connection:
+    pass
+
+impl Connection:
+    def exec_driver_sql(self, statement: str) -> sqlalchemy.CursorResult: ...
+
+class Engine:
+    pass
+
+impl Engine:
+    def connect(self) -> sqlalchemy.Connection: ...
+
+def create_engine(url: str, *, echo: bool = False) -> sqlalchemy.Engine: ...

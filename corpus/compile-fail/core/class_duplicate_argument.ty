@@ -1,0 +1,10 @@
+# expect: tyc::duplicate_argument
+# message: multiple values for argument `port`
+
+class Address:
+    host: str
+    port: int
+
+
+# fix: let address = Address("localhost", port=8000)
+let address = Address("localhost", 8000, port=8001)

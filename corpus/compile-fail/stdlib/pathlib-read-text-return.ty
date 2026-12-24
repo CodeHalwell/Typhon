@@ -1,0 +1,8 @@
+# expect: ty::invalid-explicit-return
+# message: Return type does not match returned value
+from pathlib import Path
+
+
+def read_note(path: Path) -> str:
+    # fix: return path.read_text(encoding="utf-8")
+    return path.read_bytes()

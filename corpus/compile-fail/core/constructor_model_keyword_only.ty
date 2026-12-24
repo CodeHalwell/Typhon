@@ -1,0 +1,9 @@
+# expect: tyc::arg_count
+# message: expected 0, got 1
+
+model Invoice:
+    total: int
+
+
+# fix: let order: Invoice = Invoice(total=5)
+let order: Invoice = Invoice(5)

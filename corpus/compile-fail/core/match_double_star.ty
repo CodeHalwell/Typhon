@@ -1,0 +1,8 @@
+# expect: tyc::invalid_pattern
+# message: at most one `*rest`
+
+def display(items: list[int]) -> None:
+    match items:
+        # fix: case [first, *rest]:
+        case [*first, *rest]:
+            print(first, rest)

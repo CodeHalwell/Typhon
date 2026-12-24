@@ -1,0 +1,10 @@
+# expect: tyc::missing_argument
+# message: `separator`
+
+def combine(*parts: str, separator: str) -> str:
+    return separator.join(parts)
+
+
+def format_words(parts: list[str]) -> str:
+    # fix: return combine(*parts, separator=", ")
+    return combine(*parts)

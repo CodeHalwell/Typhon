@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'unknown' to `field`
+# dependencies: attrs
+
+from attrs import field
+
+# fix: field(default=3)
+field(unknown=3)

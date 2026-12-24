@@ -90,7 +90,7 @@ impl Agent:
                     let tool: Tool? = self.tools.get(tool_block.name)
                     let out: str = (
                         tool.run(dict(tool_block.input)) if tool is not None
-                        else f'{{"error": "unknown tool {tool_block.name}"}}'
+                        else json.dumps({"error": f"unknown tool {tool_block.name}"})
                     )
                     tool_results.append({
                         "type": "tool_result",
@@ -114,7 +114,10 @@ def search_tool() -> Tool:
     }
 
     def run(args: dict[str, object]) -> str:
-        let query: str = str(args["query"]).lower()
+        let raw = args.get("query")
+        if not isinstance(raw, str):
+            return json.dumps({"error": "query must be a string"})
+        let query: str = raw.lower()
         mut hits: list[dict[str, str]] = []
         for k, v in docs.items():
             if query in k or query in v.lower():
@@ -135,7 +138,9 @@ def search_tool() -> Tool:
 
 def calc_tool() -> Tool:
     def run(args: dict[str, object]) -> str:
-        let expr: str = str(args["expression"])
+        let expr = args.get("expression")
+        if not isinstance(expr, str):
+            return json.dumps({"error": "expression must be a string"})
         try:
             let tree = ast.parse(expr, mode="eval")
             return json.dumps({"value": _eval_arith(tree.body)})
@@ -169,7 +174,7 @@ def make_agent(client: Anthropic) -> Agent:
 
 def main() -> None:
     let key: str? = os.environ.get("ANTHROPIC_API_KEY")
-    if key is None:
+    if key is None or not key.strip():
         print("ANTHROPIC_API_KEY not set — skipping")
         return
 

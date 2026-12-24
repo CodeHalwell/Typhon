@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `UploadFile`: `file`
+# dependencies: fastapi
+
+from fastapi import UploadFile
+from io import BytesIO
+
+# fix: UploadFile(BytesIO())
+UploadFile()

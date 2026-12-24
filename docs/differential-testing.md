@@ -41,9 +41,17 @@ exactly that gap.
 
 For every **unit** in `examples/` and `stress/`:
 
-1. `tyc build` the unit and run the emitted `build/main.py` under `python3.13`;
-2. run the same source through the VM with `tyc run`;
-3. compare **stdout** and **exit code**.
+1. Build the unit and byte-compile every emitted Python file, including modules the entry point never imports.
+2. Run each executable unit under CPython and through `tyc run` with the same interpreter available for fallback.
+3. Compare stdout and exit status. Agreement requires both processes to exit successfully.
+
+The summary counts automatic CPython fallbacks. Examples 01–05 and 07–10 require
+`--no-fallback` so a missing VM feature fails the test. The CLI example uses
+`list` with an isolated home. Service and external API integrations are
+build-only. NumPy and PyTorch examples run when their packages are present.
+CI installs NumPy for a separate run that requires exactly one `ok` result
+for each of the arrays and ML orchestrator examples. Missing, duplicate or
+build-only results fail this step.
 
 A *unit* is one independently-executable thing:
 
@@ -63,13 +71,22 @@ cwd. `TYC_NO_SYNC` / `TYC_NO_INTROSPECT` keep the run network-free and stop
 
 | Class | Meaning | Gates? |
 |---|---|---|
-| `ok` | stdout and exit code agree | — |
-| `diverge` | the VM disagrees with CPython | **yes** |
-| `vacuous` | both sides failed with empty stdout — almost always an uninstalled third-party import. Reported separately and loudly, because counting these as passes would overstate coverage | no |
-| `nobuild` | `tyc build` failed, so there is nothing to compare (chiefly the deliberately-invalid `stress/` repros and `must_fail/` fixtures) | no |
-| `noentry` | built but emitted no `build/main.py` | no |
-| `nondeterministic` | not comparable: a side disagreed with **itself** across repeated runs (clocks, tempfile paths, task scheduling), or the unit is declared nondeterministic by construction | no |
-| `both-timeout` | both sides exceeded the per-side limit | no |
+| `ok` | Both processes exited 0 with identical stdout | Pass |
+| `diverge` | Output or status differs | Checked against the Python version's baseline |
+| `vacuous` | Both stress runs failed on an import | Must be listed in `scripts/differential-failures.tsv` |
+| `vacuous-runtime` | Both stress runs failed at runtime, even if they printed output | Must be listed in the same inventory |
+| `nobuild` | Compiler rejected the source with exit status 1 | Checked against `scripts/nobuild-baseline.txt` |
+| `noncompiling` | Emitted Python failed compilation | Fail |
+| `noentry` | Missing `build/main.py` | Fail |
+| `execution-failed` | A required run failed, or the build returned an unexpected status, including Rust panic status 101 | Fail even for a listed rejection |
+| `build-only` | Integration example or unavailable optional dependency | Compilation required |
+| `nondeterministic` | Output varies or was declared variable | Excluded from output comparison |
+| `both-timeout` | Both executions timed out | Fail |
+
+Every valid unit must be `ok`. Every executable example must exit 0 on both
+paths. Only examples declared in `scripts/differential-nondeterministic.txt`
+may vary their output. Run `scripts/test-differential.sh`
+to test the verdicts on a disposable corpus.
 
 Nondeterminism is detected only on the divergent path, by re-running *both*
 sides twice more.
@@ -98,16 +115,10 @@ could hide a divergence or mis-report a baseline entry as fixed.
 
 ### Environment sensitivity
 
-Each unit's classification depends on which third-party packages the ambient
-`python3.13` can import: a unit whose emitted Python does `from pydantic
-import BaseModel` (every `model` class) runs to completion where pydantic is
-installed but dies at the import — usually into the `vacuous` bucket, or into
-`diverge` when the VM's native shim succeeds where CPython's import fails —
-where it is not. **The baseline is therefore only meaningful relative to a
-package set**, which is recorded in its header comment (currently: `pydantic`,
-`PyYAML`). The CI differential job installs pinned versions of exactly that
-set, and `--update` runs must be performed with the same set importable, or
-the recorded classifications will not reproduce anywhere else.
+The main CI jobs install pinned Pydantic and PyYAML releases. Use the same
+packages when recording results. A missing Pydantic installation, for example,
+prevents validation on the compiled path and in automatic fallback. A new
+shared failure needs investigation even when both exit codes match.
 
 ### The expectations file
 
@@ -122,13 +133,9 @@ Failing in both directions is deliberate: the baseline can only shrink, never
 rot. **Every line in it is a VM bug.** It is a burn-down list, not an
 allow-list.
 
-A listed unit whose run was **not comparable** in the current environment
-(`vacuous`, `nobuild`, `noentry`, `nondeterministic`, `both-timeout` —
-typically because a package from the baseline's recorded set is missing) is
-reported as **"unverifiable here"** with its classification, and does *not*
-fail the gate: it is neither fixed nor regressed, and failing on it would make
-the gate red on any machine whose site-packages differ from the recording
-environment's.
+An incomparable run cannot prove a listed divergence fixed. The separate
+requirements for successful examples, build status and known stress failures
+apply even when a unit appears in the divergence baseline.
 
 A `--scope` / `--filter` run only compares against the slice of the baseline it
 actually covered, so a partial run can flag a regression but can never report
@@ -180,12 +187,12 @@ The gate keeps the list honest from both ends, but asymmetrically:
 ```bash
 scripts/vm-differential.sh                       # whole corpus, gate against the baseline
 scripts/vm-differential.sh --scope examples      # examples/ only
-scripts/vm-differential.sh --scope valid \       # corpus/valid/ against its own baseline
+scripts/vm-differential.sh --scope valid \
     --baseline scripts/valid-corpus-baseline.txt
 scripts/vm-differential.sh --jobs 16             # parallelism (default: nproc)
 scripts/vm-differential.sh --report r.tsv        # full per-unit TSV
 scripts/vm-differential.sh --update              # rewrite the baseline from this run
-PYTHON313=python3.15 scripts/vm-differential.sh \  # the CPython 3.15 leg
+PYTHON313=python3.15 scripts/vm-differential.sh \
     --extra-baseline scripts/differential-baseline-py315.txt
 ```
 
@@ -217,22 +224,12 @@ fails fast) plus the same harness over `--scope valid`. The valid scope has
 its **own** baseline file, so the two gates evolve independently — and `all`
 stays `examples` + `stress`, so the main baseline never sees valid units.
 
-The valid corpus is stdlib-only by design, so unlike the main baseline it has
-no third-party package set to keep in sync. Its seed triage (2026-10-03,
-alpha.9) is recorded in `corpus/valid/README.md`: four units agree
-byte-for-byte, `heapq` agrees including its doctests, `textwrap` is a
-baselined VM bug (`dict.fromkeys` unmodelled), and `string.ty` is
-`vacuous-runtime` on both surfaces (an emitter bug in explicit
-`__init_subclass__()` calls — out of scope for the corpus, which stays
-faithful to upstream).
-
-**Do not `--update` a custom `--baseline`.** `--update` rewrites `$BASELINE`
-(which honours `--baseline`) **and** the shared
-`scripts/nobuild-baseline.txt` (which does not) from *this run's* units, so an
-`--update --scope valid` would truncate the main nobuild list to the valid
-units. Grow `scripts/valid-corpus-baseline.txt` by hand from a `--report` run
-after triaging each entry; all seven seed units build, so nothing valid
-belongs in the nobuild list today.
+The valid corpus uses only the standard library. All seven programs must
+build, compile and run. The adapted `string.ty` gives `__init_subclass__`
+an explicit `@classmethod` so its receiver follows Typhon's rules.
+Keep `scripts/valid-corpus-baseline.txt` empty apart from comments.
+`--update` requires the full examples and stress run. It never changes the
+separate shared-failure inventory.
 
 Runtime is roughly **75 s** for the full 1130-unit corpus at `--jobs 8` on a
 4-core machine; CI runs it at `--jobs 2`. CI used `--jobs 4` until v1.0.0-alpha.9:
@@ -478,16 +475,13 @@ python3.13 scripts/emitted-ast.py compare /tmp/ast-before /tmp/ast-after
 
 These are stated plainly rather than papered over.
 
-* **Third-party-dependent corpus files cannot be differentially tested here.**
-  Around 90 units import `numpy`, `torch`, `anthropic`, `fastapi`, `pytest` and
-  friends. With no network, both execution paths fail on the import, so they
-  land in the `vacuous` bucket. They are counted and reported separately, never
-  as passes. Closing this needs a provisioned venv, which is a separate
-  decision about whether CI may reach the network.
-* **`nobuild` units are outside the gate.** Roughly 130 `stress/` fixtures are
-  deliberately invalid (`must_fail/` and diagnostic repros). A post-emit parse
-  gate (review item T0.1) is the right instrument for build-side correctness;
-  this harness only compares two *executions*.
+* **Optional integrations require separate tests.** The offline run compiles
+  the service and API examples. Stress programs with missing packages appear
+  separately in the report. Check the optional dependencies before using the
+  totals to estimate runtime coverage.
+* **Rejected sources have no runtime comparison.** The list of expected build
+  failures is checked for changes in both directions.
+
 * **`stderr` is captured but not diffed.** VM tracebacks legitimately reference
   `.ty` source where CPython's reference `.py`, so a byte-diff would be pure
   noise. Only stdout and exit code gate. Divergences that are visible *only* on

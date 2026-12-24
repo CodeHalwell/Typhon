@@ -1,0 +1,8 @@
+# expect: tyc::attribute_not_found
+# message: attribute `reshap` is not defined on `numpy.ndarray`
+
+import numpy as np
+
+let samples = np.zeros(8)
+# fix: let row = samples.reshape(8)
+let row = samples.reshap(8)

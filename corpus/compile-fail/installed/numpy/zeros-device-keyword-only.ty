@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `zeros`: expected 3, got 4
+# dependencies: numpy
+
+from numpy import zeros
+
+# fix: zeros(3, "f", "C", device="cpu")
+zeros(3, "f", "C", "cpu")

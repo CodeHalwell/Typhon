@@ -1,0 +1,7 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Template`: `source`
+
+from jinja2 import Template
+
+# fix: let page = Template("Welcome {{ name }}")
+let page = Template()

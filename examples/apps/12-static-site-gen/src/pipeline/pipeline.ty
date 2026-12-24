@@ -75,6 +75,10 @@ def _derive_slug(path: str, declared: str) -> SlugStr:
 
 pub def load_document(path: str, default_layout: str) -> Result[Document, StageError]:
     let text: str = _read_file(path)?
+    return _parse_document(path, text, default_layout)
+
+
+def _parse_document(path: str, text: str, default_layout: str) -> Result[Document, StageError]:
     let pair = parse_frontmatter(text, default_layout).map_err(lambda fe: SeFront(path, fe.line, fe.detail))?
     let fm: FrontMatter = pair[0]
     let body: str = pair[1]
@@ -148,17 +152,21 @@ pub def render_document(
         return Err(SeTemplate(layout, 0, f"template {layout!r} not loaded"))
     let doc_id: str = str(doc.id)
     let html: str = render_template(layout, ctx).map_err(lambda re: SeRender(doc_id, re.detail))?
+    return Ok(_page(doc, html))
+
+
+def _page(doc: Document, html: str) -> RenderedPage:
     let slug: SlugStr = _derive_slug(doc.source_path, doc.front.slug)
-    return Ok(RenderedPage(
+    return RenderedPage(
         id=doc.id,
         slug=slug,
-        layout=TemplateName(layout),
+        layout=TemplateName(doc.front.layout),
         title=doc.front.title,
         date=doc.front.date,
         tags=doc.front.tags,
         html=html,
         out_path=str(slug),
-    ))
+    )
 
 
 pub def write_page(
@@ -169,27 +177,25 @@ pub def write_page(
 
 
 pub def should_rebuild(
-    path: str, text: str, page_id: PageId, manifest: Manifest, incremental: bool
+    output_path: Path, source_hash: SourceHash, page_id: PageId, manifest: Manifest, incremental: bool
 ) -> bool:
-    if not incremental:
+    if not incremental or not output_path.is_file():
         return True
-    let new_hash: SourceHash = _hash_text(text)
     match manifest.hash_for(page_id):
         case Err(_):
             return True
         case Ok(prev):
             if prev is None:
                 return True
-            return str(prev) != str(new_hash)
+            return str(prev) != str(source_hash)
     raise RuntimeError("unreachable")
 
 
 pub def record_render(
-    path: str, text: str, page_id: PageId, out_path: str, manifest: Manifest
+    path: str, source_hash: SourceHash, page_id: PageId, out_path: str, manifest: Manifest
 ) -> Result[None, StageError]:
-    let new_hash: SourceHash = _hash_text(text)
     let now: str = datetime.now(timezone.utc).isoformat()
-    return manifest.record_page(page_id, new_hash, out_path, now).map_err(lambda me: SeWrite(path, me.detail))
+    return manifest.record_page(page_id, source_hash, out_path, now).map_err(lambda me: SeWrite(path, me.detail))
 
 
 # End-to-end build pass: discover, parse, render, write, sitemap, rss.
@@ -205,16 +211,23 @@ pub def build_pages(
     templates: dict[str, Template],
     manifest: Manifest,
 ) -> tuple[list[RenderedPage], PipelineReport]:
-    mut rendered: list[RenderedPage] = []
+    mut pages: list[RenderedPage] = []
     mut errors: list[str] = []
+    mut rendered: int = 0
     mut skipped: int = 0
     let content_root: Path = Path(cfg.content_dir)
     if not content_root.exists():
-        return (rendered, PipelineReport(
+        return (pages, PipelineReport(
             pages_rendered=0,
             pages_skipped=0,
             errors=[f"content directory not found: {cfg.content_dir}"],
         ))
+    # Both the templates (including inherited ones) and these values can
+    # change the rendered HTML even when the Markdown stays untouched.
+    let output_root: Path = Path(cfg.output_dir).resolve()
+    let render_inputs: str = str(_hash_text(repr((
+        templates, cfg.site_url, cfg.site_title, cfg.author, str(output_root),
+    ))))
     let files: list[Path] = sorted(content_root.rglob("*.md"))
     for path in files:
         let path_str: str = str(path)
@@ -223,16 +236,20 @@ pub def build_pages(
                 errors.append(f"[{path_str}] read: {re}")
                 continue
             case Ok(text):
-                let pid: PageId = PageId(path.stem)
-                if not should_rebuild(path_str, text, pid, manifest, cfg.incremental):
-                    skipped = skipped + 1
-                    continue
-                match load_document(path_str, "post"):
+                let source_hash: SourceHash = _hash_text(render_inputs + text)
+                match _parse_document(path_str, text, "post"):
                     case Err(de):
                         errors.append(f"[{path_str}] load: {de}")
                         continue
                     case Ok(doc):
                         if doc.front.draft:
+                            skipped = skipped + 1
+                            continue
+                        let cached: RenderedPage = _page(doc, "")
+                        let output_path: Path = output_root / cached.out_path
+                        if not should_rebuild(output_path, source_hash, doc.id, manifest, cfg.incremental):
+                            # The feed and sitemap still need this page's metadata.
+                            pages.append(cached)
                             skipped = skipped + 1
                             continue
                         match render_document(doc, cfg, templates):
@@ -245,14 +262,15 @@ pub def build_pages(
                                         errors.append(f"[{path_str}] write: {we}")
                                         continue
                                     case Ok(_):
-                                        match record_render(path_str, text, pid, page.out_path, manifest):
+                                        match record_render(path_str, source_hash, doc.id, page.out_path, manifest):
                                             case Err(mre):
                                                 errors.append(f"[{path_str}] manifest: {mre}")
                                             case Ok(_):
                                                 pass
-                                        rendered.append(page)
-    return (rendered, PipelineReport(
-        pages_rendered=len(rendered),
+                                        pages.append(page)
+                                        rendered = rendered + 1
+    return (pages, PipelineReport(
+        pages_rendered=rendered,
         pages_skipped=skipped,
         errors=errors,
     ))

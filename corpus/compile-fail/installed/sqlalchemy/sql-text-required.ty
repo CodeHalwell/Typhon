@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `text`: `text`
+# dependencies: SQLAlchemy
+# run: offline
+
+from sqlalchemy import text
+
+# fix: assert str(text("select 1")) == "select 1"
+text()

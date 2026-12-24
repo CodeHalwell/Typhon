@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `format`
+from datetime import datetime
+
+# fix: let start = datetime.strptime("2030-01-02", "%Y-%m-%d")
+let start = datetime.strptime("2030-01-02")

@@ -4,6 +4,89 @@ All notable changes to Typhon are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) loosely; the
 canonical phase-by-phase status lives in `docs/roadmap.md`.
 
+## 1.0.0-beta.10 — 2026-12-24 — compiler and release verification
+
+### Upgrading from beta.9
+
+- Use a separate output directory such as `build/`. The build now rejects
+  an output root equal to the source root and protects existing source files
+  when the trees overlap. If you previously used `out = "src"`, check your
+  handwritten Python against version control before rebuilding. Replacing
+  the last Typhon file with Python now refreshes the executable.
+- Run model code with Pydantic installed in the target environment. Default
+  execution selects CPython for Pydantic models and template strings.
+  `--no-fallback` rejects these VM features before user code runs.
+  Select a Python version that supports template strings (3.14 or later).
+- A constrained match such as `case A(1)` leaves other payloads uncovered.
+  Handle the remaining values with another arm such as `case A(_)` before
+  reading a variable assigned only in the match. The existing
+  `[strictness] exhaustive-match` setting controls the coverage diagnostic.
+- Container checks now enforce the declared element type when extending a
+  list and inserting dictionary defaults. Supply a compatible default for
+  `setdefault` or allow `None` in the value type. Handle alternate results
+  from `pop(key, default)`. Every fixed tuple element must satisfy a read-only
+  view. Pass `iter(text)` to an `Iterator[str]` parameter or accept
+  `Iterable[str]` when iteration suffices.
+- The stress probes `s1b_extend.ty` and `s1e_setdefault.ty` now fail during
+  checking. Both previously raised at runtime. The valid OR-pattern in
+  `102_match_or_var.ty` now builds.
+
+### Fixed
+
+- The checker binds spreads from fixed tuple variables and literal keyword
+  dictionaries. It preserves the signatures of bound methods and callable
+  instances and reports duplicate argument values. The VM raises `TypeError`
+  on a positional and keyword collision. Imported classes
+  retain the constructor convention of their declaration. The bundled
+  `datetime.date` signature catches incomplete calls without Astral ty.
+  Built-in dictionary `get` and `pop` enforce positional-only arguments.
+- Tuple unpacking checks the number of targets and preserves iterator
+  semantics for annotated targets. The VM unwinds context managers if
+  target binding or a later entry fails, and enforces the async protocol.
+- Factory results honor the known members of their declared class. HTTPX
+  0.28 constructors use explicit signatures, and NumPy 2.x `zeros` and
+  `empty` carry a shape contract when runtime inspection lacks a signature.
+  Import aliases retain the same contracts, and `datetime.date` accepts
+  integer-like arguments with `__index__` in the VM.
+- Compiled single-file runs retain their entry, project settings, interpreter
+  and helper modules without rewriting the project manifest. Temporary package
+  runs retain the configured package name and load fresh helpers. Package code
+  and its Python helpers share the generated runtime types.
+- An invalid stub or blocked runtime path in an overlapping build is detected
+  before output writes, so fixing the input allows the build to retry.
+- Match coverage accounts for multiple constrained fields in the same arm.
+  Definite assignment checks that `Result` patterns cover their payloads.
+  Dictionary aliases use the same default-value types as direct annotations.
+- An unrelated free function can no longer supply a method's required
+  arguments to the checker. Nested formatted fields preserve their inner
+  conversions and format specifications. A custom formatter is called without
+  an extra string conversion.
+- The VM preserves argument evaluation order when it rejects duplicate keywords,
+  compares heap elements with Python's ordering rules, sorts numeric JSON
+  keys before encoding them and preserves signed zero in integer division.
+  `list.sort` and `sorted` follow CPython 3.13's comparison order across
+  merges, including when the inputs contain NaNs.
+- Optional checks with Astral ty resolve project modules and check emitted
+  application code. The CI and testing recipes now build and run the test suite
+  from a clean scaffold.
+- The installers verify the exact archive and staged executable before
+  replacing an installation. Once a stable v1 or later exists, unpinned
+  installs follow stable releases. Pin a tag for a specific preview.
+
+### Release checks
+
+- The differential suite requires successful execution of the valid corpus
+  and runnable examples. It distinguishes automatic fallback, integration
+  builds and known stress failures. Compiler panics fail the gate. Core
+  examples require the VM, and the NumPy step requires both examples to run.
+  The compile-fail suite byte-compiles repaired examples and runs selected
+  repairs offline, including the attrs cases. CI runs the calculator's
+  pytest suite from a clean scaffold.
+- Native packages include notices for linked libraries and CPython code
+  embedded in the VM. The workflow ties packages to a tested tag commit,
+  exercises installation and upgrades with required provenance checks, and
+  checks the uploaded draft before publication.
+
 ## 1.0.0-beta.9 — 2026-12-11 — runtime and tooling fixes
 
 ### Changed

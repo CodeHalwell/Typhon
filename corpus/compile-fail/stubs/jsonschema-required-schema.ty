@@ -1,0 +1,7 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Validator`: `schema`
+
+from jsonschema import Draft202012Validator as Validator
+
+# fix: let validator = Validator(schema={"type": "integer"})
+let validator = Validator()

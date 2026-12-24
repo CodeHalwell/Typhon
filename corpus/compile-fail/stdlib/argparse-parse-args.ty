@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: `ArgumentParser.parse_args`
+from argparse import ArgumentParser
+
+# fix: let options = ArgumentParser().parse_args([])
+let options = ArgumentParser().parse_args(42)

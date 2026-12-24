@@ -86,6 +86,20 @@ pub fn run(args: TyArgs) -> Result<()> {
         return run_watch(args);
     }
 
+    // Resolve the project before changing the child process's working
+    // directory. In particular, `tyc ty myproj --out build` must not turn
+    // into `myproj/myproj/build` for either the build or the checker.
+    let path = args
+        .path
+        .canonicalize()
+        .map_err(|e| miette!("cannot resolve project path '{}': {e}", args.path.display()))?;
+    let (project_root, config) = match TyphonConfig::load(&path)
+        .map_err(|e| miette!("failed to read typhon.toml: {e}"))?
+    {
+        Some((toml_path, config)) => (toml_path.parent().unwrap_or(&path).to_path_buf(), config),
+        None => (path.clone(), TyphonConfig::default()),
+    };
+
     // Resolve / create the directory `ty check` will scan.
     //
     // A relative `--out` is anchored to the project path (matching
@@ -93,18 +107,11 @@ pub fn run(args: TyArgs) -> Result<()> {
     // `ty check` would disagree about where the artefacts live when `tyc ty`
     // is invoked from a different working directory than the project.
     let (out_dir, _tempdir_guard) = match (&args.out, args.no_build) {
-        (Some(dir), _) => {
-            let resolved = if dir.is_absolute() {
-                dir.clone()
-            } else {
-                args.path.join(dir)
-            };
-            (resolved, None)
-        }
+        (Some(dir), _) => (project_root.join(dir), None),
         (None, false) => {
             let td = tempfile::tempdir()
                 .map_err(|e| miette!("failed to create temp output directory: {e}"))?;
-            let path = td.path().to_path_buf();
+            let path = build::temporary_output(td.path(), &project_root, &config);
             (path, Some(td))
         }
         (None, true) => unreachable!("guarded above"),
@@ -112,7 +119,7 @@ pub fn run(args: TyArgs) -> Result<()> {
 
     if !args.no_build {
         build::run(BuildArgs {
-            path: args.path.clone(),
+            path,
             out: Some(out_dir.clone()),
             no_format: false,
             check: false,
@@ -123,7 +130,29 @@ pub fn run(args: TyArgs) -> Result<()> {
         })?;
     }
 
-    run_ty_check(&args.path, &out_dir, &args.ty_bin, args.raw, &args.ty_args)
+    run_ty_check(
+        &project_root,
+        &out_dir,
+        &args.ty_bin,
+        args.raw,
+        &args.ty_args,
+    )
+}
+
+/// `ty --exclude` expects a glob. Quote the literal path so punctuation
+/// or whitespace in a checkout name cannot broaden the exclusion.
+fn literal_exclude(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.trim_start_matches(r"\\?\").replace('\\', "/");
+    let mut pattern = String::new();
+    for c in path.chars() {
+        if !c.is_alphanumeric() && !matches!(c, '/' | '.' | '_' | '-' | ':') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
 }
 
 /// Run `ty check <out_dir>` anchored at `project_dir`, remap its
@@ -144,9 +173,37 @@ pub fn run_ty_check(
     raw: bool,
     extra_args: &[String],
 ) -> Result<()> {
+    // ty's glob parser rejects parent components, even in absolute paths.
+    let resolved = out_dir
+        .canonicalize()
+        .map_err(|e| miette!("cannot resolve checker output '{}': {e}", out_dir.display()))?;
+    let out_dir = resolved.as_path();
     let mut cmd = Command::new(ty_bin);
     cmd.current_dir(project_dir);
     cmd.arg("check").arg(out_dir);
+
+    // A temporary build can live outside the project. Keep project-level
+    // config and .venv discovery, but resolve imports from *this* build.
+    // A package needs its parent on the search path for `import app.foo`.
+    // A separate unit such as build/tests also imports the project's output.
+    if let Some(parent) = out_dir.parent() {
+        if out_dir.join("__init__.py").is_file() || parent.join(build::BUILD_MANIFEST).is_file() {
+            cmd.arg("--extra-search-path").arg(parent);
+        }
+    }
+    cmd.arg("--extra-search-path").arg(out_dir);
+
+    // A check of the output tree can see several builds (for example,
+    // tests/ has its own runtime). Keep their definitions importable but
+    // exclude the generated implementations from diagnostics. A blanket
+    // directory exclusion would also hide hand-written files on --no-build.
+    for path in crate::commands::util::walk_files(out_dir, "py")? {
+        if path.parent().is_some_and(|p| p.ends_with("typhon_runtime"))
+            && build::is_generated_runtime_file(&path)
+        {
+            cmd.arg("--exclude").arg(literal_exclude(&path));
+        }
+    }
     for extra in extra_args {
         cmd.arg(extra);
     }

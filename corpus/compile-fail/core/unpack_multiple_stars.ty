@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+# message: at most one starred
+
+# fix: let head, *middle, tail = (1, 2, 3)
+let head, *middle, *tail = (1, 2, 3)
+print(head, middle, tail)

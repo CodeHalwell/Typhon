@@ -35,7 +35,7 @@ tyc build
 python build/main.py
 ```
 
-`main.ty` runs four sample programs through tokenize → parse → check →
+`main.ty` runs five sample programs through tokenize → parse → check →
 eval and prints each stage's output (or the first stage that errored,
 with the offending span).
 
@@ -64,7 +64,7 @@ with the offending span).
 
 ```
 src/
-  main.ty            # four sample programs, end-to-end
+  main.ty            # five sample programs, end-to-end
   frontend/
     source.ty        # Span, Source, line/col helpers
     tokens.ty        # Token sealed union (9 variants) + factories

@@ -7,7 +7,7 @@ pub model SubmitTaskRequest:
     job: str
     args: dict[str, object]
     priority: int
-    depends_on: list[int]
+    depends_on: list[int] = []
 
 
 pub model SubmitTaskResponse:

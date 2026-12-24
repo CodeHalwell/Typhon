@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `str | bytes | None`, found `int`
+# dependencies: numpy
+
+from numpy import zeros
+
+# fix: zeros(2, None, b"C", device=None, like=None)
+zeros(2, order=7)

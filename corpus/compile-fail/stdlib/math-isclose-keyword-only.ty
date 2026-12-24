@@ -1,0 +1,6 @@
+# expect: ty::too-many-positional-arguments
+# message: function `isclose`
+import math
+
+# fix: let close = math.isclose(1.0, 1.1, rel_tol=0.2)
+let close = math.isclose(1.0, 1.1, 0.2)

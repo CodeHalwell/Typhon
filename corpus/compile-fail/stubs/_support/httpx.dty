@@ -1,0 +1,18 @@
+# Local HTTPX contract overrides the bundled permissive request kwargs.
+class Response:
+    status_code: int
+    text: str = ""
+    content: bytes = b""
+
+class Client:
+    base_url: str = ""
+    timeout: float = 5.0
+
+impl Client:
+    def get(self, url: str, *, follow_redirects: bool = False) -> httpx.Response: ...
+
+class AsyncClient:
+    base_url: str = ""
+
+impl AsyncClient:
+    async def get(self, url: str, *, timeout: float = 5.0) -> httpx.Response: ...

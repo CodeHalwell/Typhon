@@ -1,8 +1,10 @@
 # 05 — Concurrent web crawler
 
-A polite, concurrent web crawler with content extraction, deduplication,
-robots.txt compliance, and rate-limited per-host fetch. Designed to
-stress async/await, `gather`, and `go` patterns.
+An async crawler with content extraction, deduplication and rate limiting.
+Use a site you control. The example handles simple `Disallow` path prefixes
+for the configured user agent and `*`. It omits advanced robots rules and
+does not follow redirects. A missing robots file (404 or 410) allows
+crawling. Other failures fetching the file block the origin.
 
 - **Async worker pool** — N coroutines pulling URLs from a shared frontier
 - **Per-host rate limiting** — token bucket per origin
@@ -11,7 +13,7 @@ stress async/await, `gather`, and `go` patterns.
 - **Deduplication** — content hash + URL canonicalisation
 - **Retry with exponential backoff** + max-attempt cap + jitter
 - **Sealed-union fetch outcomes**
-- **Best-effort gather** when a page references multiple linked resources
+- **Worker coordination** with `asyncio.gather`
 - **Crawl report** projection
 
 ## Files
@@ -44,9 +46,24 @@ stress async/await, `gather`, and `go` patterns.
 
 ## Running
 
+In one terminal, serve a tiny local site with one disallowed link.
+
+```bash
+pages=$(mktemp -d)
+printf '%s\n' '<a href="/blocked">private</a>' > "$pages/index.html"
+printf '%s\n' 'User-agent: *' 'Disallow: /blocked' > "$pages/robots.txt"
+python -m http.server 8765 --bind 127.0.0.1 --directory "$pages"
+```
+
+In another terminal, run the crawler from the repository root.
+
 ```bash
 cd examples/apps/05-web-crawler
+tyc sync
 tyc check src/
 tyc build
-python build/main.py https://example.com --max-pages 20
+uv run --no-sync python build/main.py http://127.0.0.1:8765/ --max-pages 20
 ```
+
+Expect one successful fetch and one robots block. The server log should
+show requests for `/robots.txt` and `/` only. Stop the server with Ctrl+C.

@@ -34,8 +34,7 @@ pub(super) fn constructor(c: &Checker, name: &str) -> Option<Type> {
 #[derive(Default)]
 pub(super) struct Declarations<'a> {
     functions: HashMap<usize, &'a ruff_python_ast::StmtFunctionDef>,
-    /// `None` for an annotation without a value (`x: int`).
-    values: HashMap<usize, Option<&'a Expr>>,
+    values: HashMap<usize, (&'a Expr, bool)>,
 }
 
 /// The `def`, or the assigned value, of the binding whose name starts at
@@ -47,7 +46,7 @@ fn declaration_at<'a>(
     start: usize,
 ) -> (
     Option<&'a ruff_python_ast::StmtFunctionDef>,
-    Option<&'a Expr>,
+    Option<(&'a Expr, bool)>,
 ) {
     struct Collect<'a>(Declarations<'a>);
     impl<'a> Visitor<'a> for Collect<'a> {
@@ -57,15 +56,19 @@ fn declaration_at<'a>(
                     self.0.functions.insert(f.name.range.start().to_usize(), f);
                 }
                 Stmt::AnnAssign(a) => {
-                    self.0
-                        .values
-                        .insert(a.target.range().start().to_usize(), a.value.as_deref());
+                    if let Some(value) = a.value.as_deref() {
+                        let immutable = a.mutability == Some(ruff_python_ast::Mutability::Let);
+                        self.0
+                            .values
+                            .insert(a.target.range().start().to_usize(), (value, immutable));
+                    }
                 }
                 Stmt::Assign(a) => {
+                    let immutable = a.mutability == Some(ruff_python_ast::Mutability::Let);
                     for target in &a.targets {
                         self.0
                             .values
-                            .insert(target.range().start().to_usize(), Some(&a.value));
+                            .insert(target.range().start().to_usize(), (&a.value, immutable));
                     }
                 }
                 _ => {}
@@ -87,12 +90,15 @@ fn declaration_at<'a>(
     });
     (
         index.functions.get(&start).copied(),
-        index.values.get(&start).copied().flatten(),
+        index.values.get(&start).copied(),
     )
 }
 
 pub(super) fn origin(c: &Checker, expr: &Expr) -> Option<ArityInfo> {
     fn resolve(c: &Checker, expr: &Expr, seen: &mut HashSet<usize>) -> Option<ArityInfo> {
+        if let Expr::Attribute(attr) = expr {
+            return method_arity_info_for_attribute(c, attr);
+        }
         if let Expr::Lambda(lam) = expr {
             return lam
                 .parameters
@@ -139,7 +145,13 @@ pub(super) fn origin(c: &Checker, expr: &Expr) -> Option<ArityInfo> {
                 &type_param_names_from(f.type_params.as_deref()),
             ));
         }
-        if let Some(value) = value {
+        if let Some((value, immutable)) = value {
+            if !immutable
+                && matches!(value, Expr::Attribute(_))
+                && c.reassigned_names.contains(n.id.as_str())
+            {
+                return None;
+            }
             return resolve(c, value, seen);
         }
         c.function_arity_info.get(n.id.as_str()).cloned()
@@ -151,18 +163,22 @@ pub(super) fn union_call(
     c: &mut Checker,
     call: &ruff_python_ast::ExprCall,
     members: &[Type],
+    positional_args: &[Expr],
+    keywords: &[ruff_python_ast::Keyword],
 ) -> Option<Type> {
     if !members.iter().all(|m| matches!(m, Type::Function { .. })) {
         return None;
     }
     let span = (call.range.start().to_usize(), call.range.end().to_usize());
-    let actuals: Vec<Type> = call
-        .arguments
-        .args
-        .iter()
-        .map(|a| infer_expr(c, a))
-        .collect();
-    let keywords = &call.arguments.keywords;
+    let prefix = positional_prefix(positional_args);
+    let actuals: Vec<Type> = prefix.iter().map(|a| infer_expr(c, a)).collect();
+    for arg in &positional_args[prefix.len()..] {
+        if let Expr::Starred(star) = arg {
+            let _ = infer_expr(c, &star.value);
+        } else {
+            let _ = infer_expr(c, arg);
+        }
+    }
     for kw in keywords {
         let _ = infer_expr(c, &kw.value);
     }
@@ -170,13 +186,8 @@ pub(super) fn union_call(
     // parameter of a variant, and a `*`/`**` unpacking supplies an unknown
     // number of arguments: the only count left to check is too many
     // positionals. Positionals after a `*` unpacking have no fixed slot.
-    let star = call
-        .arguments
-        .args
-        .iter()
-        .position(|a| matches!(a, Expr::Starred(_)));
-    let positional = &actuals[..star.unwrap_or(actuals.len())];
-    let open = !keywords.is_empty() || star.is_some();
+    let explicit = explicit_positionals(positional_args);
+    let open = !keywords.is_empty() || prefix.len() != positional_args.len();
     let mut returns = Vec::new();
     for member in members {
         let Type::Function {
@@ -189,16 +200,16 @@ pub(super) fn union_call(
             unreachable!()
         };
         if (!open && actuals.len() < min_params.unwrap_or(params.len()))
-            || (!variadic && positional.len() > params.len())
+            || (!variadic && explicit > params.len())
         {
-            c.wrong_args("<callable variant>", params.len(), actuals.len(), span);
+            c.wrong_args("<callable variant>", params.len(), explicit, span);
         }
-        for (param, actual) in params.iter().zip(positional) {
+        for (param, actual) in params.iter().zip(&actuals) {
             if !c.is_assignable(param, actual) {
                 c.mismatch(param, actual, span);
             }
         }
-        returns.push(bind_typevars_and_substitute(params, positional, ret));
+        returns.push(bind_typevars_and_substitute(params, &actuals, ret));
     }
     Some(Type::union_of(returns))
 }

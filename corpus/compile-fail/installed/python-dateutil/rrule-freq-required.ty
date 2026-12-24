@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `rrule`: `freq`
+# dependencies: python-dateutil
+
+from dateutil.rrule import rrule, DAILY
+
+# fix: rrule(DAILY, count=2)
+rrule()

@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Tag`: `platform`
+# dependencies: packaging
+
+from packaging.tags import Tag
+
+# fix: Tag("py3", "none", "any")
+Tag("py3", "none")

@@ -1,0 +1,7 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'newline'
+
+import click
+
+# fix: click.echo("working", nl=False)
+click.echo("working", newline=False)

@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `compile_expression`: `source`
+# dependencies: Jinja2
+
+from jinja2 import Environment
+
+# fix: Environment().compile_expression("x + 1")
+Environment().compile_expression()

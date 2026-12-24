@@ -1,0 +1,9 @@
+# expect: tyc::typevar_bound
+# message: does not satisfy bound `int`
+
+def identity[T: int](value: T) -> T:
+    return value
+
+
+# fix: print(identity(7))
+print(identity("7"))

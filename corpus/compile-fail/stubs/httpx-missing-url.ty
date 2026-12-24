@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `get`: `url`
+
+import httpx
+
+let client = httpx.Client(base_url="https://example.invalid")
+# fix: let response = client.get("/health")
+let response = client.get()

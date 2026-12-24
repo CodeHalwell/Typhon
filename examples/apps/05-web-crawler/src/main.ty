@@ -1,4 +1,5 @@
 import argparse
+import math
 import asyncio
 import sys
 
@@ -24,6 +25,11 @@ def parse_args(argv: list[str]) -> tuple[list[Url], CrawlConfig]:
         help="follow links outside the seed host",
     )
     let args = parser.parse_args(argv)
+
+    if args.workers <= 0 or args.max_pages <= 0:
+        parser.error("--workers and --max-pages must be positive")
+    if not math.isfinite(args.rate) or args.rate <= 0:
+        parser.error("--rate must be positive and finite")
 
     let cfg: CrawlConfig = default_config(max_pages=int(args.max_pages))
     let full_cfg: CrawlConfig = CrawlConfig(

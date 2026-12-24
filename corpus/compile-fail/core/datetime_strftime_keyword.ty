@@ -1,0 +1,9 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'fmt' to `strftime`
+# run: offline
+from datetime import date as Day
+
+let leap_day: Day = Day.fromisoformat("2024-02-29")
+# fix: let year: str = leap_day.strftime(format="%Y")
+let year: str = leap_day.strftime(fmt="%Y")
+assert year == "2024"

@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `bool`, found `str`
+# dependencies: click
+
+from click import Path
+
+# fix: Path(exists=True)
+Path(exists="yes")

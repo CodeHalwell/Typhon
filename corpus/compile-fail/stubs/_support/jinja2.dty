@@ -1,0 +1,17 @@
+# File-based template lookup and rendering into text.
+class FileSystemLoader:
+    searchpath: str
+    encoding: str = "utf-8"
+
+class Template:
+    source: str
+
+impl Template:
+    def render(self, **context: object) -> str: ...
+
+class Environment:
+    loader: jinja2.FileSystemLoader? = None
+    autoescape: bool = False
+
+impl Environment:
+    def get_template(self, name: str) -> jinja2.Template: ...

@@ -1,0 +1,15 @@
+# expect: tyc::attribute_not_found
+# message: attribute `dipslay`
+
+class User:
+    name: str
+
+
+impl User:
+    def display(self) -> str:
+        return self.name
+
+
+def show(user: User) -> None:
+    # fix: print(user.display())
+    print(user.dipslay())

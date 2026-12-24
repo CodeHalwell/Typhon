@@ -1,15 +1,16 @@
 from __future__ import annotations
+
 from typing import Iterator
 
 
 def take[T](src: Iterator[T], n: int) -> list[T]:
     out: list[T] = []
-    left: int = n
+    if n <= 0:
+        return out
     for x in src:
-        if left <= 0:
-            break
         out.append(x)
-        left = left - 1
+        if len(out) == n:
+            break
     return out
 
 
@@ -27,6 +28,8 @@ def evens() -> Iterator[int]:
 
 
 def windowed[T](xs: list[T], size: int) -> Iterator[list[T]]:
+    if size <= 0:
+        raise ValueError("window size must be positive")
     i: int = 0
     while i + size <= len(xs):
         yield xs[i : i + size]
@@ -34,6 +37,8 @@ def windowed[T](xs: list[T], size: int) -> Iterator[list[T]]:
 
 
 def chunked[T](xs: list[T], size: int) -> Iterator[list[T]]:
+    if size <= 0:
+        raise ValueError("chunk size must be positive")
     i: int = 0
     while i < len(xs):
         yield xs[i : i + size]

@@ -146,25 +146,23 @@ fn dict_get_two_arg_narrows_to_v() {
 }
 
 #[test]
-fn dict_get_default_kwarg_narrows_to_v() {
-    // Follow-up to #71: the kwarg form `d.get(k, default=…)` must
-    // narrow the same way as the positional form. Without this, users
-    // writing the more-readable kwarg call would silently get the
-    // nullable signature and a confusing `int | None` mismatch.
+fn dict_get_and_pop_reject_keyword_defaults() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
         tmp.path().join("dict_get_kwarg.ty"),
         "def main() -> None:\n    \
             let d: dict[str, int] = {\"a\": 1}\n    \
-            let x: int = d.get(\"a\", default=0)\n    \
-            let y: int | str = d.get(\"a\", default=\"fallback\")\n    \
-            print(x, y)\n",
+            print(d.get(\"a\", default=0))\n    \
+            print(d.pop(\"a\", default=\"fallback\"))\n",
     )
     .unwrap();
-    let status = tyc().arg("check").arg(tmp.path()).status().unwrap();
-    assert!(
-        status.success(),
-        "tyc check should narrow dict.get(k, default=…) the same as the positional form"
+    let result = tyc().arg("check").arg(tmp.path()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr.matches("`default` is positional-only").count(),
+        2,
+        "{stderr}"
     );
 }
 

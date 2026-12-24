@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `str`, found `int`
+
+import numpy as np
+
+let values = np.zeros(8)
+# fix: let dimensions: int = values.ndim
+let dimensions: str = values.ndim

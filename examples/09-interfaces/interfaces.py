@@ -1,6 +1,8 @@
 from __future__ import annotations
-from typing import Protocol
+
 import dataclasses
+import json
+from typing import Protocol
 
 
 class Drawable(Protocol):
@@ -24,7 +26,7 @@ class Button:
         return float(len(self.label) + 4)
 
     def to_json(self) -> str:
-        return f'{{"type": "button", "label": "{self.label}"}}'
+        return json.dumps({"type": "button", "label": self.label})
 
 
 @dataclasses.dataclass(slots=True)
@@ -41,7 +43,7 @@ class Slider:
         return 22.0
 
     def to_json(self) -> str:
-        return f'{{"type": "slider", "value": {self.value}, "max": {self.max}}}'
+        return json.dumps({"type": "slider", "value": self.value, "max": self.max})
 
 
 def render(items: list[Drawable]) -> None:

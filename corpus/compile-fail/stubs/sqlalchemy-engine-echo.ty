@@ -1,0 +1,7 @@
+# expect: tyc::type_mismatch
+# message: expected `bool`, found `int`
+
+from sqlalchemy import create_engine
+
+# fix: let engine = create_engine("sqlite://", echo=True)
+let engine = create_engine("sqlite://", echo=5)

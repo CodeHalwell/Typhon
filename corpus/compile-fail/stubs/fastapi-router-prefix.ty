@@ -1,0 +1,9 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `include_router`
+
+from fastapi import FastAPI, APIRouter
+
+let app = FastAPI(title="Catalog")
+let router = APIRouter()
+# fix: app.include_router(router, prefix="/v1")
+app.include_router(router, "/v1")

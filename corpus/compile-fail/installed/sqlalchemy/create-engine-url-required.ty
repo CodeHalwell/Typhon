@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `create_engine`: `url`
+# dependencies: SQLAlchemy
+
+from sqlalchemy import create_engine
+
+# fix: create_engine("sqlite:///:memory:")
+create_engine()

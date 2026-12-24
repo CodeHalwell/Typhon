@@ -54,12 +54,12 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Type-check for Windows (deny warnings)
         # The native Windows job builds the CLI. Also check Windows-only
         # tests, examples and benchmarks without requiring a linker here.
-        run: cargo check --workspace --all-targets --target x86_64-pc-windows-msvc
+        run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
 
       # The suite executes the Python `tyc build` emits. Without an
       # interpreter those tests skip — and a skip nothing observes is
@@ -85,11 +85,54 @@ jobs:
         run: python -m pip install --quiet ruff==0.15.8
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
         env:
           TYC_REQUIRE_PYTHON: "1"
           TYC_REQUIRE_PYTHON315: "1"
           TYC_REQUIRE_RUFF: "1"
+
+      - name: Verify the bundled skill matches the repository copy
+        run: |
+          target/debug/tyc install skill --dir "$RUNNER_TEMP/skill"
+          diff -ru ../.claude/skills/typhon "$RUNNER_TEMP/skill/.claude/skills/typhon"
+
+      - name: Test the published tutorials
+        run: python ../docs-site/scripts/check-tutorials.py target/debug/tyc
+
+      - name: Test optional checking with Astral ty
+        run: |
+          python3.15 -m pip install --quiet ty==1.5.0 pytest==9.0.2
+          python3.15 ../scripts/test-ty-integration.py target/debug/tyc
+
+      - name: Run the calculator example with pytest
+        env:
+          TYC_NO_SYNC: "1"
+        run: |
+          compiler="$PWD/target/debug/tyc"
+          examples="$PWD/../examples/testing"
+          cd "$RUNNER_TEMP"
+          "$compiler" init calculator-demo
+          cp "$examples"/*.ty calculator-demo/src/
+          cd calculator-demo
+          "$compiler" add pytest --dev --no-sync
+          "$compiler" check
+          "$compiler" build --no-sync
+          python3.15 -m pytest -q build/test_calculator.py
+
+      - name: Verify compile-fail examples and their repairs
+        run: |
+          python3.13 ../scripts/test-compile-fail-runner.py
+          case_env="$RUNNER_TEMP/compile-fail"
+          python3.13 -m venv "$case_env"
+          "$case_env/bin/python" -m pip install --quiet ty==1.5.0 -r ../corpus/compile-fail/installed/requirements.txt
+          PATH="$case_env/bin:$PATH" "$case_env/bin/python" ../scripts/test-compile-fail.py target/debug/tyc \
+            --tier all --dependency-python "$case_env/bin/python" --jobs 2
+
+      - name: Test packaging and installer upgrades offline
+        working-directory: .
+        run: |
+          python scripts/package-release.py x86_64-unknown-linux-gnu tyc/target/debug/tyc "$RUNNER_TEMP/dist"
+          python3.15 scripts/smoke-release.py x86_64-unknown-linux-gnu "$RUNNER_TEMP/dist"
 
   test-native:
     name: Test (${{ matrix.platform }})
@@ -263,7 +306,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       - name: Run build-pipeline perf gate
         # Median of several runs vs. committed baseline; >20% slower fails.
@@ -317,7 +360,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       # Emitted Typhon targets CPython 3.13+. `python3.13` must exist by that
       # exact name — the harness refuses to fall back to an older `python3`,
@@ -340,6 +383,12 @@ jobs:
       # later with confusing divergence noise instead of a clear install error.
       - name: Install baseline runtime packages (pydantic, PyYAML)
         run: python3.13 -m pip install --quiet pydantic==2.13.4 PyYAML==6.0.1
+
+      - name: Check model validation and pre-execution refusal
+        run: python3.13 scripts/test-model-validation.py
+
+      - name: Test differential classifications and failure handling
+        run: scripts/test-differential.sh
 
       # Resource snapshot around the harness. On 2026-08-09 this job was killed
       # mid-harness four times in an hour by "The runner has received a
@@ -376,6 +425,19 @@ jobs:
         run: scripts/vm-differential.sh --jobs 2 --report differential-report.tsv
         env:
           TYC_REQUIRE_PYTHON: "1"
+
+      - name: Exercise the NumPy examples with their runtime dependency
+        run: |
+          python3.13 -m pip install numpy==2.3.5
+          report="$RUNNER_TEMP/numpy-report.tsv"
+          scripts/vm-differential.sh --scope examples --filter '29-numpy-arrays|03-ml-orchestrator' --jobs 2 --report "$report"
+          cat "$report"
+          # Missing, duplicated and build-only examples must all fail this job.
+          awk -F '\t' '
+            $1 == "ok" && $2 == "examples/29-numpy-arrays/numpy_arrays.ty" { arrays++ }
+            $1 == "ok" && $2 == "examples/apps/03-ml-orchestrator/" { ml++ }
+            END { exit !(NR == 2 && arrays == 1 && ml == 1) }
+          ' "$report"
 
       - name: Resources after differential harness
         if: always()
@@ -423,7 +485,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       - name: Install Python 3.15
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -434,6 +496,9 @@ jobs:
       # reason: unit classification depends on what the interpreter can import.
       - name: Install baseline runtime packages (pydantic, PyYAML)
         run: python3.15 -m pip install --quiet pydantic==2.13.4 PyYAML==6.0.1
+
+      - name: Check model validation and pre-execution refusal
+        run: python3.15 scripts/test-model-validation.py
 
       - name: Differential harness on 3.15 (examples + stress)
         run: scripts/vm-differential.sh --jobs 2 --extra-baseline scripts/differential-baseline-py315.txt --report differential-py315-report.tsv
@@ -495,7 +560,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       - name: Install Python 3.13
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -557,7 +622,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       # The harness parses emitted 3.13 syntax with `ast`, so it needs 3.13.
       - name: Install Python 3.13
@@ -614,7 +679,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       - name: Install Python 3.13
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -673,7 +738,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       - name: Install Python 3.15
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -727,7 +792,7 @@ jobs:
 
       - name: Build release tyc binary
         working-directory: tyc
-        run: cargo build --release --bin tyc
+        run: cargo build --locked --release --bin tyc
 
       # actions/python-versions publishes a 3.16 build some weeks after
       # each alpha, so fall back to the deadsnakes nightly PPA, and skip the

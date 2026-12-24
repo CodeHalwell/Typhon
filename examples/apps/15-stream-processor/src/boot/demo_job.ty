@@ -132,27 +132,36 @@ def _agg_row_callback(row: object) -> None:
             print(f"  callback: key={row.key} avg={row.avg_value:.2f}")
 
 
+async def _produce_ticks(runner: Runner, out_q: asyncio.Queue) -> None:
+    let capacity: int = runner.config.queue_capacity
+    let source_q: asyncio.Queue = asyncio.Queue(maxsize=capacity)
+    let mapped_q: asyncio.Queue = asyncio.Queue(maxsize=capacity)
+    let filtered_q: asyncio.Queue = asyncio.Queue(maxsize=capacity)
+    let topo: Topology = runner.topology
+    # The first three operators make up the demo's linear input pipeline.
+    gather:
+        source_task = runner.run_source(topo.sources[0], source_q)
+        map_task = runner.run_operator(topo.operators[0], source_q, mapped_q)
+        filter_task = runner.run_operator(topo.operators[1], mapped_q, filtered_q)
+        key_task = runner.run_operator(topo.operators[2], filtered_q, out_q)
+
+
 # Run the demo end to end. Returns the captured aggregate rows so the CLI can
 # print a summary.
 pub async def run_demo(cfg: JobConfig) -> list[AggregateRow]:
     let topo: Topology = build_demo_topology(cfg)
     let runner: Runner = new_runner(JobId("demo-mav"), topo, cfg)
 
-    # Build inter-operator queues. For this simplified demo the runner drives
-    # the chain serially via a single queue between source → window → sink,
-    # bypassing the map/filter/keyBy operators (which are still constructed
-    # and registered in the topology, exercising those builders).
-    let q_in: asyncio.Queue = asyncio.Queue(maxsize=cfg.queue_capacity)
+    let q_ticks: asyncio.Queue = asyncio.Queue(maxsize=cfg.queue_capacity)
     let q_after_window: asyncio.Queue = asyncio.Queue(maxsize=cfg.queue_capacity)
 
-    let src: Source = topo.sources[0]
     let print_sink: Sink = topo.sinks[0]
 
     # Spawn coroutines for the source, window-aggregate, and sink. `gather:`
     # awaits the source and window concurrently so envelopes can flow.
     gather:
-        s_task = runner.run_source(src, q_in)
-        w_task = runner.run_window_aggregate(q_in, q_after_window)
+        s_task = _produce_ticks(runner, q_ticks)
+        w_task = runner.run_window_aggregate(q_ticks, q_after_window)
         sink_task = runner.run_sink(print_sink, q_after_window)
 
     if cfg.print_events:
@@ -183,17 +192,15 @@ pub async def run_collecting_demo(cfg: JobConfig) -> tuple[list[object], int]:
 
     let runner: Runner = new_runner(JobId("demo-collect"), topo, cfg)
 
-    let q_in: asyncio.Queue = asyncio.Queue(maxsize=cfg.queue_capacity)
+    let q_ticks: asyncio.Queue = asyncio.Queue(maxsize=cfg.queue_capacity)
     let q_after_window: asyncio.Queue = asyncio.Queue(maxsize=cfg.queue_capacity)
-
-    let src: Source = topo.sources[0]
 
     # Exercise both `go` (fire-and-forget with strong-ref registry) and an
     # `await` of an explicit task handle. The source and window run as
     # background tasks; the sink is awaited inline so we know when the demo
     # finishes.
-    go runner.run_source(src, q_in) -> src_task
-    go runner.run_window_aggregate(q_in, q_after_window) -> win_task
+    go _produce_ticks(runner, q_ticks) -> src_task
+    go runner.run_window_aggregate(q_ticks, q_after_window) -> win_task
     await runner.run_sink(buf_sink, q_after_window)
     await src_task
     await win_task

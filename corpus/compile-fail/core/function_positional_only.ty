@@ -1,0 +1,9 @@
+# expect: tyc::unknown_kwarg
+# message: positional-only
+
+def scale(value: int, /, factor: int) -> int:
+    return value * factor
+
+
+# fix: print(scale(2, factor=4))
+print(scale(value=2, factor=4))

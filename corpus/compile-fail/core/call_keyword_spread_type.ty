@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+# run: offline
+
+def add(number: int) -> int:
+    return number + 1
+
+# fix: print(add(**{"number": 2}))
+print(add(**{"number": "two"}))

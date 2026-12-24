@@ -1,0 +1,15 @@
+# expect: tyc::type_mismatch
+# message: expected `typing.SupportsIndex`, found `str`
+from datetime import date as calendar_date
+from enum import IntEnum
+
+class Year(IntEnum):
+    Leap = 2024
+
+plain class February:
+    def __index__(self) -> int:
+        return 2
+
+
+# fix: let leap_day = calendar_date(Year.Leap, month=February(), day=29)
+let leap_day = calendar_date(Year.Leap, month="February", day=29)

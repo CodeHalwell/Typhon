@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Request`: `url`
+# dependencies: httpx
+
+from httpx import Request
+
+# fix: Request("GET", "https://example.test")
+Request("GET")

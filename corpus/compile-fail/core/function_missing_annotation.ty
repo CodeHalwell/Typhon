@@ -1,0 +1,6 @@
+# expect: tyc::missing_annotation
+# message: parameter `name` on `greet`
+
+# fix: def greet(name: str) -> str:
+def greet(name) -> str:
+    return f"Hello, {name}"

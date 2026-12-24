@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'header' to `Request`
+# dependencies: httpx
+
+from httpx import Request
+
+# fix: Request("GET", "https://example.test", headers={})
+Request("GET", "https://example.test", header={})

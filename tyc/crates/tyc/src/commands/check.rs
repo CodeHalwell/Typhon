@@ -411,6 +411,7 @@ fn check_scope(args: &CheckArgs, scope: &CheckScope) -> Result<ScopeOutcome> {
     // degrades gracefully (it'll just under-match rather than panic).
     let src_dir = project_root.join(&config.project.src);
     let src_dir_canon = src_dir.canonicalize().unwrap_or(src_dir);
+    let src_root_is_package = has_project_config && super::build::is_package_root(&src_dir_canon);
     // W4-16: settings that are accepted but cannot take effect.
     if has_project_config {
         for advisory in config.advisories(false) {
@@ -572,6 +573,7 @@ fn check_scope(args: &CheckArgs, scope: &CheckScope) -> Result<ScopeOutcome> {
                 // emit Python that fails on the first import.
                 let depth_path = path.canonicalize().unwrap_or_else(|_| path.clone());
                 if let Some(depth) = super::build::module_depth_below(&depth_path, &src_dir_canon) {
+                    let depth = depth + usize::from(src_root_is_package);
                     for (snippet, offset, length) in
                         super::build::scan_overdeep_relative_imports(&source, depth)
                     {
@@ -761,7 +763,11 @@ fn check_scope(args: &CheckArgs, scope: &CheckScope) -> Result<ScopeOutcome> {
                 .map_err(|e| miette!("failed to create temp build dir for --with-ty: {e}"))?;
             crate::commands::build::run_scratch(crate::commands::build::BuildArgs {
                 path: project_root.clone(),
-                out: Some(td.path().to_path_buf()),
+                out: Some(crate::commands::build::temporary_output(
+                    td.path(),
+                    &project_root,
+                    &config,
+                )),
                 no_format: true,
                 check: false,
                 no_sync: true,

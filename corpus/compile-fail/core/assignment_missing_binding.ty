@@ -1,0 +1,7 @@
+# expect: tyc::missing_binding_kind
+# message: local binding 'next_value'
+
+def increment(n: int) -> int:
+    # fix: let next_value: int = n + 1
+    next_value = n + 1
+    return next_value

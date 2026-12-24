@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `TypeAdapter`: `type`
+# dependencies: pydantic
+
+from pydantic import TypeAdapter
+
+# fix: TypeAdapter(int)
+TypeAdapter()

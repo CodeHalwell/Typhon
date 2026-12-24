@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+# message: 2 values to unpack
+
+# fix: let (key, value) = ("size", 1)
+let (key, value) = ("size", 1, True)
+print(key, value)

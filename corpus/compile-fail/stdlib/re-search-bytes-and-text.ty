@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: function `search`
+import re
+
+# fix: let match_result = re.search(b"x", b"text")
+let match_result = re.search("x", b"text")

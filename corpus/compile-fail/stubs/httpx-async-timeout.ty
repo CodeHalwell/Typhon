@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `float`, found `str`
+
+from httpx import AsyncClient
+
+async def fetch(client: AsyncClient) -> None:
+    # fix: let response = await client.get("/health", timeout=1.5)
+    let response = await client.get("/health", timeout="soon")

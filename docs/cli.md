@@ -47,6 +47,17 @@ tyc build
 
 ## `tyc build`
 
+Use a dedicated output directory such as `build/`. Keep hand-written files
+in `src/`. The current compiler refuses a source directory as its own output,
+including via `--out`. When the trees overlap it checks for collisions before
+writing. On beta.8, pointing output at `src/` can overwrite a Python file.
+If you replace your last `.ty` file with Python on beta.8, build into a fresh
+output directory to avoid running stale code.
+
+When a build includes Typhon sources, keep
+`typhon_runtime/` available for generated helpers. Overlapping trees reserve
+these paths up front, even when a particular build uses no runtime helpers.
+
 In addition to the codegen pipeline, every `tyc build` bootstraps the
 Python environment for the project:
 
@@ -84,8 +95,7 @@ Python environment for the project:
    `typhon_runtime/` the code no longer needs) is deleted. For a build
    directory from before the manifest existed, compiled modules with a
    leftover `.sourcemaps/` sidecar and the generated `typhon_runtime/`
-   are recognised the same way. Files `tyc` did not write are never
-   touched. **If you commit `build/`, commit `.tyc-build-manifest` with
+   are recognised the same way. Cleanup leaves unrelated files in place. **If you commit `build/`, commit `.tyc-build-manifest` with
    it** (and don't let a `.*` rule in `.gitignore` drop it): a build on
    a fresh clone reads it to know which files it may remove.
 5. **Emitted Python passes `ruff check`.** With `[emit] format = true`
@@ -115,8 +125,9 @@ import each other with `from .sibling import x`: the emitted `build/`
 directory is not a package, so those imports are emitted absolute
 (`from sibling import x`), which is what `python build/main.py` — where
 `build/` is `sys.path[0]` — resolves. A source root that *is* a package
-(it has an `__init__.ty`) keeps its relative imports and is run as a
-module instead; see the multi-file note under `tyc run` below.
+(with `__init__.ty` or `__init__.py`) uses relative imports for its
+generated runtime as well. Run it from the project root with
+`python -m build.main` or `tyc run --compile`.
 
 | Flag | Effect |
 |------|--------|
@@ -175,7 +186,7 @@ tyc profile --mode cpu --rate 10khz  # CPU time only, sampled at 10 kHz
 |------|--------|
 | `--sample` / `--instrument` | Pick the mode instead of following the target. |
 | `--python PYTHON` | Interpreter to sample under. Default: the project's `.venv`, then `python3.<minor>` for the target. It must have `profiling.sampling` (CPython 3.15+); an older one fails with a pointer to `--instrument`. |
-| `--entry FILE` | Entry point inside the build directory (default `main.py`). A package entry runs as `python -m`, as with `tyc run --compile`. |
+| `--entry FILE` | Entry point inside the build directory (default `main.py`). A package entry runs as `python -m`. |
 | `--rate RATE` | Sampling rate, e.g. `10khz` (Tachyon's default is 1 kHz). |
 | `--mode wall\|cpu\|gil\|exception` | What a sample counts (default `wall`). |
 | `--async-aware` | Rebuild stacks from asyncio tasks. |
@@ -187,10 +198,10 @@ Tachyon's raw output is kept in `<out>/.profile/tachyon.collapsed`. With `[optim
 
 ### Instrumenting
 
-Runs the normal `tyc build`, then rewrites every emitted `.py` so each **top-level** `def` / `async def` (not methods, not nested functions, not the generated `typhon_runtime/` helpers) is wrapped in a lightweight timing decorator, and drops a `typhon_profile.py` helper next to the emitted code. `tyc profile` does **not** run the program: you run the instrumented entry point yourself with a representative workload, and on interpreter exit an `atexit` hook writes `typhon-profile.json` — a JSON object keyed `"<module>.<qualname>"` (`fn.__module__` + `fn.__qualname__`) with `{"calls": N, "total_seconds": F}` values.
+Runs the normal `tyc build`, then rewrites every emitted `.py` so each **top-level** `def` / `async def` (not methods, not nested functions, not the generated `typhon_runtime/` helpers) is wrapped in a lightweight timing decorator, and drops a `typhon_profile.py` helper next to the emitted code. `tyc profile --instrument` only produces the build. You run the instrumented entry point yourself with a representative workload, and on interpreter exit an `atexit` hook writes `typhon-profile.json` — a JSON object keyed `"<module>.<qualname>"` (`fn.__module__` + `fn.__qualname__`) with `{"calls": N, "total_seconds": F}` values.
 
 ```bash
-tyc profile                          # instrumented build → build/ (or --out DIR)
+tyc profile --instrument             # instrumented build → build/ (or --out DIR)
 python build/main.py --bench         # run from the project root; typhon-profile.json is written on exit
 tyc build                            # [strictness] pgo-memoise = true promotes hot pure fns to @functools.cache
 ```
@@ -283,7 +294,7 @@ tyc ty --out build/
 tyc ty --watch
 
 # Pass extra flags to `ty check` verbatim:
-tyc ty -- --strict
+tyc ty -- --error-on-warning
 ```
 
 | Flag | Purpose |
@@ -293,6 +304,8 @@ tyc ty -- --strict
 | `--no-build` | Skip the build step; requires `--out` so the directory is known |
 | `--watch` | Watch source directory and re-run on `.ty` / `.dty` changes |
 | `--raw` | Forward `ty`'s output verbatim (opt out of `.py` → `.ty` source-map re-attribution) |
+
+The current compiler gives `ty` the build's import paths, including the package parent where needed. It excludes generated runtime implementations from diagnostics while keeping them importable. Application modules and copied Python files are checked. The integration is tested with `ty` 1.5.0. On published beta.8, `tyc ty` also checks generated helpers. To check just the starter entry point, use `ty check build/main.py` after `tyc build`.
 
 **Build-integrated since v0.12.0.** The same `ty` pass is wired into the build via `[checker] external = "ty"` (or `--with-ty` on `tyc build` / `tyc check`) — see [`tyc build`](#tyc-build). The standalone `tyc ty` command and the build hook share one `run_ty_check` helper, so `tyc ty` stays the way to run it ad-hoc (watch mode, explicit output dir, extra flags). An embedded in-process `ty` checker (Phase 2) was prototyped and proven feasible but is **not shipped**: it requires a git dependency on `astral-sh/ruff` that the repo's `cargo deny` policy disallows, and offers no capability the subprocess path lacks. See [ty-integration.md](ty-integration.md).
 
@@ -396,9 +409,11 @@ Executes a Typhon program. Two execution modes:
 
 Both modes type-check before executing. VM mode runs `tyc check` directly; `--compile` mode runs the full `tyc build` pipeline (which includes the check). The VM used to skip the static pass and crash with a Python-style `NameError` on programs that should have surfaced `tyc::unknown_name`; v0.3.1 gates VM execution behind the check pipeline, so unresolved names / type errors / arity mismatches fail the same way they would under `tyc check` or `tyc build`. The `TYC_SKIP_CHECK=1` env var disables the pre-VM check for the rare case where you want the legacy run-only-the-VM behaviour (mostly: probing the VM against deliberately-broken inputs in stress harnesses). `--compile` has no equivalent bypass — the build pipeline always type-checks.
 
-**Multi-file projects (v0.9.0).** The VM loads sibling `.ty` modules from the project source root on demand, honours relative imports (`from .repo import x`, `from ..pkg.users import load`), and caches each module's bindings as a `Value::Module`. `tyc run --compile` now spawns `python -m <pkg>.main` instead of `python build/main.py` so relative imports in the entry point resolve correctly under the compiled path too.
+**Projects and scripts.** The VM loads sibling `.ty` modules on demand and honours relative imports. For a package entry, compiled execution runs the selected file with its package context so relative imports resolve and a same-named module cannot replace it. You can run `tyc run --compile src/cli.ty` directly. A file under the project's configured `src` uses that project's settings, dependencies and interpreter. A standalone script gets a temporary project with its imported siblings. Diagnostics retain the original script path. Both single-file paths use temporary build output and reject `--no-build`. Temporary runs keep the package name and reuse the existing environment. Run `tyc sync` first if dependencies need installing.
 
-**Standalone scripts.** `tyc run --compile script.ty` builds the script and its local Typhon imports in a temporary project, runs it with CPython and removes the temporary files on exit. This also applies when the VM falls back to CPython for a script. Run the project directory instead to use its build settings and dependencies. The `--no-build` flag requires a project.
+**Package imports.** In the current compiler, a Typhon sibling import such as `from helper import get` keeps its package context under both `tyc run` and `python -m app.main`. Handwritten Python helpers are copied verbatim. When a helper needs the same `Ok` class as the application, use `from .typhon_runtime import Ok` in the package root or `from ..typhon_runtime import Ok` one subpackage down. The CLI also resolves a bare `from typhon_runtime import Ok` to that package runtime, while direct `python -m app.main` uses Python’s normal import search path.
+
+**Validation and template strings.** `tyc run` selects CPython before running code that declares a `model` or uses Pydantic's `BaseModel`. An unrelated method named `model_validate` can still run in the VM. Template strings also require CPython (3.14+). With `--no-fallback` these programs fail before execution.
 
 **VM coverage parity with the compiled path (v0.9.0).** The VM now handles `Result` combinators (`.map` / `.map_err` / `.and_then` / `.or_else` on `Ok` / `Err`), write/append/binary `open()` modes (plus `__enter__` / `__exit__`), class patterns on built-in types in `match` (`case str() as s:`, `case int() as n:`), `frozenset` as a dict key, deep `freeze let`, comptime substitution, `lazy import np = numpy`, `class!` exception fields surviving `except X as e:`, `dataclasses.field(default_factory=...)` per-instance factories, and native shims for `collections.deque` / `heapq` / `contextlib.contextmanager` / `pydantic.BaseModel`. See [docs/vm.md](vm.md) for the full surface.
 
@@ -435,13 +450,13 @@ tyc run --compile --entry api.py
 | Flag | Mode | Purpose |
 |------|------|---------|
 | `--compile` (alias `--no-vm`) | switch | Build to `.py` and exec CPython instead of using the VM |
-| `--no-fallback` | vm | Fail with the VM's own `ModuleNotFoundError` instead of taking the compiled path for an unmodelled import |
+| `--no-fallback` | vm | Require the VM. Models and template strings fail before execution. Unsupported imports surface the VM’s own error. |
 | `--entry FILE` | compile | Entry-point file relative to the build dir (default `main.py`) |
 | `--python PATH` | both | Python interpreter. Defaults to the project's `.venv`, else `python3.<minor>` for `[python] target`, else `python3` — a project targeting 3.13+ must not be run by whatever `python3` is first on `PATH`, since the emitted PEP 695 syntax is a `SyntaxError` on 3.11 |
 | `--temp` / `-t` | compile | Build into a tempdir that is deleted on exit; mutually exclusive with `--no-build` |
 | `--no-build` | compile | Skip rebuilding; assume the persistent `build/` is current |
 
-The compile-only flags (`--entry`, `--python`, `--temp`, `--no-build`) are rejected by clap unless `--compile` is also given, so a mistaken combination fails fast at the CLI rather than being silently ignored.
+`--entry`, `--temp` and `--no-build` require `--compile`. You can pass `--python` without `--compile` to choose the interpreter for an automatic fallback.
 
 ## `tyc add` / `tyc remove` / `tyc sync`
 

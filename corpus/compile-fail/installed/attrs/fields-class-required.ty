@@ -1,0 +1,15 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `fields`: `cls`
+# dependencies: attrs
+# run: offline
+
+from attrs import fields, define
+
+
+@define
+plain class Point:
+    x: int
+
+
+# fix: assert fields(Point).x.name == "x"
+fields()

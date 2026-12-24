@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `key`
+from zoneinfo import ZoneInfo
+
+# fix: let zone = ZoneInfo("UTC")
+let zone = ZoneInfo()

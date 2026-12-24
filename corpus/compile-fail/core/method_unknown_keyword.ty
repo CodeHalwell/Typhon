@@ -1,0 +1,15 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'times'
+
+class Counter:
+    total: int = 0
+
+
+impl Counter:
+    def add(self, amount: int) -> None:
+        self.total += amount
+
+
+let counter: Counter = Counter()
+# fix: counter.add(1)
+counter.add(1, times=2)

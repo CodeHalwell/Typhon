@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `bool`, found `str`
+# dependencies: rich
+
+from rich.console import Console
+
+# fix: Console(highlight=True)
+Console(highlight="yes")

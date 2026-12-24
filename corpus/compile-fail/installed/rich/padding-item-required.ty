@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Padding`: `renderable`
+# dependencies: rich
+
+from rich.padding import Padding
+
+# fix: Padding("hello")
+Padding()

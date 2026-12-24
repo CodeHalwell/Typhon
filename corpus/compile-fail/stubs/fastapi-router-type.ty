@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `fastapi.APIRouter`, found `fastapi.FastAPI`
+
+import fastapi
+
+let app = fastapi.FastAPI(title="Catalog")
+# fix: app.include_router(fastapi.APIRouter())
+app.include_router(app)

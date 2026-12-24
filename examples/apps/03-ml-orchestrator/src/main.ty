@@ -29,7 +29,7 @@ def make_synthetic_dataset(n: int, seed: int = 13) -> Dataset[list[float]]:
 
 
 def main() -> None:
-    let tracker_path: Path = Path("/tmp/typhon-experiments.jsonl")
+    let tracker_path: Path = Path("typhon-experiments.jsonl")
     let tracker = new_tracker(tracker_path)
     let orch: Orchestrator = Orchestrator(
         datasets=new_dataset_registry(),

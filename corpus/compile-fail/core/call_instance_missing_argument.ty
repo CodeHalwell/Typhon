@@ -1,0 +1,14 @@
+# expect: tyc::missing_argument
+# message: `n`
+# run: offline
+
+class Worker:
+    pass
+
+impl Worker:
+    def __call__(self, n: int) -> int:
+        return n + 1
+
+let worker = Worker()
+# fix: print(worker(2))
+print(worker())

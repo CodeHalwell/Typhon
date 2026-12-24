@@ -1,0 +1,6 @@
+# expect: ty::too-many-positional-arguments
+# message: bound method `Path.stat`
+from pathlib import Path
+
+# fix: let metadata = Path(".").stat(follow_symlinks=False)
+let metadata = Path(".").stat(False)

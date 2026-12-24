@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `suffix`
+from pathlib import Path
+
+# fix: let markdown = Path("notes.txt").with_suffix(".md")
+let markdown = Path("notes.txt").with_suffix()

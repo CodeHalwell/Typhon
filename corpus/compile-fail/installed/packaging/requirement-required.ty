@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Requirement`: `requirement_string`
+# dependencies: packaging
+
+from packaging.requirements import Requirement
+
+# fix: Requirement("demo>=1.0")
+Requirement()

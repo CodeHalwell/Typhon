@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Response`: `status_code`
+# dependencies: httpx
+
+from httpx import Response
+
+# fix: Response(204)
+Response()

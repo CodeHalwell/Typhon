@@ -1,0 +1,7 @@
+# expect: tyc::type_mismatch
+# message: 2 values to unpack
+
+def read(row: tuple[int] | tuple[int, int, int]) -> None:
+    # fix: let first, *rest = row
+    let first, rest = row
+    print(first, rest)

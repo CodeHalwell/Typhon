@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `SafeLoader`: `stream`
+# dependencies: PyYAML
+
+from yaml import SafeLoader
+
+# fix: SafeLoader("value: 1")
+SafeLoader()

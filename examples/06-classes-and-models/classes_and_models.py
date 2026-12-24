@@ -1,6 +1,8 @@
 from __future__ import annotations
-from pydantic import BaseModel, ConfigDict
+
 import dataclasses
+
+from pydantic import BaseModel, ConfigDict
 
 
 @dataclasses.dataclass(slots=True)
@@ -50,7 +52,7 @@ class ApiUser(BaseModel):
     age: int | None = None
 
 
-def __typhon_ext_str__slug(self: str) -> str:
+def __typhon_ext_str__slug__(self: str) -> str:
     return self.lower().replace(" ", "-")
 
 
@@ -65,7 +67,7 @@ def main() -> None:
     api: ApiUser = ApiUser(id=2, name="Grace Hopper", email="grace@example.com")
     print(api)
     title: str = "The Quick Brown Fox"
-    print(__typhon_ext_str__slug(title))
+    print(__typhon_ext_str__slug__(title))
     cart: Cart = Cart()
     cart.add("apple")
     cart.add("pear")

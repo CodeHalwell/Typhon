@@ -3435,3 +3435,141 @@ show(sorted(list(range(320)) + list(range(52, 0, -1)) + list(range(130))))
 "#,
     );
 }
+
+#[test]
+fn formatting_calls_and_collection_order_match_cpython() {
+    assert_matches_cpython(
+        "nested formats, duplicate keywords, heap ordering, JSON keys and signed zero",
+        r#"
+import heapq
+import json
+show(f"{7:{5:02d}d}", f"{7:{5!s}d}", 0 / -1)
+show(sorted([float("nan"), 3, 1]), sorted([3, float("nan"), 1]))
+xs = [i % 13 for i in range(180)]
+xs.sort(reverse=True, key=lambda v: v % 5)
+show(xs)
+show(json.dumps({2: "small", 10: "big", -4: "negative"}, sort_keys=True))
+try:
+    json.dumps({"k": 1, 2: 3}, sort_keys=True)
+except TypeError:
+    show("mixed keys")
+def call(x: int) -> None:
+    show("called", x)
+try:
+    call(x=1, **{"x": 2})
+except TypeError:
+    show("duplicate")
+try:
+    call(**{"x": 1}, **{"x": 2})
+except TypeError:
+    show("duplicate spreads")
+xs = [[1], [2], [3]]
+heapq.heapify(xs)
+show(heapq.heappop(xs), heapq.heapreplace(xs, [0]), heapq.heappushpop(xs, [5]), xs)
+try:
+    heapq.heapify([1, "bad"])
+except TypeError:
+    show("mixed heap")
+"#,
+    );
+}
+
+#[test]
+fn nested_format_and_keyword_expansion_keep_python_side_effect_order() {
+    assert_matches_cpython(
+        "nested formatting and duplicate keyword evaluation order",
+        r#"
+plain class Width:
+    def __str__(self) -> str:
+        show("str")
+        return "4"
+    def __format__(self, spec: str) -> str:
+        show("format", spec)
+        return "4"
+show(f"{7:{Width()}d}", f"{Width()}", f"{7:{Width()!s}d}")
+def arg(label: str) -> int:
+    show(label)
+    return 2
+def f(**kw: int) -> None:
+    show("called", kw)
+try:
+    f(**{"x": 1}, x=arg("duplicate"), y=arg("next"), **{"z": arg("later spread")})
+except TypeError:
+    show("rejected")
+try:
+    f(**{2: 1}, z=arg("non-string key"))
+except TypeError:
+    show("rejected key")
+"#,
+    );
+}
+
+#[test]
+fn expanded_keywords_cannot_replace_a_positional_value() {
+    assert_matches_cpython(
+        "duplicate values in functions and bound methods",
+        r#"
+def f(number: int) -> int:
+    show("body should only run for a valid call")
+    return number + 1
+plain class Counter:
+    def add(self, number: int) -> int:
+        return number + 1
+for action in [f, Counter().add]:
+    try:
+        action(1, **{"number": 2})
+    except TypeError as error:
+        show(str(error))
+    show(action(**{"number": 3}))
+def control(number: int, /, **options: int) -> int:
+    return number + options["number"]
+show(control(1, **{"number": 2}))
+"#,
+    );
+}
+
+#[test]
+fn sorting_keeps_every_item_when_a_merge_comparison_raises() {
+    assert_matches_cpython(
+        "comparison error while merging ascending runs",
+        r#"
+plain class Rank:
+    def __lt__(self, other):
+        if self.run != other.run:
+            comparisons.append(self.value)
+            if len(comparisons) == 25:
+                raise ValueError("merge")
+        return self.value < other.value
+
+def ranked(pair):
+    item = Rank()
+    item.run, item.value = pair
+    return item
+
+for split in [48, 80]:
+    comparisons = []
+    xs = [(0, i * 2) for i in range(split)] + [(1, i * 2 + 1) for i in range(128 - split)]
+    trap("partial", lambda: xs.sort(key=ranked))
+    show(xs)
+"#,
+    );
+}
+
+#[test]
+fn nan_sort_matches_cpython_at_merge_boundaries() {
+    assert_matches_cpython(
+        "non-total order through natural runs, merges and galloping",
+        r#"
+nan = float("nan")
+for n in [5, 16, 17, 33, 100]:
+    values = [nan, 2.0, 1.0, 2.0] * n
+    show(sorted(values))
+    values.sort(reverse=True)
+    show(values)
+for offset in range(9):
+    pattern = [float(i) if i != 0 else nan for i in range(9)]
+    values = [pattern[(i * 37 ^ (i // 28) + offset) % 9] for i in range(301)]
+    show(sorted(values), sorted(values, reverse=True))
+"#,
+    );
+}

@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `get_template`: `name`
+
+import jinja2
+
+let loader = jinja2.FileSystemLoader("templates")
+let templates = jinja2.Environment(loader=loader, autoescape=True)
+# fix: let page = templates.get_template("index.html")
+let page = templates.get_template()

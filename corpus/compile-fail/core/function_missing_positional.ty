@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: `add`: `right`
+
+def add(left: int, right: int) -> int:
+    return left + right
+
+
+# fix: print(add(1, 2))
+print(add(1))

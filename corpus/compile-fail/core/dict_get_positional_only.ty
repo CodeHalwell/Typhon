@@ -1,0 +1,7 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'default' to `get`
+# run: offline
+
+let counts: dict[str, int] = {"open": 1}
+# fix: assert counts.get("closed", 0) == 0
+assert counts.get("closed", default=0) == 0

@@ -45,7 +45,9 @@ src/
 
 `tyc build` mirrors the source tree into `build/`: `src/domain/user.ty` → `build/domain/user.py`. Subpackage `__init__.ty` files generate `build/domain/__init__.py`.
 
-See `examples/apps/01..15-*/` for canonical multi-file layouts.
+See `examples/apps/` for 16 multi-file projects.
+
+Use separate directories for `src` and `out`. The compiler rejects identical paths and checks overlapping trees for collisions before writing. For a flat source root, run `python build/main.py`. When the source root has `__init__.ty` or `__init__.py`, use `python -m build.main` from the project root or `tyc run --compile`. Handwritten Python helpers are copied verbatim. Import the package's runtime with `from .typhon_runtime import Ok` in a root helper or `from ..typhon_runtime import Ok` one level down.
 
 ---
 
@@ -203,7 +205,7 @@ Without `pub *`, every time you add a `pub class` to a sibling module you'd have
 
 ## 5. Recommended package shape for non-trivial apps
 
-The `examples/apps/01..15-*/` projects use this layout consistently:
+The projects in `examples/apps/` illustrate variations on this layout.
 
 ```
 src/
@@ -290,48 +292,21 @@ If `uv` is missing on PATH, `tyc add` still rewrites the manifest and prints an 
 
 ## 8. Tests
 
-Tests use the same `.ty` extension and run under the configured Python interpreter. Pytest is the default test runner.
-
-```
-tests/
-└── test_calculator.ty
-```
-
-```python
-import pytest
-
-from src.calculator import div, average
-
-
-def test_div_by_zero() -> None:
-    match div(1.0, 0.0):
-        case Ok(_):
-            pytest.fail("expected Err")
-        case Err(e):
-            assert isinstance(e, DivideByZero)
-
-
-@pytest.mark.parametrize("xs,expected", [
-    ([1.0], 1.0),
-    ([1.0, 3.0], 2.0),
-])
-def test_average_parametrised(xs: list[float], expected: float) -> None:
-    match average(xs):
-        case Ok(v):
-            assert v == expected
-        case Err(_):
-            pytest.fail("unexpected Err")
-```
-
-After `tyc build`, run pytest as usual against the emitted Python:
+Run the calculator from the Typhon repository root in a Python 3.15 environment with pytest installed.
 
 ```bash
-tyc build
-tyc build tests/       # compiles tests/ into build/tests/ (+ conftest.py)
-pytest build/tests/
+tyc init calculator-demo
+cp examples/testing/*.ty calculator-demo/src/
+cd calculator-demo
+tyc add pytest --dev --no-sync
+tyc check
+tyc build --no-sync
+python -m pytest -q build/test_calculator.py
 ```
 
-`examples/testing/` is the canonical pattern.
+Expect nine passing tests. Building the calculator and tests together gives both the same generated `Ok` and `Err` classes. See `examples/testing/README.md`.
+
+For a project with a separate `tests/` directory, build the main project first, then use `tyc build tests/` and `python -m pytest build/tests/`. The generated `conftest.py` puts the build output on the Python import path.
 
 ---
 
@@ -343,7 +318,8 @@ pytest build/tests/
 - run: tyc build                       # full pipeline (optional in CI; check covers most)
 - run: tyc ty                          # second-opinion (needs `pip install ty`)
 - run: tyc stubtest                    # runtime stub probe (needs mypy in the venv)
-- run: pytest build/                   # if you ship tests
+- run: tyc build tests/                # if tests live under tests/
+- run: python -m pytest build/tests/
 ```
 
 `tyc check` exits non-zero on any `tyc::*` diagnostic at `"error"` severity, plus on missing required env vars (`comptime let` reads listed in `[env] required`).
@@ -352,7 +328,7 @@ Severity controls (in `typhon.toml`):
 
 ```toml
 [strictness]
-unused-import          = "error"  # default
+unused-import          = "error"  # stricter than the scaffold default
 exhaustive-match       = "error"  # default
 methods-in-class-body  = "warn"   # bump to "error" to break CI on Rule 4 violations
 require-with           = "warn"   # bump to "error" for tyc::resource_not_managed
@@ -388,7 +364,7 @@ build/
 │   │   ├── ids.py.map
 │   │   └── ...
 │   └── ...
-└── pyproject.toml       # generated; merged with user-managed [tool.*] tables
+└── .tyc-build-manifest  # tracks generated files
 ```
 
 The `build/` tree is the deployable artifact. **It contains zero Typhon-specific dependencies** — just CPython code plus the generated `typhon_runtime/` package (no PyPI release of that package; every project ships its own copy).

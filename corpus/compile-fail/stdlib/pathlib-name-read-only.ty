@@ -1,0 +1,8 @@
+# expect: ty::invalid-assignment
+# message: read-only property `name`
+from pathlib import Path
+
+
+def rename(path: Path) -> None:
+    # fix: path.rename("new.txt")
+    path.name = "new.txt"

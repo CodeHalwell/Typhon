@@ -107,7 +107,7 @@ pgo-memoise = true
 pgo-min-calls = 100
 ```
 
-When on, `tyc build` reads `typhon-profile.json` (produced by a prior `tyc profile` run) and promotes provably pure, cache-safe functions (the same bar as `auto-memoise`) whose observed call count meets `pgo-min-calls` to the same bounded, typed `@functools.lru_cache`. Missing profile file is not an error — PGO is best-effort.
+When on, `tyc build` reads `typhon-profile.json` (produced by running the build from `tyc profile --instrument`) and promotes provably pure, cache-safe functions (the same bar as `auto-memoise`) whose observed call count meets `pgo-min-calls` to the same bounded, typed `@functools.lru_cache`. Missing profile file is not an error — PGO is best-effort.
 
 This is the right shape for hot-loop helpers that aren't worth manually marking but show up at the top of a profile.
 

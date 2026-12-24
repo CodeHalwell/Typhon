@@ -1,0 +1,10 @@
+# expect: tyc::frozen_inheritance_conflict
+# message: base `Event` is frozen
+
+class Event frozen:
+    sequence: int
+
+
+# fix: class Message frozen(Event):
+class Message(Event):
+    text: str

@@ -102,7 +102,7 @@ fn unparsable_number(s: &str, ty: &str) -> String {
     )
 }
 
-/// Evaluation-step budget for one `comptime let` binding (every expression
+/// Evaluation-step budget for one source file (every expression
 /// node and statement evaluated counts one step). The depth cap alone does
 /// not bound the work: `f(n) = f(n - 1) + f(n - 1)` stays within 64 frames
 /// while doing 2^64 calls, which hung `tyc check`, `tyc build` and the LSP.
@@ -1386,6 +1386,7 @@ pub fn evaluate_comptime_with_functions(
         bindings,
         comptime_function_names,
         &comptime_env_policy(),
+        MAX_COMPTIME_STEPS,
     )
 }
 
@@ -1414,6 +1415,7 @@ pub fn evaluate_comptime_in_source(
         bindings,
         comptime_function_names,
         &comptime_env_policy(),
+        MAX_COMPTIME_STEPS,
     )
 }
 
@@ -1433,6 +1435,7 @@ pub fn evaluate_comptime_in_source_with_policy(
         bindings,
         comptime_function_names,
         policy,
+        MAX_COMPTIME_STEPS,
     )
 }
 
@@ -1595,6 +1598,7 @@ fn evaluate_comptime_inner(
     bindings: &[ComptimeBinding],
     comptime_function_names: &[String],
     env_policy: &ComptimeEnvPolicy,
+    max_steps: u64,
 ) -> (HashMap<String, ComptimeValue>, Diagnostics) {
     let source = anchor.map(|(_, source)| source);
     // One step budget for the whole file. It used to restart for every
@@ -1658,7 +1662,7 @@ fn evaluate_comptime_inner(
                 ));
             }
             Some(expr) => {
-                let mut ctx = EvalContext::new(&functions);
+                let mut ctx = EvalContext::new(&functions, max_steps);
                 ctx.source = source;
                 ctx.env_policy = Some(env_policy);
                 ctx.steps = steps_spent;
@@ -1713,8 +1717,9 @@ struct EvalContext<'a> {
     /// this whole evaluation (the context threads by `&mut` through recursion,
     /// so it accumulates). Charged against [`MAX_COMPTIME_STRING_BYTES`].
     string_bytes: usize,
-    /// Evaluation steps taken so far; charged against [`MAX_COMPTIME_STEPS`].
+    /// Evaluation steps taken so far and the shared per-file limit.
     steps: u64,
+    max_steps: u64,
     /// The source the module was parsed from, when the caller has it (see
     /// [`evaluate_comptime_in_source`]).
     source: Option<&'a str>,
@@ -1730,13 +1735,14 @@ struct EvalContext<'a> {
 }
 
 impl<'a> EvalContext<'a> {
-    fn new(functions: &'a HashMap<&'a str, ComptimeFnDef<'a>>) -> Self {
+    fn new(functions: &'a HashMap<&'a str, ComptimeFnDef<'a>>, max_steps: u64) -> Self {
         Self {
             functions,
             locals: HashMap::new(),
             depth: 0,
             string_bytes: 0,
             steps: 0,
+            max_steps,
             source: None,
             env_policy: None,
             error_range: None,
@@ -1748,10 +1754,11 @@ impl<'a> EvalContext<'a> {
     /// diagnostic instead of hanging it (and the LSP).
     fn tick(&mut self) -> Result<(), String> {
         self.steps += 1;
-        if self.steps > MAX_COMPTIME_STEPS {
+        if self.steps > self.max_steps {
             return Err(format!(
-                "comptime evaluation exceeded its budget of {MAX_COMPTIME_STEPS} steps \
-                 (exponential recursion in a `comptime def`?) — compute the value at runtime instead"
+                "comptime evaluation exceeded its budget of {} steps \
+                 (exponential recursion in a `comptime def`?) — compute the value at runtime instead",
+                self.max_steps
             ));
         }
         Ok(())
@@ -3408,16 +3415,24 @@ mod tests {
     }
 
     fn eval(src: &str) -> (HashMap<String, ComptimeValue>, Diagnostics) {
+        eval_with_step_limit(src, MAX_COMPTIME_STEPS)
+    }
+
+    fn eval_with_step_limit(
+        src: &str,
+        max_steps: u64,
+    ) -> (HashMap<String, ComptimeValue>, Diagnostics) {
         let prep = preprocess(src);
         let module = tyc_syntax::parse_module(&prep.python_source)
             .expect("parse failed")
             .into_syntax();
-        evaluate_comptime_in_source(
+        evaluate_comptime_inner(
             &module,
-            "t.ty",
-            &prep.python_source,
+            Some(("t.ty", &prep.python_source)),
             &prep.comptime_bindings,
             &prep.comptime_functions,
+            &comptime_env_policy(),
+            max_steps,
         )
     }
 
@@ -3477,14 +3492,11 @@ comptime def f(n: int) -> int:
 
 comptime let X: int = f(40)
 ";
-        let started = std::time::Instant::now();
-        let (values, diags) = eval(src);
+        let (values, diags) = eval_with_step_limit(src, 4_096);
         assert!(!values.contains_key("X"));
-        assert!(first_error(&diags).contains("budget"), "{diags:?}");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "the budget must stop the evaluation promptly: {:?}",
-            started.elapsed()
+            first_error(&diags).contains("budget of 4096 steps"),
+            "{diags:?}"
         );
         // Ordinary recursion is untouched.
         let ok = "\
@@ -3816,19 +3828,15 @@ comptime def grow(s: str, n: int) -> str:
     /// The step budget is shared by every binding in the file.
     #[test]
     fn comptime_step_budget_is_per_file_not_per_binding() {
-        let mut src = String::from(
-            "comptime def f(n: int) -> int:\n    if n == 0:\n        return 1\n    return f(n - 1) + f(n - 1)\n\n",
+        let (values, diags) = eval_with_step_limit(
+            "comptime let FIRST: int = 1 + 2\ncomptime let SECOND: int = 3 + 4\n",
+            4,
         );
-        for i in 0..40 {
-            src.push_str(&format!("comptime let N{i}: int = f(40)\n"));
-        }
-        let started = std::time::Instant::now();
-        let (_values, diags) = eval(&src);
-        assert!(diags.has_errors());
+        assert!(matches!(values.get("FIRST"), Some(ComptimeValue::Int(3))));
+        assert!(!values.contains_key("SECOND"));
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "forty runaway bindings must share one budget, took {:?}",
-            started.elapsed()
+            first_error(&diags).contains("budget of 4 steps"),
+            "{diags:?}"
         );
     }
 

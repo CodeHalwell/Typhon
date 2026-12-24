@@ -1,0 +1,8 @@
+# expect: tyc::non_exhaustive_match
+# message: missing case(s) None
+
+def show(value: int?) -> None:
+    match value:
+        # fix: case int() | None:
+        case int():
+            print(value)

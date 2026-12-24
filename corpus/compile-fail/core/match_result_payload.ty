@@ -1,0 +1,10 @@
+# expect: tyc::non_exhaustive_match
+# message: missing case(s) Err(False)
+
+def display(result: Result[int, bool]) -> None:
+    match result:
+        case Ok(value):
+            print(value)
+        # fix: case Err(_):
+        case Err(True):
+            print("failed")

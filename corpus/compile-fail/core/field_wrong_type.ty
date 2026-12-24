@@ -1,0 +1,10 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+
+class Counter:
+    value: int
+
+
+def reset(counter: Counter) -> None:
+    # fix: counter.value = 0
+    counter.value = "0"

@@ -1,0 +1,14 @@
+# expect: tyc::duplicate_argument
+# message: multiple values for argument `prefix`
+
+class User:
+    name: str
+
+impl User:
+    def greet(self, prefix: str) -> str:
+        return prefix + self.name
+
+
+let user = User("Ada")
+# fix: let greeting = user.greet(*(f"Hello, ",))
+let greeting = user.greet(*(f"Hello, ",), prefix="Hi, ")

@@ -229,6 +229,12 @@ comptime let PORT: int = int(env("PORT"))    # ❌ if PORT is not declared in [e
 
 **Fix:** declare the env var in `[env] required`, supply a default via `env("NAME", "fallback")`, or simplify the expression to a comptime-supported form (literals, arithmetic, `env(...)`, `int()` / `str()` / `float()`).
 
+## `tyc::duplicate_argument`
+
+The call supplies multiple values for the same parameter. A literal `**`
+expansion can duplicate an explicit positional or keyword value.
+For a function with a `name` parameter, use `greet("Ada")` or `greet(name="Ada")`.
+
 ## `tyc::missing_argument`
 
 A call leaves one or more required parameters unfilled. The message names
