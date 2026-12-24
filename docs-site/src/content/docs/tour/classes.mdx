@@ -261,12 +261,14 @@ Some classes can't be expressed as dataclasses: `torch.nn.Module`, `enum.Enum`, 
 
 ```python
 import torch.nn as nn
+from torch import Tensor
 
 class! MyModel(nn.Module):
     layer: nn.Linear
     dropout: float
 
-    def forward(self, x):
+impl MyModel:
+    def forward(self, x: Tensor) -> Tensor:
         return self.layer(x)
 ```
 
