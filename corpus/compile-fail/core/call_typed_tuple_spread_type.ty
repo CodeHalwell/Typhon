@@ -1,0 +1,10 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+# run: offline
+
+def add(left: int, right: int) -> int:
+    return left + right
+
+# fix: let args: tuple[int, int] = (1, 2)
+let args: tuple[int, str] = (1, "2")
+print(add(*args))

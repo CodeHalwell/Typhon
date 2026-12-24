@@ -567,26 +567,36 @@ fn shapes_of(prep: &PreprocessResult, module: &tyc_syntax::ast::ModModule) -> Mo
     // Compute it here where the preprocess metadata is in scope and hand
     // it to the extractor: a consumer of an imported frozen class sees it
     // as frozen, and variance inference treats its fields as read-only.
-    let frozen =
-        tyc_types::frozen_class_names(&prep.python_source, &module.body, &prep.frozen_class_lines);
+    let class_names = |lines: &[usize]| {
+        tyc_types::class_names_on_modifier_lines(&prep.python_source, &module.body, lines)
+    };
+    let frozen = class_names(&prep.frozen_class_lines);
     let mut shapes = tyc_types::extract_module_shapes_with(module, &frozen);
     shapes.frozen_classes = frozen;
+    for (lines, style) in [
+        (&prep.plain_class_lines, tyc_types::ConstructorStyle::Plain),
+        (&prep.raw_class_lines, tyc_types::ConstructorStyle::Raw),
+    ] {
+        for name in class_names(lines) {
+            if let Some(shape) = shapes.class_shapes.get_mut(&name) {
+                shape.constructor_style = style;
+            }
+        }
+    }
     shapes
 }
 
-/// Curated, compiler-bundled `.dty` stubs for popular third-party libraries
-/// whose own packaging defeats venv introspection (httpx and friends are the
-/// motivating case — typed, yet `inspect.signature` over the installed
-/// package can't recover a usable shape). Each entry is `(dotted_module,
-/// embedded `.dty` source)`. The "long tail" of dependencies stays best-effort
-/// (venv introspection / `ty` / an authored `.dty`); this is just the head.
+/// Curated, compiler-bundled `.dty` stubs for APIs whose signatures are
+/// otherwise unavailable to the native checker. Each entry is
+/// `(dotted_module, embedded .dty source)`.
 const BUNDLED_STUBS: &[(&str, &str)] = &[
+    ("datetime", include_str!("bundled/datetime.dty")),
     ("httpx", include_str!("bundled/httpx.dty")),
     ("requests", include_str!("bundled/requests.dty")),
 ];
 
 /// Seed `shapes` with the bundled stub for any module not already present, so
-/// the most-imported third-party libraries get real compile-time checking out
+/// selected Python APIs get compile-time checking out
 /// of the box. Gap-fill only: an authored project `.dty`/`.ty` already in
 /// `shapes` wins. Call this **before** venv enrichment — the venv pass skips
 /// modules already in `shapes`, so a bundled stub both supplies the shape and
@@ -597,14 +607,18 @@ const BUNDLED_STUBS: &[(&str, &str)] = &[
 /// false `attribute_not_found`), while the members it models still contribute
 /// real types (return types, key fields). Request methods carry
 /// `**kwargs: object` so a call passing httpx's many optional kwargs isn't
-/// rejected, and client constructors enumerate the common kwargs as optional
-/// fields.
+/// rejected. Client constructors declare their keyword-only options.
 pub fn seed_bundled_stubs(shapes: &mut std::collections::HashMap<String, ModuleShapes>) {
     for (module, source) in BUNDLED_STUBS {
         if shapes.contains_key(*module) {
             continue;
         }
         let mut extracted = extract_shapes_for_path(module, source);
+        if *module == "httpx" {
+            if let Some(headers) = extracted.class_shapes.get_mut("Headers") {
+                headers.mapping_value = Some(tyc_types::Type::Str);
+            }
+        }
         for shape in extracted.class_shapes.values_mut() {
             shape.partial = true;
         }
@@ -981,11 +995,20 @@ fn build_external_shapes(
                 .insert(b.name.clone(), canon(info).clone());
             continue;
         };
-        let Some(module_shapes) = shapes_by_module.get(&canon(info)) else {
+        let module = canon(info);
+        let Some(module_shapes) = shapes_by_module.get(&module) else {
             continue;
         };
-        if let Some(shape) = module_shapes.class_shapes.get(member) {
-            external.class_shapes.insert(b.name.clone(), shape.clone());
+        if module_shapes.class_shapes.contains_key(member)
+            || module_shapes.index_types.contains(member)
+        {
+            external.class_origins.insert(
+                b.name.clone(),
+                module_shapes.qualified_class_name(&module, member),
+            );
+        }
+        if let Some(shape) = module_shapes.imported_class(&module, member, shapes_by_module) {
+            external.class_shapes.insert(b.name.clone(), shape);
             if let Some(tps) = module_shapes.class_type_params.get(member) {
                 external
                     .class_type_params
@@ -1024,10 +1047,8 @@ fn build_external_shapes(
             if module_shapes.frozen_classes.contains(member) {
                 external.frozen_classes.insert(b.name.clone());
             }
-        } else if let Some(arity) = module_shapes.function_arities.get(member) {
-            external
-                .function_arities
-                .insert(b.name.clone(), arity.clone());
+        } else if let Some(arity) = module_shapes.imported_function(&module, member) {
+            external.function_arities.insert(b.name.clone(), arity);
         } else if let Some(variants) = module_shapes.sealed_unions.get(member) {
             // Sealed-union alias imported by name. Re-key under the
             // local import name *and* translate each variant name
@@ -1382,6 +1403,11 @@ fn apply_cross_module_extensions(
         sentinels.sort_by(|a, b| a.0.cmp(&b.0));
         for ((class, level, module), shape) in sentinels {
             let target = extension_target_key(owner, level, module, shapes_by_module);
+            let target = shapes_by_module
+                .get(&target)
+                .and_then(|m| m.class_shapes.get(class))
+                .and_then(|shape| shape.reexported_from.clone())
+                .unwrap_or(target);
             contributions.push((target, class.to_owned(), shape.clone()));
         }
     }
@@ -1396,16 +1422,12 @@ fn apply_cross_module_extensions(
     for (target, class, shape) in &contributions {
         // The consumer's local names for the class: `from a import User
         // [as U]`, or the same class re-exported by a facade it lives under.
-        for b in bindings {
-            let Some(info) = &b.import_info else { continue };
-            if info.member.as_deref() != Some(class.as_str()) {
+        let qualified = format!("{target}.{class}");
+        for (alias, origin) in &external.class_origins {
+            if origin != &qualified {
                 continue;
             }
-            let source = canon(info);
-            if &source != target && !target.starts_with(&format!("{source}.")) {
-                continue;
-            }
-            if let Some(local) = external.class_shapes.get_mut(&b.name) {
+            if let Some(local) = external.class_shapes.get_mut(alias) {
                 merge(local, shape);
             }
         }
@@ -1522,14 +1544,21 @@ mod tests {
                 .class_shapes
                 .get(client)
                 .unwrap_or_else(|| panic!("httpx.{client} shape"));
+            let init = &shape.methods["__init__"].arity_info;
+            assert_eq!(
+                init.max_positional,
+                Some(0),
+                "httpx.{client} is keyword-only"
+            );
+            assert!(!init.has_kwarg);
             for removed in ["proxies", "app"] {
                 assert!(
-                    !shape.fields.contains_key(removed),
+                    !init.kwonly_names.iter().any(|name| name == removed),
                     "httpx.{client} must not accept the removed `{removed}=` kwarg"
                 );
             }
             assert!(
-                shape.fields.contains_key("proxy"),
+                init.kwonly_names.iter().any(|name| name == "proxy"),
                 "httpx.{client} keeps the replacement `proxy=`"
             );
         }
@@ -2002,6 +2031,77 @@ let u: User = User(id=1, name=\"Ada\")
     }
 
     #[test]
+    fn factories_keep_their_own_class_and_constants_across_name_collisions() {
+        let registry = build_registry(&[
+            (
+                "producer",
+                "class Row:\n    DEFAULT = 1\n    key: str\ndef row() -> Row: ...\n\
+                 def rows() -> list[Row]: ...\ndef maybe() -> Row?: ...\n",
+            ),
+            ("other", "class Row:\n    id: int\ndef row() -> Row: ...\n"),
+        ]);
+        let mut db = TycDatabase::new();
+        let src = "\
+from producer import row, rows, maybe
+import other
+
+class Row:
+    local: str
+
+let key: str = row().key
+let candidate = maybe()
+if candidate is not None:
+    print(candidate.key)
+print(rows()[0].key)
+print(row().DEFAULT, other.row().id)
+print(row().local)
+print(other.row().key)
+";
+        let diags = check_file_with_imports(&mut db, "main.ty".into(), src.into(), &registry);
+        assert!(
+            matches!(diags.errors(), [
+                TycError::AttributeNotFound { attr: first, .. },
+                TycError::AttributeNotFound { attr: second, .. },
+            ] if first == "local" && second == "key"),
+            "{:?}",
+            diags.errors()
+        );
+    }
+
+    #[test]
+    fn imported_classes_keep_their_explicit_constructor() {
+        let registry = build_registry(&[(
+            "clients",
+            "\
+plain class Client:
+    endpoint: str
+    def __init__(self, *, url: str) -> None: ...
+
+class! Legacy:
+    endpoint: str
+    def __init__(self, url: str, /) -> None: ...
+",
+        )]);
+        let mut db = TycDatabase::new();
+        let valid = "\
+import clients as api
+from clients import Client as UserClient
+
+let c = UserClient(url=\"https://example.test\")
+let legacy = api.Legacy(\"https://example.test\")
+";
+        let diags = check_file_with_imports(&mut db, "main.ty".into(), valid.into(), &registry);
+        assert!(!diags.has_errors(), "{:?}", diags.errors());
+        let invalid = "from clients import Client\nlet c = Client()\n";
+        let diags = check_file_with_imports(&mut db, "main.ty".into(), invalid.into(), &registry);
+        assert!(
+            matches!(diags.errors(), [TycError::MissingArgument { missing, .. }] if missing == &["url"]),
+            "{:?}",
+            diags.errors()
+        );
+    }
+
+    #[test]
     fn cross_module_ctor_missing_required_field_errors() {
         let lib = "\
 class ApiClient:
@@ -2199,7 +2299,7 @@ def label(c: Color) -> str:
     /// `frozen_assign` just as a local one does — otherwise the consumer
     /// silently accepts a mutation that raises `FrozenInstanceError` at
     /// runtime. (Frozen-ness is preprocessor line-based, so this also
-    /// exercises the `frozen_class_names` plumbing in
+    /// exercises the modifier metadata in
     /// `extract_shapes_for_path`.)
     #[test]
     fn cross_module_frozen_class_field_write_errors() {

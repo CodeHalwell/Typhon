@@ -18,7 +18,6 @@ import { FileTree, Aside } from '@astrojs/starlight/components';
   - src/             Source directory (`.ty` files)
     - main.ty        Entry point
   - tests/           Test directory (Python or `.ty` tests)
-  - .gitignore       Excludes `build/` and `target/` by default
 
 </FileTree>
 
@@ -26,7 +25,7 @@ The shape is intentionally close to a small Python project so it's familiar.
 
 ## `typhon.toml`
 
-The single configuration file every `tyc` subcommand reads. Default contents:
+The single configuration file every `tyc` subcommand reads. Selected defaults from `tyc init`:
 
 ```toml
 [project]
@@ -36,7 +35,7 @@ src = "src"
 out = "build"
 
 [python]
-target = "3.13"
+target = "3.15"
 
 [emit]
 class-default = "dataclass"
@@ -44,7 +43,7 @@ format = true
 
 [strictness]
 no-implicit-any = true
-unused-import = "error"
+unused-import = "warn"
 exhaustive-match = "error"
 ```
 
@@ -53,8 +52,8 @@ Full reference: [Configuration](/Typhon/configuration/overview/).
 ### Common edits
 
 - **Add dependencies** with [`tyc add`](/Typhon/cli/packages/) — writes `[dependencies]` and `[dev-dependencies]` sections.
-- **Pin a Python target.** `target = "3.14"` to opt into newer syntax; `free-threaded = true` to opt into the threading parallelism emit paths (requires the `t` build).
-- **Tune strictness.** Lower `unused-import` to `"warn"` during refactors; raise `auto-memoise` to `true` if you want pure-function caching project-wide.
+- **Pin a Python target.** Use `target = "3.13"` or `"3.14"` for an older interpreter. A configuration without `target` defaults to 3.13. Set `free-threaded = true` to opt into the threading parallelism emit paths (requires the `t` build).
+- **Tune strictness.** Raise `unused-import` to `"error"` to enforce clean imports; raise `auto-memoise` to `true` if you want pure-function caching project-wide.
 
 ## `src/`
 
@@ -91,10 +90,11 @@ When you write tests in `.ty`, they compile to `.py` like any other source file.
 
 ```bash
 tyc build
-pytest build/tests/
+tyc build tests/
+PYTHONPATH=build python -m pytest build/tests/
 ```
 
-Or use [`tyc run`](/Typhon/cli/run/) with an entry point that hosts your test runner.
+For plain Python tests, run `PYTHONPATH=build python -m pytest tests/` after `tyc build`. See [Testing Typhon Code](/Typhon/recipes/testing/) for both layouts.
 
 ## `build/`
 
@@ -104,7 +104,9 @@ The output directory (configurable via `[project] out`). Created by `tyc build`;
 
 - build/
   - main.py                     Emitted from src/main.ty
-  - main.py.map                 Source map: out_line → ty_line
+  - .tyc-build-manifest        Files created by the compiler
+  - .sourcemaps/
+    - main.py.map               Maps generated lines to Typhon source
   - typhon_runtime/             Generated runtime helpers (only if used)
     - __init__.py
     - tasks.py                  Strong-ref task registry for `go`
@@ -115,7 +117,7 @@ The output directory (configurable via `[project] out`). Created by `tyc build`;
 
 ### `typhon_runtime/`
 
-A small, generated Python module with the helpers Typhon programs need: the `Result` ADT (`Ok` / `Err`), the `lazy_let` thread-safe one-shot helper, the `tasks.spawn` strong-ref registry. **It is not on PyPI** — it is generated source the build owns. If you don't use `Result`, `lazy let`, or `go`, the module isn't emitted at all.
+A small, generated Python module with the helpers Typhon programs need: the `Result` ADT (`Ok` / `Err`), the `lazy_let` thread-safe one-shot helper, the `tasks.spawn` strong-ref registry. **It is not on PyPI** — it is generated source the build owns. The build includes this package only for [features that use it](/Typhon/cli/build/#what-it-produces).
 
 This is by design: production servers run the emitted Python plus this small helper. There is no Typhon package to install anywhere.
 
@@ -167,7 +169,7 @@ Place each entry point as its own `.ty` file at the root of `src/`:
 
 </FileTree>
 
-Run a specific one with `tyc run --entry api.py`. Or wire each in your packaging tool (`pyproject.toml` `[project.scripts]`, a Dockerfile, etc.).
+Run a specific one with `tyc run --compile --entry api.py`. Or wire each in your packaging tool (`pyproject.toml` `[project.scripts]`, a Dockerfile, etc.).
 
 ### Mixed `.ty` and `.py`
 
@@ -181,8 +183,10 @@ The checker treats imports from a plain `.py` as if they crossed an `unsafe:` bo
 
 ## What's in version control
 
+`tyc init` leaves version control to you. To keep generated files out of Git, create a `.gitignore` with these entries.
+
 ```text
-# .gitignore (created by `tyc init`)
+.venv/
 build/
 target/
 *.py.map

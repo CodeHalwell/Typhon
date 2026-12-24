@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -13,7 +15,7 @@ from domain import (
     Task,
     TaskView,
 )
-from runtime import Registry, Scheduler
+from runtime import Registry, Scheduler, Worker
 from storage import Store, open_store
 
 
@@ -63,7 +65,27 @@ pub def build_state() -> AppState:
 
 
 pub let STATE: AppState = build_state()
-pub let app: FastAPI = FastAPI(title="Typhon Task Scheduler")
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    mut workers: list[asyncio.Task[None]] = []
+    for wid in STATE.worker_ids:
+        let worker: Worker = Worker(
+            id=wid, scheduler=STATE.scheduler, registry=STATE.registry,
+        )
+        go worker.loop() -> running
+        workers.append(running)
+    go STATE.scheduler.promote_pending() -> promoter
+    workers.append(promoter)
+    try:
+        yield
+    finally:
+        STATE.scheduler.shutdown.set()
+        await asyncio.gather(*workers)
+
+
+pub let app: FastAPI = FastAPI(title="Typhon Task Scheduler", lifespan=_lifespan)
 
 
 def _task_to_view(task: Task) -> TaskView:
@@ -81,7 +103,16 @@ def _task_to_view(task: Task) -> TaskView:
 
 @app.post("/tasks", response_model=SubmitTaskResponse)
 def submit_task(req: SubmitTaskRequest) -> SubmitTaskResponse:
-    let deps: list[TaskId] = [TaskId(d) for d in req.depends_on]
+    mut deps: list[TaskId] = []
+    for dep in req.depends_on:
+        let tid: TaskId = TaskId(dep)
+        if tid in deps:
+            continue
+        match STATE.store.fetch_task(tid):
+            case Err(_):
+                raise HTTPException(status_code=422, detail=f"unknown dependency {dep}")
+            case Ok(_):
+                deps.append(tid)
     match STATE.scheduler.submit(JobName(req.job), req.args, req.priority, deps):
         case Ok(task):
             return SubmitTaskResponse(task_id=int(task.id))

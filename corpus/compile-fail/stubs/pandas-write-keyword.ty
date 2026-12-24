@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'include_index'
+
+import pandas as pd
+
+let frame = pd.read_csv("report.csv")
+# fix: frame.to_csv("output.csv", index=False)
+frame.to_csv("output.csv", include_index=False)

@@ -1,5 +1,6 @@
 import enum
 import asyncio
+import inspect
 from typing import AsyncIterator
 
 enum Color:
@@ -196,7 +197,7 @@ async def amain() -> None:
     let co = work("m", 0)
     print("  coro type", type(co).__name__)
     print("  ", await co)
-    print("  iscoro", asyncio.iscoroutinefunction(work), asyncio.iscoroutine(work("n", 0)) if False else "skip")
+    print("  iscoro", inspect.iscoroutinefunction(work), asyncio.iscoroutine(work("n", 0)) if False else "skip")
     async def agen() -> AsyncIterator[int]:
         for i in range(3):
             await asyncio.sleep(0)

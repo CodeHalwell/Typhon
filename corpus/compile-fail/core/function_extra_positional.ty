@@ -1,0 +1,9 @@
+# expect: tyc::arg_count
+# message: expected 2, got 3
+
+def scale(value: int, factor: int = 2) -> int:
+    return value * factor
+
+
+# fix: print(scale(1, 2))
+print(scale(1, 2, 3))

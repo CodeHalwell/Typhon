@@ -282,7 +282,21 @@ impl Store:
                     let done_count: int = int(
                         conn.execute(q, tuple(deps)).fetchone()[0]
                     )
-                    if done_count == len(deps):
+                    let failed: int = int(conn.execute(
+                        f"SELECT COUNT(*) FROM tasks WHERE id IN ({placeholders})"
+                        " AND status IN ('failed', 'cancelled')", tuple(deps)
+                    ).fetchone()[0])
+                    if failed > 0:
+                        let stopped: datetime = datetime.now(timezone.utc)
+                        let cancelled: TaskStatus = StatusCancelled(
+                            cancelled_at=stopped, reason="dependency failed"
+                        )
+                        conn.execute(
+                            "UPDATE tasks SET status = 'cancelled', status_json = ?,"
+                            " last_error = 'dependency failed', updated_at = ? WHERE id = ?",
+                            (json.dumps(_status_to_json(cancelled)), stopped.isoformat(), tid),
+                        )
+                    elif done_count == len(deps):
                         let now: datetime = datetime.now(timezone.utc)
                         conn.execute(
                             "UPDATE tasks SET status = ?, status_json = ?,"

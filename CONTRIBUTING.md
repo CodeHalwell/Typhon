@@ -38,6 +38,9 @@ out-of-scope `cargo fmt` reformats), `security` (`cargo-deny`), a perf gate
 change any emitted AST — `scripts/emitted-ast.py fmt-gate`), and the
 opt-in-knob `knob-matrix` (`scripts/knob-matrix.sh`).
 
+The Linux test job also verifies the rejected programs and repairs in the
+[compile-fail corpus](corpus/compile-fail/).
+
 To check that a change to a lowering does not change any emitted program,
 compare the Python every corpus unit emits under the old and new compiler:
 

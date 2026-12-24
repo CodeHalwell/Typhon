@@ -92,12 +92,20 @@ pub fn run(args: BuildArgs) -> Result<()> {
     run_with_manifest(args, true)
 }
 
-/// A build that only exists to feed a checker — `tyc check --with-ty`
-/// emitting into a throwaway directory. It must leave the project exactly as
+/// A temporary run or check emitting into a throwaway directory.
+/// It must leave the project exactly as
 /// it found it: `pyproject.toml` is not merged, and `uv` is never spawned
 /// (resolving or building a dependency can execute code the project ships).
 pub fn run_scratch(args: BuildArgs) -> Result<()> {
     run_with_manifest(args, false)
+}
+
+/// Preserve the configured package name while keeping its import parent
+/// private. A fixed name such as `build` would let `import app.helper`
+/// resolve to an older project build when `out = "app"`.
+pub(super) fn temporary_output(temp: &Path, project_root: &Path, config: &TyphonConfig) -> PathBuf {
+    let configured = project_root.join(&config.project.out);
+    temp.join(configured.file_name().unwrap_or_else(|| "build".as_ref()))
 }
 
 fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
@@ -348,7 +356,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
     // Whether the source root is itself a Python package. A package root
     // emits an `__init__.py` and is run as a module (`python -m pkg.main`),
     // so its modules keep their relative imports; a flat root does not.
-    let src_root_is_package = src_dir.join("__init__.ty").exists();
+    let src_root_is_package = is_package_root(&src_dir);
     // A single-file build still reads (and checks) the whole unit, because
     // the selected file's emission depends on its siblings — a `pub *`
     // facade re-exports them, imports resolve against them. Only emission
@@ -376,47 +384,103 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         ));
     }
 
-    if ty_files.is_empty() {
-        // Build *progress* goes to stderr, as every compiler's does: the
-        // program's own stdout must stay the program's. `tyc run --compile`
-        // (and the automatic fallback to it) execs the built program in the
-        // same terminal, so a "built 1 file(s)" line on stdout would land in
-        // the middle of that program's output. Diagnostics already went to
-        // stderr; this makes the whole non-data surface consistent.
-        eprintln!("no .ty files found in '{}'", src_dir.display());
-        // The unit's last source may just have been deleted: its outputs
-        // are now stale like any other.
-        // Hand-written `.py` / `.pyi` files still in the unit keep their
-        // copied outputs: only what came from `.ty` sources is gone.
-        if !args.check && !partial && out_dir.is_dir() {
-            let mut live: Vec<PathBuf> = Vec::new();
-            for ext in ["py", "pyi"] {
-                for file in crate::commands::util::walk_files(&src_dir, ext).unwrap_or_default() {
-                    if file.starts_with(&out_dir) {
-                        continue;
-                    }
-                    if let Ok(rel) = file.strip_prefix(&src_dir) {
-                        live.push(out_dir.join(rel));
-                    }
-                }
-            }
-            // `.dty` declarations keep their emitted `.pyi` stubs.
-            for file in collect_dty_files(&src_dir).unwrap_or_default() {
-                if let Ok(rel) = file.strip_prefix(&src_dir) {
-                    live.push(out_dir.join(rel).with_extension("pyi"));
-                }
-            }
-            // Python tests that remain still need the generated conftest
-            // to import the project's compiled modules.
-            if live
-                .iter()
-                .any(|p| p.extension().is_some_and(|e| e == "py"))
-            {
-                live.push(out_dir.join("conftest.py"));
-            }
-            remove_stale_outputs(&out_dir, &live, &project_root, &src_dir, false);
+    // Discover every input before writing anything. A build can otherwise
+    // overwrite a hand-written sibling and only discover the collision when
+    // scanning for Python helpers *after* emission.
+    let src_root_path = canonical_or_lexical(&src_dir);
+    let project_src_path = canonical_or_lexical(&project_src_dir);
+    let out_root_path = canonical_or_lexical(&out_dir);
+    let source_roots = [&src_root_path, &project_src_path];
+    if out_root_path == src_root_path || out_root_path == project_src_path {
+        return Err(miette!(
+            "refusing to write build output into the source directory '{}'; choose a separate [project] out or --out",
+            out_dir.display()
+        ));
+    }
+    // Exclude old outputs only when the build tree is nested under src.
+    // In particular, out = "." must still copy helpers from src/.
+    let nested_output = out_root_path.starts_with(&src_root_path);
+    let mut py_files = collect_py_files(&src_dir)?;
+    if nested_output {
+        py_files.retain(|file| !canonical_or_lexical(file).starts_with(&out_root_path));
+    }
+    let dty_files = collect_dty_files(&src_dir)?;
+    // When source and output trees overlap, a pre-existing file is not
+    // necessarily a build artifact. Accept our own earlier outputs (or a
+    // pre-manifest module with its source map) on repeat builds.
+    let overlap = source_roots
+        .iter()
+        .any(|src| out_root_path.starts_with(src) || src.starts_with(&out_root_path));
+    let manifest = if overlap {
+        std::fs::read_to_string(out_dir.join(BUILD_MANIFEST)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let previous: std::collections::HashSet<&str> = manifest.lines().collect();
+    let protect_output = |output: &Path| -> Result<()> {
+        let dest = out_dir.join(output);
+        if overlap && (dest.is_dir() || dest.parent().is_some_and(Path::is_file)) {
+            return Err(miette!(
+                "cannot write output '{}': a file or directory is in the way",
+                dest.display()
+            ));
         }
-        return Ok(());
+        let real = canonical_or_lexical(&dest);
+        let inside_sources = source_roots.iter().any(|src| {
+            real.starts_with(src)
+                && !(out_root_path.starts_with(src) && real.starts_with(&out_root_path))
+        });
+        let unowned = overlap
+            && dest.is_file()
+            && !previous.contains(output.to_string_lossy().replace('\\', "/").as_str())
+            && !(output.extension().is_some_and(|e| e == "py")
+                && out_dir
+                    .join(".sourcemaps")
+                    .join(output)
+                    .with_extension("py.map")
+                    .is_file())
+            && !(output.starts_with("typhon_runtime") && is_generated_runtime_file(&dest));
+        if inside_sources || unowned {
+            return Err(miette!(
+                "refusing to overwrite source path '{}' with build output",
+                dest.display()
+            ));
+        }
+        Ok(())
+    };
+    for file in ty_files
+        .iter()
+        .filter(|file| is_selected(file))
+        .chain(&py_files)
+        .chain(&dty_files)
+    {
+        let rel = file.strip_prefix(&src_dir).map_err(|e| miette!("{e}"))?;
+        let ext = if file.extension().is_some_and(|e| e == "dty") {
+            "pyi"
+        } else {
+            "py"
+        };
+        protect_output(&rel.with_extension(ext))?;
+    }
+    // Any Typhon source can require the runtime after lowering. Reserve
+    // its destinations before bootstrapping the environment or emitting
+    // modules, so a conflict never leaves untracked outputs behind.
+    if !ty_files.is_empty() && out_dir.join("typhon_runtime").exists() {
+        for (name, _) in generated_runtime_files(&config) {
+            protect_output(&Path::new("typhon_runtime").join(name))?;
+        }
+    }
+    if ty_files.is_empty() {
+        // Keep copying live Python and regenerating .dty stubs. Merely
+        // marking these paths live could ship the *previous* main.py after
+        // the last main.ty was replaced by a hand-written main.py.
+        eprintln!("no .ty files found in '{}'", src_dir.display());
+        if py_files.is_empty() && dty_files.is_empty() {
+            if !args.check && out_dir.is_dir() {
+                remove_stale_outputs(&out_dir, &[], &project_root, &src_dir, false);
+            }
+            return Ok(());
+        }
     }
 
     // Read every source file once; both phases reuse this buffer.
@@ -475,6 +539,103 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         }
     }
 
+    // An unqualified project import must resolve within the package,
+    // even when the caller does not put its directory on PYTHONPATH.
+    let mut local_modules = HashMap::new();
+    if src_root_is_package {
+        local_modules.insert("typhon_runtime".to_owned(), LocalModule::Regular);
+        for (name, _) in generated_runtime_files(&config) {
+            if let Some(stem) = name.strip_suffix(".py") {
+                local_modules.insert(format!("typhon_runtime.{stem}"), LocalModule::Regular);
+            }
+        }
+        // A namespace can also have installed children. Only qualify a
+        // dotted name when the whole path exists in this build.
+        for path in sources.iter().map(|(path, _)| path).chain(&py_files) {
+            let rel = path.strip_prefix(&src_dir).map_err(|e| miette!("{e}"))?;
+            let mut module = String::new();
+            let stem = rel.with_extension("");
+            let mut parts = stem.iter().peekable();
+            while let Some(part) = parts.next() {
+                let Some(part) = part.to_str().filter(|s| !s.contains('.')) else {
+                    break;
+                };
+                if !module.is_empty() {
+                    if parts.peek().is_none() && part == "__init__" {
+                        local_modules.insert(module.clone(), LocalModule::Regular);
+                    }
+                    module.push('.');
+                }
+                module.push_str(part);
+                if parts.peek().is_none() {
+                    local_modules.insert(module.clone(), LocalModule::Regular);
+                } else {
+                    // Never downgrade a package whose __init__ was seen first.
+                    local_modules
+                        .entry(module.clone())
+                        .or_insert(LocalModule::Namespace);
+                }
+            }
+        }
+    }
+    // A failing stub must not leave an unrecorded helper.py in a shared
+    // output tree. Validate and render all stubs before the first write.
+    let mut stubs = Vec::with_capacity(dty_files.len());
+    for path in &dty_files {
+        let source = std::fs::read_to_string(path)
+            .map_err(|e| miette!("cannot read '{}': {e}", path.display()))?;
+        // .dty files use the same syntax as .ty but typically contain only
+        // declarations.  Run the preprocessor so `val`/`var`/`model` stripping
+        // works, then desugar to plain Python so the printer can emit it.
+        let expanded = expand_question_ops(&expand_inline_question_ops(
+            &expand_compound_question_headers(&expand_pipes(&expand_with_chains(
+                &expand_go_calls(&expand_gather_blocks(&expand_multiline_guards(
+                    &expand_lazy_imports(&expand_typed_let_unpack(&source)),
+                ))),
+            ))),
+        ));
+        let prep = preprocess(&expanded);
+        let module = tyc_syntax::parse_module(&prep.python_source)
+            .map(|p| p.into_syntax())
+            .map_err(|e| miette!("parse error in '{}': {e}", path.display()))?;
+        let raw_class_line_starts = line_byte_starts(&prep.python_source, &prep.raw_class_lines);
+        let frozen_class_line_starts =
+            line_byte_starts(&prep.python_source, &prep.frozen_class_lines);
+        let plain_class_line_starts =
+            line_byte_starts(&prep.python_source, &prep.plain_class_lines);
+        let mut desugar = desugar_module_with(
+            &module,
+            DesugarOptions {
+                memoise_functions: Vec::new(),
+                auto_memoise_functions: Vec::new(),
+                raw_class_line_starts,
+                frozen_class_line_starts,
+                plain_class_line_starts,
+                skip_decoration_bases: config.emit.skip_decoration_bases.clone(),
+                pub_names: prep.pub_names.clone(),
+                model_extra: config.emit.model_extra.clone(),
+                traceback_remap: config.emit.traceback_remap,
+                global_lazy_imports: false,
+            },
+        );
+        adjust_module_imports(
+            &mut desugar.module.body,
+            path,
+            &src_dir,
+            src_root_is_package,
+            &local_modules,
+            None,
+            false,
+        )?;
+        let stub_text = emit_stub(&desugar.module);
+
+        let rel = path
+            .strip_prefix(&src_dir)
+            .map_err(|_| miette!("'{}' is outside the source directory", path.display()))?;
+        let out_file = out_dir.join(rel).with_extension("pyi");
+        stubs.push((out_file, stub_text));
+    }
+
     // Bootstrap the Python environment before codegen: merge our owned
     // keys into pyproject.toml (preserving user-managed tables) and run
     // `uv sync` so `.venv` is ready when the user runs the emitted
@@ -493,7 +654,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
     // environment bootstrap writes `pyproject.toml` and (without `--no-sync`)
     // runs `uv sync`, creating `.venv` and `uv.lock` — so it is skipped in
     // check mode and reported like every other write.
-    if unit_rel.is_some() || partial || !update_manifest {
+    if sources.is_empty() || unit_rel.is_some() || partial || !update_manifest {
         // A scratch build (`run_scratch`) leaves the project untouched.
         // The manifest describes the whole project, and its dependencies
         // (pydantic for `model`, say) are derived from all of `src/`. A
@@ -539,18 +700,15 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         std::collections::HashMap::new();
     // `.dty` stubs alongside the source tree should win on name
     // collisions because they're the authored Typhon surface.
-    if let Ok(dty) = crate::commands::util::collect_dty_files(&src_dir) {
-        for file in dty {
-            let dotted = crate::commands::util::path_to_dotted(&file, src_root);
-            if project_shapes.contains_key(&dotted) {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                let (shapes, facts) =
-                    extract_shapes_and_facts_for_path(&file.to_string_lossy(), &text);
-                project_shapes.insert(dotted.clone(), shapes);
-                project_facts.insert(dotted, facts);
-            }
+    for file in &dty_files {
+        let dotted = crate::commands::util::path_to_dotted(file, src_root);
+        if project_shapes.contains_key(&dotted) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(file) {
+            let (shapes, facts) = extract_shapes_and_facts_for_path(&file.to_string_lossy(), &text);
+            project_shapes.insert(dotted.clone(), shapes);
+            project_facts.insert(dotted, facts);
         }
     }
     for (path, source) in &sources {
@@ -605,9 +763,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         // first so a facade declared as `__init__.dty` or sibling `.dty`
         // must aggregate too). (Copilot PR review on build.rs.)
         let mut all_paths: Vec<PathBuf> = sources.iter().map(|(p, _)| p.clone()).collect();
-        if let Ok(dty) = crate::commands::util::collect_dty_files(&src_dir) {
-            all_paths.extend(dty);
-        }
+        all_paths.extend(dty_files.iter().cloned());
         crate::commands::util::aggregate_pub_star_shapes(&mut project_shapes, &all_paths, src_root);
     }
     // Seed compiler-bundled stubs (httpx, requests, …) for any module not
@@ -1510,9 +1666,18 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         // `tyc check` accepts. A source root that *is* a package (it has an
         // `__init__.ty`) emits an `__init__.py` and is run as a package, so
         // its relative imports stay.
-        if !src_root_is_package && path.parent() == Some(src_dir.as_path()) {
-            flatten_root_relative_imports(&mut desugar_output.module.body);
+        if src_root_is_package && !native_lazy_imports {
+            adjust_proxy_lazy_imports(&mut desugar_output.module.body, &local_modules);
         }
+        let imports = adjust_module_imports(
+            &mut desugar_output.module.body,
+            path,
+            &src_dir,
+            src_root_is_package,
+            &local_modules,
+            Some(&prep),
+            native_lazy_imports && config.optimise.lazy_imports_all(),
+        )?;
         let target_minor = parse_python_minor(&config.python.target);
         // Pass the preprocessed source so the printer can recover
         // stylistic choices the AST collapses — currently the bracket
@@ -1568,6 +1733,10 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             line_offsets =
                 remap_line_offsets_through_format(&line_offsets, &python_src, &result.output);
             python_src = result.output;
+        }
+        // Splitting a mixed import must not let isort reorder its side effects
+        // or combine a deferred relative import with an eager one.
+        if do_format && !imports.preserve_order {
             // Then sort the import block (compiler-injected imports land
             // ahead of the user's, unsorted) so the artifact passes a
             // `ruff check` with isort enabled. Same re-keying as above.
@@ -1627,11 +1796,8 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         // `lazy from M import …` (PEP 810) went through as a plain
         // from-import; stamp the `lazy ` back on the same way. Older
         // targets never get here with one: `tyc::requires_newer_python`.
-        if native_lazy_imports {
-            let lazy_from = lazy_from_import_keys(&prep);
-            if !lazy_from.is_empty() {
-                python_src = prefix_native_lazy_from_imports(&python_src, &lazy_from);
-            }
+        if native_lazy_imports && !imports.lazy_from.is_empty() {
+            python_src = prefix_native_lazy_from_imports(&python_src, &imports.lazy_from);
         }
 
         let rel = path
@@ -1716,20 +1882,6 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
     // its hand-written sibling at runtime. Excludes `__pycache__/`,
     // `tests/`, `.venv/`, and hidden `.X/` directories (handled inside
     // `collect_py_files`).
-    //
-    // When `[project] out` is configured inside `[project] src` (e.g.
-    // `out = "src/build"`), the scan would otherwise re-discover the
-    // previously emitted Python and copy it into ever-nested
-    // `build/build/...` paths on each run. Filter the output subtree
-    // explicitly to keep the operation idempotent.
-    let canonical_out_dir = out_dir.canonicalize().unwrap_or_else(|_| out_dir.clone());
-    let py_files: Vec<_> = collect_py_files(&src_dir)?
-        .into_iter()
-        .filter(|path| {
-            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-            !canonical.starts_with(&canonical_out_dir)
-        })
-        .collect();
     let mut py_copied = 0usize;
     for path in &py_files {
         let rel = path
@@ -1765,7 +1917,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
                     .map_err(|e| miette!("cannot create '{}': {e}", parent.display()))?;
             }
             confine_output_path(&confine_root, confine_label, &dest)?;
-            std::fs::copy(path, &dest).map_err(|e| {
+            copy_helper(path, &dest).map_err(|e| {
                 miette!(
                     "cannot copy '{}' → '{}': {e}",
                     path.display(),
@@ -1817,6 +1969,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         // Relative imports that escape the source root (`from ..x import …`
         // from a top-level module) crash at import — surface them here.
         if let Some(depth) = module_depth_below(path, &src_dir) {
+            let depth = depth + usize::from(src_root_is_package);
             for (snippet, offset, length) in scan_overdeep_relative_imports(source, depth) {
                 warn_once(snippet, offset, length);
             }
@@ -1840,55 +1993,8 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         }
     }
 
-    // Phase 3 stub emission: every `.dty` next to the project is compiled to a
-    // PEP-561 `.pyi` so mypy / pyright / Pyrefly / ty can consume Typhon
-    // authored libraries without an interop tax.  The `.dty` itself stays as
-    // the authoritative document.
-    let dty_files = collect_dty_files(&src_dir)?;
     let mut stubs_emitted = 0usize;
-    for path in dty_files {
-        let source = std::fs::read_to_string(&path)
-            .map_err(|e| miette!("cannot read '{}': {e}", path.display()))?;
-        // .dty files use the same syntax as .ty but typically contain only
-        // declarations.  Run the preprocessor so `val`/`var`/`model` stripping
-        // works, then desugar to plain Python so the printer can emit it.
-        let expanded = expand_question_ops(&expand_inline_question_ops(
-            &expand_compound_question_headers(&expand_pipes(&expand_with_chains(
-                &expand_go_calls(&expand_gather_blocks(&expand_multiline_guards(
-                    &expand_lazy_imports(&expand_typed_let_unpack(&source)),
-                ))),
-            ))),
-        ));
-        let prep = preprocess(&expanded);
-        let module = tyc_syntax::parse_module(&prep.python_source)
-            .map(|p| p.into_syntax())
-            .map_err(|e| miette!("parse error in '{}': {e}", path.display()))?;
-        let raw_class_line_starts = line_byte_starts(&prep.python_source, &prep.raw_class_lines);
-        let frozen_class_line_starts =
-            line_byte_starts(&prep.python_source, &prep.frozen_class_lines);
-        let plain_class_line_starts =
-            line_byte_starts(&prep.python_source, &prep.plain_class_lines);
-        let desugar = desugar_module_with(
-            &module,
-            DesugarOptions {
-                memoise_functions: Vec::new(),
-                auto_memoise_functions: Vec::new(),
-                raw_class_line_starts,
-                frozen_class_line_starts,
-                plain_class_line_starts,
-                skip_decoration_bases: config.emit.skip_decoration_bases.clone(),
-                pub_names: prep.pub_names.clone(),
-                model_extra: config.emit.model_extra.clone(),
-                traceback_remap: config.emit.traceback_remap,
-                global_lazy_imports: false,
-            },
-        );
-        let stub_text = emit_stub(&desugar.module);
-
-        let rel = path
-            .strip_prefix(&src_dir)
-            .map_err(|_| miette!("'{}' is outside the source directory", path.display()))?;
-        let out_file = out_dir.join(rel).with_extension("pyi");
+    for (out_file, stub_text) in stubs {
         if check_mode {
             eprintln!("would write {}", display_relative(&out_file, &project_root));
             would_write_count += 1;
@@ -1963,7 +2069,7 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
     // compiled modules, which live in the project's build output rather than
     // beside it. Give pytest a `conftest.py` that puts that directory on
     // `sys.path`, unless the unit brings its own.
-    if unit_rel.is_some() && emitted > 0 {
+    if unit_rel.is_some() && (emitted > 0 || py_copied > 0) {
         let user_conftest =
             src_dir.join("conftest.ty").exists() || src_dir.join("conftest.py").exists();
         let conftest = out_dir.join("conftest.py");
@@ -2049,6 +2155,22 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
             &config.checker.external_args,
         )?;
     }
+    Ok(())
+}
+
+/// Install Python helpers by replacing the destination, as for compiled
+/// modules. A plain `fs::copy` truncates the destination first, which also
+/// truncates a source file if the two names are hard links to one inode.
+fn copy_helper(source: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(source)?;
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let mut output = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut input, &mut output)?;
+    output
+        .as_file()
+        .set_permissions(input.metadata()?.permissions())?;
+    output.as_file().sync_all()?;
+    output.persist(dest)?;
     Ok(())
 }
 
@@ -2645,6 +2767,10 @@ fn scan_relative_py_imports(source: &str) -> Vec<(String, String, usize, usize)>
     out
 }
 
+pub(crate) fn is_package_root(src: &Path) -> bool {
+    src.join("__init__.ty").is_file() || src.join("__init__.py").is_file()
+}
+
 /// A module's package depth below `src_dir` — the number of package
 /// directories between `src_dir` and the file. `src/main.ty` → 0 (top-level
 /// package), `src/a/mod.ty` → 1, etc. `None` when the path can't be expressed
@@ -2742,49 +2868,329 @@ fn replace_line(source: &str, line_idx: usize, replacement: &str) -> String {
     out
 }
 
-/// Compute the effective public surface of a package directory.
-/// Rewrite `from .sibling import X` to `from sibling import X` throughout a
-/// statement list (recursing into every nested body). Only the single-dot
-/// form with a named module is touched: `from . import x` and any deeper
-/// `..` form addresses a package this layout does not have.
-pub(super) fn flatten_root_relative_imports(body: &mut [ruff_python_ast::Stmt]) {
-    use ruff_python_ast::Stmt;
-    for stmt in body.iter_mut() {
-        match stmt {
-            Stmt::ImportFrom(i) if i.level == 1 && i.module.is_some() => i.level = 0,
-            Stmt::FunctionDef(f) => flatten_root_relative_imports(&mut f.body),
-            Stmt::ClassDef(c) => flatten_root_relative_imports(&mut c.body),
-            Stmt::If(i) => {
-                flatten_root_relative_imports(&mut i.body);
-                for clause in i.elif_else_clauses.iter_mut() {
-                    flatten_root_relative_imports(&mut clause.body);
-                }
-            }
-            Stmt::For(f) => {
-                flatten_root_relative_imports(&mut f.body);
-                flatten_root_relative_imports(&mut f.orelse);
-            }
-            Stmt::While(w) => {
-                flatten_root_relative_imports(&mut w.body);
-                flatten_root_relative_imports(&mut w.orelse);
-            }
-            Stmt::With(w) => flatten_root_relative_imports(&mut w.body),
-            Stmt::Try(t) => {
-                flatten_root_relative_imports(&mut t.body);
-                flatten_root_relative_imports(&mut t.orelse);
-                flatten_root_relative_imports(&mut t.finalbody);
-                for handler in t.handlers.iter_mut() {
-                    let ruff_python_ast::ExceptHandler::ExceptHandler(h) = handler;
-                    flatten_root_relative_imports(&mut h.body);
-                }
-            }
-            Stmt::Match(m) => {
-                for case in m.cases.iter_mut() {
-                    flatten_root_relative_imports(&mut case.body);
-                }
-            }
-            _ => {}
+enum LocalModule {
+    Regular,
+    Namespace,
+}
+
+/// Older targets lower module-level lazy imports to proxy assignments.
+/// The proxy lives in `<package>.typhon_runtime.lazy`, so two dots reach
+/// the output package regardless of how deeply the caller is nested.
+fn adjust_proxy_lazy_imports(
+    body: &mut [ruff_python_ast::Stmt],
+    local_modules: &HashMap<String, LocalModule>,
+) {
+    use ruff_python_ast::{Expr, Stmt};
+
+    if !body.iter().any(|stmt| {
+        matches!(stmt, Stmt::ImportFrom(i)
+        if i.module.as_ref().is_some_and(|m| m.as_str() == "typhon_runtime.lazy")
+            && i.names.iter().any(|a| a.name.as_str() == "lazy_import"
+                && a.asname.as_ref().is_some_and(|n| n.as_str() == "__typhon_lazy_import")))
+    }) {
+        return;
+    }
+    for stmt in body {
+        let Stmt::Assign(assign) = stmt else { continue };
+        let Expr::Call(call) = assign.value.as_mut() else {
+            continue;
+        };
+        if !matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "__typhon_lazy_import") {
+            continue;
         }
+        let [Expr::StringLiteral(name)] = call.arguments.args.as_mut() else {
+            continue;
+        };
+        if let Some(part) = name.value.iter_mut().next() {
+            if local_modules.contains_key(part.as_str()) {
+                part.value = format!("..{}", part.as_str()).into_boxed_str();
+            }
+        }
+    }
+}
+
+/// A flat root runs as a script. A package root runs as `python -m
+/// package.main`, so the generated runtime lives *inside* the package and
+/// must be imported relative to it, including in nested modules.
+fn adjust_module_imports(
+    body: &mut Vec<ruff_python_ast::Stmt>,
+    path: &Path,
+    src: &Path,
+    package: bool,
+    local_modules: &HashMap<String, LocalModule>,
+    prep: Option<&tyc_syntax::preprocess::PreprocessResult>,
+    global_lazy: bool,
+) -> Result<AdjustedImports> {
+    let mut adjusted = AdjustedImports::default();
+    let mut lazy_starts = Vec::new();
+    if let Some(prep) = prep {
+        let lines: Vec<_> = prep
+            .lazy_imports
+            .iter()
+            .map(|li| li.line_index)
+            .chain(
+                prep.stripped
+                    .iter()
+                    .filter(|s| s.keyword == tyc_syntax::lexer::TyphonKeyword::Lazy)
+                    .map(|s| s.line_index),
+            )
+            .collect();
+        lazy_starts = line_byte_starts(&prep.python_source, &lines);
+    }
+    if package {
+        let level = module_depth_below(path, src).unwrap_or(0) as u32 + 1;
+        PackageImports {
+            level,
+            local_modules,
+            prep,
+            lazy_starts: &lazy_starts,
+            global_lazy,
+            preserve_order: &mut adjusted.preserve_order,
+        }
+        .block(body, true)?;
+    } else if path.parent() == Some(src) {
+        flatten_root_relative_imports(body);
+    }
+    // Include eager occurrences too: when two imports have identical text,
+    // only the statement carrying the original lazy source range is deferred.
+    if !lazy_starts.is_empty() {
+        for stmt in body {
+            if let ruff_python_ast::Stmt::ImportFrom(i) = stmt {
+                let lazy = !i.range.is_empty()
+                    && lazy_starts.binary_search(&i.range.start().to_u32()).is_ok();
+                adjusted.lazy_from.push((import_from_key(i), lazy));
+                adjusted.preserve_order |= lazy;
+            }
+        }
+        if !adjusted.lazy_from.iter().any(|(_, lazy)| *lazy) {
+            adjusted.lazy_from.clear();
+        }
+    }
+    Ok(adjusted)
+}
+
+/// Make staged and discovered sibling imports agree in a standalone script.
+pub(super) fn flatten_root_relative_imports(body: &mut [ruff_python_ast::Stmt]) {
+    use ruff_python_ast::visitor::transformer::{walk_stmt, Transformer};
+    use ruff_python_ast::Stmt;
+
+    struct Flatten;
+    impl Transformer for Flatten {
+        fn visit_stmt(&self, stmt: &mut Stmt) {
+            match stmt {
+                Stmt::ImportFrom(i) if i.level == 1 && i.module.is_some() => i.level = 0,
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&self, _: &mut ruff_python_ast::Expr) {}
+    }
+    Flatten.visit_body(body);
+}
+
+#[derive(Default)]
+struct AdjustedImports {
+    lazy_from: Vec<(String, bool)>,
+    preserve_order: bool,
+}
+
+struct PackageImports<'a> {
+    level: u32,
+    local_modules: &'a HashMap<String, LocalModule>,
+    // Stubs have no executable import helpers.
+    prep: Option<&'a tyc_syntax::preprocess::PreprocessResult>,
+    lazy_starts: &'a [u32],
+    global_lazy: bool,
+    preserve_order: &'a mut bool,
+}
+
+impl PackageImports<'_> {
+    fn local(&self, module: &str) -> bool {
+        self.local_modules.contains_key(module)
+    }
+
+    // Ruff's Transformer gets a slice, but one mixed statement may expand
+    // into several independent imports in any suite, including a handler.
+    fn block(&mut self, body: &mut Vec<ruff_python_ast::Stmt>, top: bool) -> Result<()> {
+        use ruff_python_ast::{ExceptHandler, Stmt};
+
+        let mut output = Vec::with_capacity(body.len());
+        for mut stmt in std::mem::take(body) {
+            match &mut stmt {
+                Stmt::ImportFrom(i) if i.level == 0 => {
+                    if let Some(module) = i.module.as_ref() {
+                        match self.local_modules.get(module.as_str()) {
+                            // A real module or __init__ may export arbitrary attributes.
+                            Some(LocalModule::Regular) => i.level = self.level,
+                            Some(LocalModule::Namespace) => {
+                                // Namespace children can come from different search
+                                // paths even within one statement. Keep alias order.
+                                *self.preserve_order |= i.names.len() > 1;
+                                for alias in std::mem::take(&mut i.names) {
+                                    let name = alias.name.as_str();
+                                    let local = matches!(
+                                        name,
+                                        "*" | "__name__"
+                                            | "__doc__"
+                                            | "__package__"
+                                            | "__loader__"
+                                            | "__spec__"
+                                            | "__path__"
+                                            | "__file__"
+                                            | "__dict__"
+                                    ) || self.local(&format!("{module}.{name}"));
+                                    output.push(Stmt::ImportFrom(
+                                        ruff_python_ast::StmtImportFrom {
+                                            level: if local { self.level } else { 0 },
+                                            names: vec![alias],
+                                            ..i.clone()
+                                        },
+                                    ));
+                                }
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                Stmt::Import(i) if i.names.iter().any(|a| self.local(a.name.as_str())) => {
+                    *self.preserve_order |= i.names.len() > 1;
+                    for alias in std::mem::take(&mut i.names) {
+                        self.import(&mut output, i, alias, top)?;
+                    }
+                    continue;
+                }
+                Stmt::FunctionDef(s) => self.block(&mut s.body, false)?,
+                Stmt::ClassDef(s) => self.block(&mut s.body, false)?,
+                // CPython retains module-level lazy eligibility through
+                // control flow, except in protected try/except suites.
+                Stmt::With(s) => self.block(&mut s.body, top)?,
+                Stmt::If(s) => {
+                    self.block(&mut s.body, top)?;
+                    for c in &mut s.elif_else_clauses {
+                        self.block(&mut c.body, top)?;
+                    }
+                }
+                Stmt::For(s) => {
+                    self.block(&mut s.body, top)?;
+                    self.block(&mut s.orelse, top)?;
+                }
+                Stmt::While(s) => {
+                    self.block(&mut s.body, top)?;
+                    self.block(&mut s.orelse, top)?;
+                }
+                Stmt::Try(s) => {
+                    self.block(&mut s.body, false)?;
+                    for ExceptHandler::ExceptHandler(h) in &mut s.handlers {
+                        self.block(&mut h.body, false)?;
+                    }
+                    self.block(&mut s.orelse, top && s.finalbody.is_empty())?;
+                    self.block(&mut s.finalbody, top)?;
+                }
+                Stmt::Match(s) => {
+                    for c in &mut s.cases {
+                        self.block(&mut c.body, top)?;
+                    }
+                }
+                _ => {}
+            }
+            output.push(stmt);
+        }
+        *body = output;
+        Ok(())
+    }
+
+    fn import(
+        &mut self,
+        output: &mut Vec<ruff_python_ast::Stmt>,
+        stmt: &ruff_python_ast::StmtImport,
+        alias: ruff_python_ast::Alias,
+        top: bool,
+    ) -> Result<()> {
+        use ruff_python_ast::{Stmt, StmtImport, StmtImportFrom};
+
+        let name = alias.name.as_str();
+        if !self.local(name) || (self.prep.is_none() && name.contains('.')) {
+            output.push(Stmt::Import(StmtImport {
+                names: vec![alias],
+                ..stmt.clone()
+            }));
+            return Ok(());
+        }
+        if self.prep.is_none() {
+            // A stub has no executable import helpers.
+            output.push(Stmt::ImportFrom(StmtImportFrom {
+                node_index: Default::default(),
+                range: stmt.range,
+                module: None,
+                names: vec![alias],
+                level: self.level,
+                is_lazy: stmt.is_lazy,
+            }));
+            return Ok(());
+        }
+        // `from . import helper` can return a pre-existing package attribute.
+        // Request the exact module instead. An empty fromlist binds the root
+        // of an unaliased dotted import, a non-empty one binds the leaf.
+        *self.preserve_order = true;
+        let dotted_root = name.split_once('.').filter(|_| alias.asname.is_none());
+        let binding = alias.asname.as_ref().map_or_else(
+            || dotted_root.map_or(name, |(root, _)| root),
+            |binding| binding.as_str(),
+        );
+        let fromlist = if dotted_root.is_some() {
+            "()"
+        } else {
+            "('__name__',)"
+        };
+        // Use builtins explicitly so user names such as globals cannot
+        // intercept the generated calls.
+        let mut helper = String::from("__typhon_import_builtins__");
+        while self.prep.is_some_and(|p| p.python_source.contains(&helper)) {
+            helper.push('_');
+        }
+        // Both names come from parsed import identifiers. No statement
+        // text, comments or user expressions are copied into the template.
+        let eager = format!(
+            "{helper}.__import__({name:?}, {helper}.globals(), {helper}.locals(), {fromlist}, {})",
+            self.level
+        );
+        let explicit_lazy = stmt.is_lazy
+            || (top
+                && self
+                    .lazy_starts
+                    .binary_search(&stmt.range.start().to_u32())
+                    .is_ok());
+        let value = if explicit_lazy || (top && self.global_lazy) {
+            // For unaliased dotted imports the deferred request needs the
+            // root name and the child path as its fromlist.
+            let (module, names) = match dotted_root {
+                Some((root, child)) => (root, format!("({child:?},)")),
+                None => (name, fromlist.to_owned()),
+            };
+            let deferred = format!(
+                "{helper}.__lazy_import__({module:?}, {helper}.globals(), {helper}.locals(), {names}, {})", self.level
+            );
+            if explicit_lazy {
+                deferred
+            } else {
+                format!("{deferred} if {helper}.__import__('sys').get_lazy_imports() == 'all' else {eager}")
+            }
+        } else {
+            eager
+        };
+        let code = format!("import builtins as {helper}\n{binding} = {value}\ndel {helper}\n");
+        let parsed = tyc_syntax::parse_module(&code)
+            .map_err(|e| miette!("cannot lower relative import of {name}: {e}"))?;
+        for mut generated in parsed.into_syntax().body {
+            match &mut generated {
+                Stmt::Import(s) => s.range = stmt.range,
+                Stmt::Assign(s) => s.range = stmt.range,
+                Stmt::Delete(s) => s.range = stmt.range,
+                _ => unreachable!(),
+            }
+            output.push(generated);
+        }
+        Ok(())
     }
 }
 
@@ -3111,7 +3517,7 @@ fn python_module_name_from_path(path: &std::path::Path, src_dir: &std::path::Pat
 /// appears; at least one always remains (the import is only injected when
 /// one is used). The edit stays on its own line, so line numbers hold.
 fn prune_unused_runtime_names(src: &str) -> String {
-    const INJECTED: &str = "from typhon_runtime import Ok, Err, Result";
+    const INJECTED: &str = "typhon_runtime import Ok, Err, Result";
     // Only a line of code counts: the same text inside a triple-quoted
     // string is program data and must not be rewritten.
     let start = {
@@ -3121,9 +3527,12 @@ fn prune_unused_runtime_names(src: &str) -> String {
         let mut found = None;
         for line in src.split_inclusive('\n') {
             let kinds = scan_line_kinds(line, &mut in_string);
-            if line.starts_with(INJECTED) && matches!(kinds.first(), Some(ByteKind::Code)) {
-                found = Some(offset);
-                break;
+            if let Some(rest) = line.strip_prefix("from ") {
+                let module = rest.trim_start_matches('.');
+                if module.starts_with(INJECTED) && matches!(kinds.first(), Some(ByteKind::Code)) {
+                    found = Some(offset + line.len() - module.len());
+                    break;
+                }
             }
             offset += line.len();
         }
@@ -3140,7 +3549,12 @@ fn prune_unused_runtime_names(src: &str) -> String {
     // __typhon_Err__`) name the runtime's own binding, not this one.
     let rest: String = format!("{}{}", &src[..start], &src[end..])
         .lines()
-        .filter(|l| !l.starts_with("from typhon_runtime import "))
+        .filter(|l| {
+            !l.strip_prefix("from ").is_some_and(|rest| {
+                rest.trim_start_matches('.')
+                    .starts_with("typhon_runtime import ")
+            })
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let mentions = |name: &str| {
@@ -3159,7 +3573,7 @@ fn prune_unused_runtime_names(src: &str) -> String {
         return src.to_owned();
     }
     format!(
-        "{}from typhon_runtime import {}{}",
+        "{}typhon_runtime import {}{}",
         &src[..start],
         kept.join(", "),
         &src[end..]
@@ -3168,7 +3582,7 @@ fn prune_unused_runtime_names(src: &str) -> String {
 
 /// Name of the per-output-directory list of files a build wrote, used to
 /// find (and remove) what a later build no longer produces.
-const BUILD_MANIFEST: &str = ".tyc-build-manifest";
+pub(super) const BUILD_MANIFEST: &str = ".tyc-build-manifest";
 
 /// The manifest's first lines, so whoever finds it in `build/` knows to
 /// keep it. `#` lines are skipped on read.
@@ -3176,6 +3590,11 @@ const MANIFEST_HEADER: &str =
     "# Written by `tyc build`: the files it generated in this directory.\n\
 # Commit it alongside build/ so the next build, on any machine, can remove\n\
 # files it no longer produces. Do not edit.\n";
+
+pub(super) fn is_generated_runtime_file(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .is_ok_and(|text| text.starts_with("# generated by tyc — do not edit"))
+}
 
 /// Delete files an earlier build wrote into `out_dir` that this build did
 /// not (a renamed or deleted `.ty`, a `typhon_runtime/` no longer needed),
@@ -3235,10 +3654,15 @@ fn remove_stale_outputs(
                 }
             }
             let runtime = out_dir.join("typhon_runtime");
+            // In a shared source/output tree, the package name alone is
+            // insufficient proof of ownership. Older runtimes carry a header.
+            let src = canonical_or_lexical(src_dir);
+            let out = canonical_or_lexical(out_dir);
+            let overlap = src.starts_with(&out) || out.starts_with(&src);
             if let Ok(entries) = std::fs::read_dir(&runtime) {
                 for e in entries.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    if name.ends_with(".py") {
+                    if name.ends_with(".py") && (!overlap || is_generated_runtime_file(&e.path())) {
                         candidates.insert(format!("typhon_runtime/{name}"));
                     }
                 }
@@ -3647,23 +4071,6 @@ fn prefix_native_lazy_imports(src: &str, lazy_imports: &[LazyImport]) -> String 
     out
 }
 
-/// The module-level from-imports the preprocessor stripped a `lazy ` off,
-/// each as its [`import_from_key`].
-fn lazy_from_import_keys(prep: &tyc_syntax::preprocess::PreprocessResult) -> Vec<String> {
-    let lines: Vec<&str> = prep.python_source.lines().collect();
-    prep.stripped
-        .iter()
-        .filter(|s| s.keyword == tyc_syntax::lexer::TyphonKeyword::Lazy)
-        .filter_map(|s| {
-            let first = lines.get(s.line_index)?;
-            if !first.starts_with("from ") {
-                return None;
-            }
-            module_level_import_from_key(&lines, s.line_index).map(|(key, _)| key)
-        })
-        .collect()
-}
-
 /// `from M import a, b as c` in one canonical spelling, whatever the
 /// line breaks and parentheses.
 fn import_from_key(f: &tyc_syntax::ast::StmtImportFrom) -> String {
@@ -3710,7 +4117,7 @@ fn module_level_import_from_key(lines: &[&str], start: usize) -> Option<(String,
 /// Prefix `lazy ` on the first module-level from-import matching each of
 /// `keys` (once each), as [`prefix_native_lazy_imports`] does for
 /// `lazy import`. Line count is unchanged, so the `.py.map` stays valid.
-fn prefix_native_lazy_from_imports(src: &str, keys: &[String]) -> String {
+fn prefix_native_lazy_from_imports(src: &str, keys: &[(String, bool)]) -> String {
     let lines: Vec<&str> = src.split_inclusive('\n').collect();
     let bare: Vec<&str> = lines
         .iter()
@@ -3722,9 +4129,11 @@ fn prefix_native_lazy_from_imports(src: &str, keys: &[String]) -> String {
     while i < lines.len() {
         if bare[i].starts_with("from ") && claimed.iter().any(|c| !c) {
             if let Some((key, span)) = module_level_import_from_key(&bare, i) {
-                if let Some(k) = (0..keys.len()).find(|&k| !claimed[k] && keys[k] == key) {
+                if let Some(k) = (0..keys.len()).find(|&k| !claimed[k] && keys[k].0 == key) {
                     claimed[k] = true;
-                    out.push_str("lazy ");
+                    if keys[k].1 {
+                        out.push_str("lazy ");
+                    }
                 }
                 for line in &lines[i..i + span] {
                     out.push_str(line);
@@ -4405,6 +4814,8 @@ def lazy_import(name: str) -> _LazyModule:
     The return value is a `_LazyModule` proxy, not a real `ModuleType` —
     `isinstance(lazy_import(...), ModuleType)` is `False`. Attribute access
     transparently forwards to the loaded module via `__getattr__`.\"\"\"
+    if name.startswith(\".\"):
+        name = importlib.util.resolve_name(name, __spec__.parent)
     return _LazyModule(name)
 
 
@@ -5629,6 +6040,10 @@ mod tests {
         ] {
             assert!(root.join(kept).is_file(), "{kept} must survive the sweep");
         }
+        assert_eq!(
+            std::fs::read_to_string(root.join("hand.py")).unwrap(),
+            "# hand-written\n"
+        );
         assert!(
             !root.join("gone.py").exists(),
             "a stale module is still swept"
@@ -7143,6 +7558,231 @@ let pet: Animal = Dog(name=\"Rex\")
         assert!(manifest.contains("Commit it alongside build/"));
         run(build_args(tmp.path())).unwrap();
         assert!(out.join("main.py").is_file());
+    }
+
+    #[test]
+    fn prevents_source_overwrite_before_emitting_or_syncing() {
+        for explicit in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (src, _) = scaffold(root, "print('generated')\n");
+            std::fs::write(src.join("main.py"), "print('handwritten')\n").unwrap();
+            std::fs::write(src.join("api.dty"), "def ping() -> int: ...\n").unwrap();
+            std::fs::write(src.join("api.pyi"), "# handwritten\n").unwrap();
+            let mut args = build_args(root);
+            if explicit {
+                args.out = Some(src.join("."));
+            } else {
+                std::fs::write(
+                    root.join("typhon.toml"),
+                    "[project]\nname='demo'\nversion='1.0.0'\nsrc='src'\nout='src'\n",
+                )
+                .unwrap();
+            }
+            let err = run(args).unwrap_err();
+            assert!(err.to_string().contains("source directory"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(src.join("main.py")).unwrap(),
+                "print('handwritten')\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(src.join("api.pyi")).unwrap(),
+                "# handwritten\n"
+            );
+            assert!(!root.join("pyproject.toml").exists());
+        }
+    }
+
+    #[test]
+    fn overlapping_output_paths_protect_existing_python_and_allow_rebuilds() {
+        for out in [".", "src/generated"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            scaffold(root, "print('generated')\n");
+            let dest = root.join(out).join("main.py");
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::write(&dest, "# hand-written\n").unwrap();
+            let build = || {
+                run(BuildArgs {
+                    out: Some(out.into()),
+                    ..build_args(root)
+                })
+            };
+            assert!(build().is_err());
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "# hand-written\n");
+            std::fs::remove_file(&dest).unwrap();
+            build().unwrap();
+            build().unwrap();
+            assert!(std::fs::read_to_string(dest).unwrap().contains("generated"));
+        }
+    }
+
+    #[test]
+    fn explicit_output_replaces_hard_links_without_modifying_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, _) = scaffold(root, "print('generated')\n");
+        let out = root.join("elsewhere");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(src.join("helper.py"), "# helper\n").unwrap();
+        std::fs::hard_link(src.join("helper.py"), out.join("helper.py")).unwrap();
+        std::fs::hard_link(src.join("main.ty"), out.join("main.py")).unwrap();
+        run(BuildArgs {
+            out: Some(out.clone()),
+            no_sync: true,
+            ..build_args(root)
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("helper.py")).unwrap(),
+            "# helper\n"
+        );
+        // The output and input are now independent files.
+        std::fs::write(out.join("helper.py"), "").unwrap();
+        std::fs::write(out.join("main.py"), "").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(src.join("helper.py")).unwrap(),
+            "# helper\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(src.join("main.ty")).unwrap(),
+            "print('generated')\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_output_rejects_symlink_aliases_of_sources() {
+        use std::os::unix::fs::symlink;
+
+        for alias in ["root", "parent", "leaf"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (src, _) = scaffold(root, "print('generated')\n");
+            let out = root.join("elsewhere");
+            let helper = src.join("pkg/helper.py");
+            std::fs::create_dir(src.join("pkg")).unwrap();
+            std::fs::write(&helper, "# helper\n").unwrap();
+            match alias {
+                "root" => symlink(&src, &out).unwrap(),
+                "parent" => {
+                    std::fs::create_dir(&out).unwrap();
+                    symlink(src.join("pkg"), out.join("pkg")).unwrap();
+                }
+                _ => {
+                    std::fs::create_dir_all(out.join("pkg")).unwrap();
+                    symlink(&helper, out.join("pkg/helper.py")).unwrap();
+                }
+            }
+            let err = run(BuildArgs {
+                out: Some(out),
+                no_sync: true,
+                ..build_args(root)
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("source"), "{alias}: {err}");
+            assert_eq!(std::fs::read_to_string(helper).unwrap(), "# helper\n");
+            assert!(!root.join("pyproject.toml").exists());
+        }
+    }
+
+    #[test]
+    fn shared_output_does_not_claim_handwritten_runtime_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, _) = scaffold(root, "print(Ok(1))\n");
+        std::fs::write(src.join("helper.py"), "# helper\n").unwrap();
+        let runtime = root.join("typhon_runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let init = runtime.join("__init__.py");
+        std::fs::write(&init, "# handwritten\n").unwrap();
+        let build = || {
+            run(BuildArgs {
+                out: Some(".".into()),
+                no_sync: true,
+                ..build_args(root)
+            })
+        };
+        let err = build().unwrap_err();
+        assert!(err.to_string().contains("overwrite source path"), "{err}");
+        assert_eq!(std::fs::read_to_string(&init).unwrap(), "# handwritten\n");
+        for artifact in ["main.py", "helper.py", "pyproject.toml", ".sourcemaps"] {
+            assert!(!root.join(artifact).exists(), "unexpected {artifact}");
+        }
+        std::fs::remove_file(&init).unwrap();
+        build().unwrap();
+        assert!(root.join("main.py").exists());
+        assert!(root.join("helper.py").exists());
+        assert!(is_generated_runtime_file(&init));
+    }
+
+    #[test]
+    fn overlapping_build_can_retry_after_fixing_a_stub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, _) = scaffold(root, "print(1)\n");
+        std::fs::write(src.join("helper.py"), "FOO = 1\n").unwrap();
+        let stub = src.join("api.dty");
+        std::fs::write(&stub, "def what(): {\n").unwrap();
+        let build = || {
+            run(BuildArgs {
+                out: Some(".".into()),
+                no_sync: true,
+                ..build_args(root)
+            })
+        };
+        let err = build().unwrap_err();
+        assert!(err.to_string().contains("parse error"), "{err}");
+        for artifact in [
+            "main.py",
+            "helper.py",
+            "api.pyi",
+            "pyproject.toml",
+            BUILD_MANIFEST,
+        ] {
+            assert!(!root.join(artifact).exists(), "unexpected {artifact}");
+        }
+        std::fs::write(&stub, "def what() -> str: ...\n").unwrap();
+        build().unwrap();
+        assert!(root.join("api.pyi").is_file());
+        assert_eq!(
+            std::fs::read_to_string(root.join("helper.py")).unwrap(),
+            "FOO = 1\n"
+        );
+    }
+
+    #[test]
+    fn stale_sweep_in_shared_output_keeps_unmarked_runtime_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, _) = scaffold(root, "");
+        std::fs::remove_file(src.join("main.ty")).unwrap();
+        let runtime = root.join("typhon_runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let init = runtime.join("__init__.py");
+        std::fs::write(&init, "# handwritten\n").unwrap();
+        run(BuildArgs {
+            out: Some(".".into()),
+            no_sync: true,
+            ..build_args(root)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(init).unwrap(), "# handwritten\n");
+    }
+
+    #[test]
+    fn replacing_last_source_with_python_refreshes_the_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, out) = scaffold(tmp.path(), "print('old')\n");
+        run(build_args(tmp.path())).unwrap();
+        std::fs::remove_file(src.join("main.ty")).unwrap();
+        std::fs::write(src.join("main.py"), "print('new')\n").unwrap();
+        run(build_args(tmp.path())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("main.py")).unwrap(),
+            "print('new')\n"
+        );
+        assert!(!out.join(".sourcemaps/main.py.map").exists());
     }
 
     /// A unit that loses its last `.ty` keeps the `.pyi` stubs of the

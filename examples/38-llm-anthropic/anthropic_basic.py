@@ -1,8 +1,10 @@
 from __future__ import annotations
-from typhon_runtime import Ok, Err, Result
+
 import dataclasses
 import os
+
 from anthropic import Anthropic
+from typhon_runtime import Err, Ok, Result
 
 
 @dataclasses.dataclass(slots=True)
@@ -13,7 +15,7 @@ class LlmError:
 
 def get_client() -> Result[Anthropic, LlmError]:
     key: str | None = os.environ.get("ANTHROPIC_API_KEY")
-    if key is None:
+    if key is None or not key.strip():
         return Err(LlmError(kind="config", message="set ANTHROPIC_API_KEY"))
     return Ok(Anthropic(api_key=key))
 

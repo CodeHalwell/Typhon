@@ -19,7 +19,7 @@ from .frontier import Frontier, FrontierItem
 from domain import Host, Url
 from net import RateLimiter
 from content import CrawlReport
-from net import RobotsCache, host_of
+from net import RobotsCache, host_of, new_robots_cache
 
 
 pub class CrawlerState:
@@ -154,7 +154,7 @@ pub async def run_crawl(
         refill_rate=config.requests_per_host_per_second,
         lock=asyncio.Lock(),
     )
-    let robots: RobotsCache = RobotsCache(rules={}, lock=asyncio.Lock())
+    let robots: RobotsCache = new_robots_cache()
     let deduper: Deduper = Deduper(seen_hashes={}, lock=asyncio.Lock())
     let report: CrawlReport = CrawlReport(
         fetched_ok=0,

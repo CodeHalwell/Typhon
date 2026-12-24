@@ -1,0 +1,9 @@
+# Object schemas only. A validator stores its schema at construction.
+class Draft202012Validator:
+    schema: dict[str, object]
+
+impl Draft202012Validator:
+    def is_valid(self, instance: object) -> bool: ...
+    def validate(self, instance: object) -> None: ...
+
+def validate(instance: object, schema: dict[str, object]) -> None: ...

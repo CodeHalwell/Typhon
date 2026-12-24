@@ -1,0 +1,14 @@
+# expect: tyc::not_a_context_manager
+# message: __aenter__
+
+from contextlib import contextmanager
+from typing import Iterator
+
+@contextmanager
+def acquire() -> Iterator[int]:
+    yield 1
+
+async def use() -> None:
+    # fix: with acquire() as value:
+    async with acquire() as value:
+        print(value)

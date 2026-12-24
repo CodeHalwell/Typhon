@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: `month`, `day`
+# run: offline
+import datetime as dt
+
+# fix: let leap_day = dt.date(year=2024, month=2, day=29)
+let leap_day = dt.date(2024)
+assert leap_day.isoformat() == "2024-02-29"

@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `parse`: expected 2, got 3
+# dependencies: python-dateutil
+
+from dateutil.parser import parse, parserinfo
+
+# fix: parse("2026-01-01", parserinfo())
+parse("2026-01-01", parserinfo(), 4)

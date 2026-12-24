@@ -1,0 +1,9 @@
+# expect: tyc::generator_return_type
+# message: `copy` contains `yield`
+
+from typing import Iterator
+
+
+# fix: def copy(items: Iterator[int]) -> Iterator[int]:
+def copy(items: Iterator[int]) -> list[int]:
+    yield from items

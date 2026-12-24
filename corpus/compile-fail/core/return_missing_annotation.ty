@@ -1,0 +1,6 @@
+# expect: tyc::missing_annotation
+# message: return type on `double`
+
+# fix: def double(n: int) -> int:
+def double(n: int):
+    return n * 2

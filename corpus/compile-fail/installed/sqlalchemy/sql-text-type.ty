@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str`, found `int`
+# dependencies: SQLAlchemy
+
+from sqlalchemy import text
+
+# fix: text("select 1")
+text(42)

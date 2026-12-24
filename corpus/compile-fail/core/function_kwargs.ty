@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+
+def record(**scores: int) -> None:
+    print(scores)
+
+
+# fix: record(red=1, blue=2)
+record(red=1, blue="2")

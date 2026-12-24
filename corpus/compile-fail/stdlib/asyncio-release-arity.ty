@@ -1,0 +1,8 @@
+# expect: ty::too-many-positional-arguments
+# message: bound method `Lock.release`
+from asyncio import Lock
+
+
+def unlock(lock: Lock) -> None:
+    # fix: lock.release()
+    lock.release(True)

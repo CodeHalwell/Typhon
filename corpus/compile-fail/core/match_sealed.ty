@@ -1,0 +1,25 @@
+# expect: tyc::non_exhaustive_match
+# message: sealed union `Shape`
+
+type Shape = Circle | Square | Triangle
+
+
+class Circle:
+    radius: float
+
+
+class Square:
+    side: float
+
+
+class Triangle:
+    base: float
+
+
+def draw(shape: Shape) -> None:
+    match shape:
+        case Circle():
+            print("round")
+        # fix: case Square() | Triangle():
+        case Square():
+            print("polygon")

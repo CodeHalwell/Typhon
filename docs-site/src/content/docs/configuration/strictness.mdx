@@ -56,7 +56,7 @@ allow-secret-comptime = false
 | `auto-parallel-reductions` | bool | `false` | Parallelise `int`-only accumulator loops (`for x in xs: total += f(x)` with `mut total: int` and a pure `f`) the same way `auto-parallel` handles comprehensions. Requires `auto-parallel = true`. On its own it does nothing, so `tyc check` / `tyc build` warn when `auto-parallel` resolves to off (it is on with `[optimise] level = 1` or `tyc build -O`); the config is still accepted. `float` accumulators are never rewritten — reordering IEEE-754 addition changes the result — and the iterable must be provably bounded and effect-free to materialise (a container literal, a container-annotated name, or a builtin `range(...)` call). |
 | `parallel-min-size` | int | `64` | Minimum iterable size for `auto-parallel` to fire. When the size can't be statically inferred, treated as zero. |
 | `parallel-backend` | `"threads"` \| `"interpreters"` | `"threads"` | Execution backend for `auto-parallel` / `auto-parallel-reductions` rewrites. `"interpreters"` tries a PEP 734 `InterpreterPoolExecutor` (3.14+) first, falling back transparently to the thread pool on an older runtime or an unshareable mapped callable. |
-| `pgo-memoise` | bool | `false` | Promote hot pure, cache-safe functions to a bounded, typed `@functools.lru_cache` based on `typhon-profile.json` from a prior `tyc profile` run. |
+| `pgo-memoise` | bool | `false` | Promote hot pure, cache-safe functions to a bounded, typed `@functools.lru_cache` based on `typhon-profile.json` from a prior `tyc profile --instrument` run. |
 | `pgo-min-calls` | int | `100` | Threshold for `pgo-memoise`. |
 | `allow-secret-comptime` | bool | `false` | When true, silences the `tyc::contains_secret_literal` warning that flags hardcoded secrets or environment variables mapped at build time. |
 
@@ -246,11 +246,11 @@ Any other value is rejected at config load.
 
 ## `pgo-memoise`
 
-When `true`, `tyc build` reads `typhon-profile.json` (from a prior [`tyc profile`](/Typhon/cli/profile/) run) and promotes every provably pure, cache-safe function whose observed call count meets `pgo-min-calls` to a bounded, typed `@functools.lru_cache`, even if the user did not write `@memo`. Complements `auto-memoise` (which caches every pure function regardless of profile data).
+When `true`, `tyc build` reads `typhon-profile.json` (from a prior [`tyc profile --instrument`](/Typhon/cli/profile/) run) and promotes every provably pure, cache-safe function whose observed call count meets `pgo-min-calls` to a bounded, typed `@functools.lru_cache`, even if the user did not write `@memo`. Complements `auto-memoise` (which caches every pure function regardless of profile data).
 
 Missing profile file is not an error — PGO is best-effort: nothing is promoted and nothing is reported.
 
-The round trip has three moving parts worth knowing. `tyc profile` only *produces* an instrumented build — you run it yourself, from the project root, because the profile is written to the process's working directory (or `TYPHON_PROFILE_OUT`) while `tyc build` reads `typhon-profile.json` from the directory holding `typhon.toml`. Only top-level `def` / `async def` are instrumented (not methods or nested functions), and only functions that pass the purity analysis are candidates. Profile keys are matched per module (`users.find_user` promotes `find_user` in `src/users.ty` only); the entry module records as `__main__.<fn>`, which is accepted alongside `main.<fn>` for `src/main.ty`, so the default layout round-trips out of the box. See [`tyc profile`](/Typhon/cli/profile/).
+The round trip has three moving parts worth knowing. `tyc profile --instrument` produces an instrumented build — you run it yourself, from the project root, because the profile is written to the process's working directory (or `TYPHON_PROFILE_OUT`) while `tyc build` reads `typhon-profile.json` from the directory holding `typhon.toml`. Only top-level `def` / `async def` are instrumented (not methods or nested functions), and only functions that pass the purity analysis are candidates. Profile keys are matched per module (`users.find_user` promotes `find_user` in `src/users.ty` only); the entry module records as `__main__.<fn>`, which is accepted alongside `main.<fn>` for `src/main.ty`, so the default layout round-trips out of the box. See [`tyc profile`](/Typhon/cli/profile/).
 
 ## `allow-secret-comptime`
 

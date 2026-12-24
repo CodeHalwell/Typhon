@@ -19,7 +19,7 @@ import asyncio
 import sys
 
 # 1. Build-time config — fails the build if API_URL is unset.
-comptime let API_URL:   str = env("API_URL")
+comptime let API_URL: str = env("API_URL")
 comptime let API_PORT: int = int(env("API_PORT", "8080"))
 
 # 2. Domain types — plain dataclasses, internal to the app.
@@ -231,6 +231,7 @@ The inner `match` on `LoadError` is **exhaustive** — every variant of the seal
 ## Run it
 
 ```bash
+API_URL=https://example.com tyc check src/
 API_URL=https://example.com tyc build
 python build/main.py 42
 # user-42 <u42@example.com> — 2 posts, 1 notifs
@@ -242,10 +243,10 @@ python build/main.py
 # error: usage: main <user_id>
 ```
 
-If you forget to set `API_URL` at build time:
+To see the failure when `API_URL` is absent, run with it unset:
 
 ```bash
-tyc build
+env -u API_URL tyc build
 # error[tyc::comptime]: required environment variable `API_URL` is not set
 ```
 

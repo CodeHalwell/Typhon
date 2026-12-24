@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'ttl'
+
+from redis import Redis
+
+let cache = Redis()
+# fix: let stored = cache.set("color", "blue", ex=30)
+let stored = cache.set("color", "blue", ttl=30)

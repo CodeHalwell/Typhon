@@ -31,10 +31,8 @@ async def _amain() -> None:
     try:
         let loop: asyncio.AbstractEventLoop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGHUP, lambda: print("SIGHUP received — POST /_gateway/reload to reload routes"))
-    except NotImplementedError:
-        # Windows etc. — no SIGHUP. Reload is still available via HTTP.
-        pass
-    except RuntimeError:
+    except (AttributeError, NotImplementedError, RuntimeError):
+        # Signal handlers are platform-dependent. HTTP reload works everywhere.
         pass
 
     await _serve(config, app)

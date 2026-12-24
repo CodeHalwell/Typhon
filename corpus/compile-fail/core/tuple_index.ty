@@ -1,0 +1,6 @@
+# expect: tyc::tuple_index_out_of_range
+# message: index 2 is out of range
+
+def second(pair: tuple[int, int]) -> int:
+    # fix: return pair[1]
+    return pair[2]

@@ -1,0 +1,7 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `validate`: `instance`
+
+from jsonschema import validate
+
+# fix: validate(instance=7, schema={"type": "integer"})
+validate(schema={"type": "integer"})

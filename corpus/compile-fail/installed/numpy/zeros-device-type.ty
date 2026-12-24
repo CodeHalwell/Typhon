@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `str | None`, found `int`
+# dependencies: numpy
+
+from numpy import zeros
+
+# fix: zeros([2, 3], device="cpu")
+zeros([2, 3], device=1)

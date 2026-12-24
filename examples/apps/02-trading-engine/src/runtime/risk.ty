@@ -115,6 +115,10 @@ impl RiskGate:
             pos.average_price = 0
             return
 
+        if (pos.qty > 0 and signed < 0) or (pos.qty < 0 and signed > 0):
+            pos.qty = new_qty
+            return
+
         # Same-sign accumulation — weighted average
         let prior_notional: int = pos.qty * pos.average_price
         let added_notional: int = signed * int(fill_price)

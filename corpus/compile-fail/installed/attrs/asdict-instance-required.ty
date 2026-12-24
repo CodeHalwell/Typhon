@@ -1,0 +1,15 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `asdict`: `inst`
+# dependencies: attrs
+# run: offline
+
+from attrs import asdict, define
+
+
+@define
+plain class Point:
+    x: int = 1
+
+
+# fix: assert asdict(Point()) == {"x": 1}
+asdict()

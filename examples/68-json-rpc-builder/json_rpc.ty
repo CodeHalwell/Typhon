@@ -32,7 +32,7 @@ impl Client:
         self.next_id = self.next_id + 1
         let payload: dict[str, object] = {
             "jsonrpc": "2.0",
-            "id": self.next_id - 1,
+            "id": req_id,
             "method": method,
             "params": params,
         }
@@ -42,28 +42,34 @@ impl Client:
 def parse_response(text: str, expect_id: RequestId) -> Result[Response, JsonRpcError]:
     # `try_result` collapses the parse boundary into one expression: it runs the
     # thunk and maps any exception to a typed `Err`, so `?` propagates cleanly.
-    let raw: dict[str, object] = try_result(
+    let payload: object = try_result(
         lambda: json.loads(text),
         lambda e: JsonRpcError(code=-32700, message=f"parse error: {e}"),
     )?
+    if not isinstance(payload, dict):
+        return Err(JsonRpcError(code=-32600, message="expected a response object"))
+    let raw: dict[str, object] = payload as! dict[str, object]
     if raw.get("jsonrpc") != "2.0":
         return Err(JsonRpcError(code=-32600, message="not a jsonrpc 2.0 response"))
-    if "error" in raw:
-        # `as!` is the sound, one-line boundary cast: it types the untyped
-        # `raw["error"]` as a dict and runtime-checks the shape (no `unsafe:`).
-        let err_dict: dict[str, object] = raw["error"] as! dict[str, object]
-        let err: JsonRpcError = JsonRpcError(
-            code=int(err_dict["code"]),
-            message=str(err_dict["message"]),
-        )
-        return Ok(Failure(id=expect_id, error=err))
-    if "result" in raw:
+    if type(raw.get("id")) is not int or raw.get("id") != expect_id:
+        return Err(JsonRpcError(code=-32600, message="unexpected response id"))
+    if ("error" in raw) == ("result" in raw):
+        return Err(JsonRpcError(code=-32600, message="expected exactly one result or error"))
+    try:
+        if "error" in raw:
+            # A valid remote error is a Failure. A malformed reply is an Err.
+            let err_dict: dict[str, object] = raw["error"] as! dict[str, object]
+            let code: int = err_dict["code"] as! int
+            let message: str = err_dict["message"] as! str
+            let err: JsonRpcError = JsonRpcError(code=code, message=message)
+            return Ok(Failure(id=expect_id, error=err))
         mut typed_res: dict[str, str] = {}
         let res_raw: dict[str, object] = raw["result"] as! dict[str, object]
         for k, v in res_raw.items():
             typed_res[str(k)] = str(v)
         return Ok(Success(id=expect_id, result=typed_res))
-    return Err(JsonRpcError(code=-32603, message="missing result and error"))
+    except (KeyError, TypeError) as e:
+        return Err(JsonRpcError(code=-32600, message=f"malformed response: {e}"))
 
 
 def main() -> None:

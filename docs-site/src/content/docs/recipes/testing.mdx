@@ -27,29 +27,32 @@ tests/
 └── test_users.ty              # compiles to build/tests/test_users.py
 ```
 
-Both work. `.ty` tests get all the type safety; `.py` tests are sometimes simpler for fixture wiring.
+Choose one format per test module. A `.ty` file and a `.py` file of the same name would both target the same output.
 
 ## Running
 
+Install pytest in the Python environment that has your application dependencies. Run the following commands from the project root. These examples use a POSIX shell and the default output directory.
+
+For Python tests, point pytest at the original `tests/` directory.
+
 ```bash
 tyc build
-pytest build/                  # runs all tests in build/
-pytest build/tests/test_users.py::test_specific
+PYTHONPATH=build python -m pytest tests/
 ```
 
-For projects with `tests/` as `.ty`:
+For Typhon tests, explicitly build the sibling `tests/` directory after building the application. The second build copies Python fixtures too. Setting `PYTHONPATH` keeps the application importable even when you supply a custom `conftest.py`.
 
 ```bash
 tyc build
-pytest build/tests/
+tyc build tests/
+PYTHONPATH=build python -m pytest build/tests/
 ```
 
 ## Testing `Result[T, E]`
 
-```python
-# build/users.py — emitted
-def parse_port(raw): ...
+Save the [`parse_port` function from the tour](/Typhon/tour/error-handling/#result-ok-err) in `src/users.ty`. For Python tests, create `tests/test_users.py` with this content.
 
+```python
 # tests/test_users.py
 from typhon_runtime import Ok, Err
 from users import parse_port
@@ -65,7 +68,7 @@ def test_parse_port_err():
     assert "not a number" in result.error
 ```
 
-Or in `.ty`:
+Alternatively, write `tests/test_users.ty` with this content.
 
 ```python
 import pytest
@@ -138,6 +141,7 @@ Fixtures work as in plain pytest — Typhon's only addition is that the types ar
 
 ```python
 from unittest.mock import patch
+from users import get_user
 
 def test_db_failure() -> None:
     with patch("users.db.find_user", return_value=None):
@@ -164,13 +168,15 @@ The `FakeDB` structurally satisfies the `Database` interface.
 
 ## CI integration
 
+See [CI Integration](/Typhon/recipes/ci/) for complete GitHub Actions and GitLab jobs. For a project with Typhon tests, the GitHub Actions test step after tool installation is as follows.
+
 ```yaml
-- name: Build
-  run: tyc build
-- name: Type-check
-  run: tyc check src/ tests/
-- name: Test
-  run: pytest build/
+- name: Check, build and test
+  run: |
+    tyc check src/ tests/
+    tyc build
+    tyc build tests/
+    PYTHONPATH=build python -m pytest build/tests/
 ```
 
 ## Coverage
@@ -178,7 +184,7 @@ The `FakeDB` structurally satisfies the `Database` interface.
 `pytest-cov` works against `build/`:
 
 ```bash
-pytest --cov=build/users build/tests/test_users.py
+PYTHONPATH=build python -m pytest --cov=users build/tests/test_users.py
 ```
 
 The coverage report points at the emitted Python; use `tyc trace` on tracebacks if you need to navigate to `.ty` source.

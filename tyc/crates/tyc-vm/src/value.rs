@@ -2236,9 +2236,8 @@ pub enum ResumeFrame {
     TryFinally {
         pending: Option<Box<crate::error::Unwind>>,
     },
-    /// Inside a `with` body; `entered` are the context managers whose
-    /// `__exit__` still has to run.
-    WithBody { entered: Vec<Value> },
+    /// Inside a `with` body, holding the exit hooks bound at entry time.
+    WithBody { exits: Vec<Value> },
     /// Inside the `case` body at `index` of a `match`.
     MatchCase { index: usize },
 }

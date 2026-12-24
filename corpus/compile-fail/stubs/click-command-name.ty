@@ -1,0 +1,7 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `click.Command`: `name`
+
+import click
+
+# fix: let command = click.Command(name="export", help="Export a report")
+let command = click.Command(help="Export a report")

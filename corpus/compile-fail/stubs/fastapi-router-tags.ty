@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: expected `list[str] | None`, found `list[int]`
+
+from fastapi import FastAPI, APIRouter
+
+let app = FastAPI(title="Catalog")
+let router = APIRouter()
+# fix: app.include_router(router, tags=["catalog"])
+app.include_router(router, tags=[42])

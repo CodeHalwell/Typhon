@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: function `add`
+import operator
+
+# fix: let total = operator.add(1, 2)
+let total = operator.add(1)

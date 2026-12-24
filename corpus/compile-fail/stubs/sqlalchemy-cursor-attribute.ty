@@ -1,0 +1,9 @@
+# expect: tyc::attribute_not_found
+# message: attribute `rows_count` is not defined on `sqlalchemy.CursorResult`
+
+import sqlalchemy
+
+let connection = sqlalchemy.create_engine("sqlite://").connect()
+let result = connection.exec_driver_sql("SELECT 1")
+# fix: let count: int = result.rowcount
+let count: int = result.rows_count

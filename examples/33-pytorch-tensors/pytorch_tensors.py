@@ -49,6 +49,7 @@ def demo_reshape(device: torch.device) -> None:
 
 
 def main() -> None:
+    torch.manual_seed(42)
     device: torch.device = pick_device()
     print(f"using {device}")
     demo_creation(device)

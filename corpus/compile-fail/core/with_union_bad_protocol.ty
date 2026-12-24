@@ -1,0 +1,14 @@
+# expect: tyc::not_a_context_manager
+# message: no member
+
+class Half:
+    pass
+
+impl Half:
+    def __enter__(self) -> str:
+        return "ready"
+
+def use(resource: Half | bool) -> None:
+    # fix: if resource:
+    with resource:
+        print("ready")

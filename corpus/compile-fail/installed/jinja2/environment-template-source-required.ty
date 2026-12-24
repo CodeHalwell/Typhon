@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `from_string`: `source`
+# dependencies: Jinja2
+
+from jinja2 import Environment
+
+# fix: Environment().from_string("Hello")
+Environment().from_string()

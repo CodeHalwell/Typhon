@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: constructor `timedelta.__new__`
+from datetime import timedelta
+
+# fix: let week = timedelta(days=7)
+let week = timedelta(days="7")

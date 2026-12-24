@@ -1,0 +1,8 @@
+# expect: ty::invalid-explicit-return
+# message: Return type does not match returned value
+from asyncio import Event
+
+
+def ready(event: Event) -> bool:
+    # fix: return event.is_set()
+    return event.is_set

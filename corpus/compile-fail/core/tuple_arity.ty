@@ -1,0 +1,5 @@
+# expect: tyc::type_mismatch
+# message: found `tuple[int, int, int]`
+
+# fix: let point: tuple[int, int] = (1, 2)
+let point: tuple[int, int] = (1, 2, 3)

@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str | None`, found `int`
+# dependencies: SQLAlchemy
+
+from sqlalchemy import MetaData
+
+# fix: MetaData(schema="demo")
+MetaData(schema=42)

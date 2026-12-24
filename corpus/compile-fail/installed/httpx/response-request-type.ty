@@ -1,0 +1,13 @@
+# expect: tyc::type_mismatch
+# message: expected `httpx.Request | None`, found `str`
+# dependencies: httpx
+# run: offline
+
+import httpx
+
+let request: httpx.Request = httpx.Request("GET", "https://example.test")
+
+# fix: let reply: httpx.Response = httpx.Response(200, request=request, text="OK")
+let reply: httpx.Response = httpx.Response(200, request="GET")
+assert reply.url.host == "example.test"
+assert reply.text == "OK"

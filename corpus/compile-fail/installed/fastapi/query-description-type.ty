@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str | None`, found `bool`
+# dependencies: fastapi
+
+from fastapi import Query
+
+# fix: Query(description="search")
+Query(description=False)

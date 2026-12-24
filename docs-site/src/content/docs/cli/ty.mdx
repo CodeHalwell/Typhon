@@ -14,10 +14,14 @@ Builds the project and runs Astral's [`ty`](https://github.com/astral-sh/ty) typ
 Requires `ty` to be installed separately:
 
 ```bash
-pip install ty
+pip install ty==1.5.0
 # or
-uv tool install ty
+uv tool install ty==1.5.0
 ```
+
+The current source compiler checks the application and copied Python files while keeping compiler-generated `typhon_runtime` helpers available for imports. It excludes the helpers themselves from diagnostics. CI tests this integration with `ty` 1.5.0.
+
+The published beta.8 compiler also checks the generated helpers, which can fail even on a fresh project. On beta.8, build first and pass the application files directly to `ty check`, for example `ty check build/main.py`.
 
 ## Examples
 
@@ -25,7 +29,7 @@ uv tool install ty
 tyc ty                          # one-shot
 tyc ty --out build/             # explicit out dir
 tyc ty --watch                  # re-runs on .ty / .dty changes
-tyc ty -- --strict              # forward flags to `ty check`
+tyc ty -- --error-on-warning              # forward flags to `ty check`
 tyc ty --raw                    # forward ty's output verbatim (no .py → .ty re-attribution)
 ```
 
@@ -56,18 +60,14 @@ Anything after `--` is forwarded to `ty check` verbatim.
 
 ```yaml
 - name: Type-check with ty
-  run: tyc ty -- --strict
+  run: tyc ty -- --error-on-warning
 ```
 
 `ty` is fast (sub-second on small projects), so adding it to CI costs little.
 
 ## Exit codes
 
-`tyc ty` propagates `ty`'s exit code:
-
-- 0 — clean.
-- 1 — typing errors found.
-- 2 — `ty` itself failed (missing binary, bad invocation).
+`tyc ty` exits 0 on success and 1 if the build or checker fails. The error message includes the child process status when available. Invalid `tyc` arguments exit 2.
 
 ## What if `ty` isn't installed?
 

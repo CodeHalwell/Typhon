@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: constructor `Path.__new__`
+from pathlib import Path
+
+# fix: let path = Path("reports")
+let path = Path(42)

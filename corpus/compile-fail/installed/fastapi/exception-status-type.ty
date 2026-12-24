@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `int`, found `str`
+# dependencies: fastapi
+
+from fastapi import HTTPException
+
+# fix: HTTPException(400)
+HTTPException("400")

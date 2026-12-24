@@ -1,0 +1,7 @@
+# expect: tyc::duplicate_argument
+# message: multiple values for argument `text`
+
+import click
+
+# fix: let ok = click.confirm("Continue?")
+let ok = click.confirm("Continue?", text="Proceed?")

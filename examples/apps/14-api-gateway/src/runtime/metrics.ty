@@ -109,10 +109,6 @@ impl MetricsRegistry:
     def record_rate_limit_rejection(self, route: RouteId) -> None:
         let m: RouteMetrics = self.metrics_for(route)
         m.rate_limit_rejections = m.rate_limit_rejections + 1
-        m.requests = m.requests + 1
-        m.errors = m.errors + 1
-        self.total_requests = self.total_requests + 1
-        self.total_errors = self.total_errors + 1
 
     def render_prometheus(self) -> str:
         mut lines: list[str] = []

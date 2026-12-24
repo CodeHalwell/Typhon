@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: function `loads`
+import json
+
+# fix: let value = json.loads("42")
+let value = json.loads(42)

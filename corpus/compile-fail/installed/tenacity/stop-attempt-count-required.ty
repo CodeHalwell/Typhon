@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `stop_after_attempt`: `max_attempt_number`
+# dependencies: tenacity
+
+from tenacity import stop_after_attempt
+
+# fix: stop_after_attempt(3)
+stop_after_attempt()

@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `make_class`: `name`
+# dependencies: attrs
+
+from attrs import make_class
+
+# fix: make_class("Example", ["value"])
+make_class(attrs=["value"])

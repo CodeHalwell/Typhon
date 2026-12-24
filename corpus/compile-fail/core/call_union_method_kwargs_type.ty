@@ -1,0 +1,21 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+# run: offline
+
+class A:
+    pass
+class B:
+    pass
+
+impl A:
+    def extra(self, n: int, /, **options: int) -> int:
+        return n + options["other"]
+impl B:
+    def extra(self, n: int, /, **options: int) -> int:
+        return n + options["other"]
+
+def use(x: A | B) -> int:
+    # fix: return x.extra(1, other=2)
+    return x.extra(1, other="bad")
+
+print(use(A()))

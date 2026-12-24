@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `bool | None`, found `str`
+# dependencies: pydantic
+
+from pydantic import Field
+
+# fix: Field(frozen=True)
+Field(frozen="yes")

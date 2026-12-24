@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `bool`, found `str`
+# dependencies: Jinja2
+
+from jinja2 import Environment
+
+# fix: Environment(trim_blocks=True)
+Environment(trim_blocks="true")

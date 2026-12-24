@@ -81,7 +81,7 @@ You'd write a `.dty` only if you want to expose a stricter API surface in Typhon
 
 ## Compiler-bundled stubs (Layer 0)
 
-You don't always have to write the stub yourself. `tyc` ships curated, **embedded** `.dty` stubs for popular libraries whose packaging defeats venv introspection — **`httpx`** and **`requests`** to start. `tyc check`, `tyc build`, and the LSP seed these into the project shape map *before* venv introspection runs, so the library is shaped out of the box:
+`tyc` ships curated `.dty` stubs for APIs including `httpx`, `requests`, and `datetime.date`. `tyc check`, `tyc build`, and the LSP load these signatures before venv introspection.
 
 - Its construction is type-checked.
 - Its `unintrospectable-dependency` warning is suppressed.

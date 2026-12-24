@@ -53,20 +53,29 @@ A production-shaped multiplayer game server with:
 cd examples/apps/11-realtime-game-server
 tyc check src/
 tyc build
-python build/main.py
-# in another shell:
-curl -X POST localhost:8000/players/register \
-     -H 'content-type: application/json' \
-     -d '{"name":"alice"}'
-# {"player_id":1,"name":"alice","rating":1000,"session_token":"…"}
-
-curl -X POST localhost:8000/lobby/queue \
-     -H 'content-type: application/json' \
-     -d '{"session_token":"…","mode":"duel"}'
-
-curl localhost:8000/leaderboard
-curl localhost:8000/rooms
-curl localhost:8000/events?since=0
-curl localhost:8000/matches/recent
-curl localhost:8000/players/1/history
+uv run python build/main.py
 ```
+
+In another terminal, register and queue two players for a duel.
+
+```bash
+queue_duel() {
+    local token
+    token=$(curl -fsS http://127.0.0.1:8000/players/register \
+        -H 'content-type: application/json' -d "{\"name\":\"$1\"}" \
+        | python3.13 -c 'import json, sys; print(json.load(sys.stdin)["session_token"])') || return
+    curl -fsS http://127.0.0.1:8000/lobby/queue \
+        -H 'content-type: application/json' -d "{\"session_token\":\"$token\",\"mode\":\"duel\"}"
+}
+
+queue_duel alice
+queue_duel bob
+curl -fsS http://127.0.0.1:8000/rooms
+curl -fsS 'http://127.0.0.1:8000/events?since=0'
+curl -fsS http://127.0.0.1:8000/matches/recent
+curl -fsS http://127.0.0.1:8000/leaderboard
+```
+
+The matchmaker runs once a second. Check `/rooms` after the next tick and
+`/matches/recent` after the duel ends. Set `GAME_DB` to use a separate SQLite
+file for a fresh run.

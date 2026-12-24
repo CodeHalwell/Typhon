@@ -2,19 +2,21 @@
 
 The full `tyc` surface. For background and design rationale, see `docs/cli.md` and `docs/long-term-plan.md`.
 
-`tyc` is a single Rust binary built from `tyc/Cargo.toml`. Each subcommand reuses the same Salsa-backed pipeline (`tyc-syntax → tyc-resolve → tyc-types → tyc-analyse → tyc-desugar → tyc-emit → tyc-format`); third-party introspection rides on the side crate `tyc-venv`. The current release is **v1.0.0-beta.9**.
+`tyc` is a single Rust binary built from `tyc/Cargo.toml`. Each subcommand reuses the same Salsa-backed pipeline (`tyc-syntax → tyc-resolve → tyc-types → tyc-analyse → tyc-desugar → tyc-emit → tyc-format`); third-party introspection rides on the side crate `tyc-venv`. This reference targets **v1.0.0-beta.10**.
 
 ```bash
 # One-time: build the compiler
-cd tyc && cargo build --release && cd ..
-alias tyc="$PWD/tyc/target/release/tyc"
+(cd tyc && cargo build --locked --release -p tyc)
+export PATH="$PWD/tyc/target/release:$PATH"
 
 # Or install a pre-built binary
-curl -sSL https://raw.githubusercontent.com/codehalwell/typhon/main/install.sh | sh   # macOS/Linux
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalwell/typhon/main/install.sh | sh   # macOS/Linux
 iwr -useb https://raw.githubusercontent.com/codehalwell/typhon/main/install.ps1 | iex  # Windows PowerShell
 ```
 
 ---
+
+Unpinned installers prefer the latest published stable v1 or later when one exists. Before that they include previews. Set `TYPHON_VERSION` to a full tag to pin a specific release. Automatic selection on macOS and Linux requires `jq` or Python 3. The installer verifies the archive and checks the staged executable's version before replacing an installation.
 
 ## Daily commands
 
@@ -37,7 +39,7 @@ Exits non-zero on any `tyc::*` diagnostic at `"error"` severity. Diagnostics are
 
 **v1.0.0-beta.6: return types are followed.** Introspection follows a third-party function's, method's or property's annotated return class into that class, so calls and attribute reads on a dependency's *return values* are checked too (`result.usage()` on a property is `tyc::not_callable`; a PEP 702 `@deprecated` API warns as `tyc::deprecated`). From v1.0.0-beta.7, a dependency's generic class built without explicit type arguments (`Agent(model, output_type=Review)`) fits an annotation that names them (`-> Agent[None, Review]`), the same way `AgentRunResult[Any]` already fit `AgentRunResult[Review]`.
 
-### `tyc build [PATHS]`
+### `tyc build [PATH]`
 
 Full pipeline: parse → check → analyse → desugar → emit → format. Writes:
 
@@ -45,7 +47,9 @@ Full pipeline: parse → check → analyse → desugar → emit → format. Writ
 - `build/.sourcemaps/*.py.map` — v2 source maps (per-statement `out_line → ty_line`). Location moved here in v0.6.1; legacy adjacent layout still readable.
 - `build/typhon_runtime/` — generated package if you use `Result`, `go`, `lazy let`, `freeze let`, or auto-parallel.
 - `build/*.pyi` — companion stubs for every `.dty`.
-- `build/pyproject.toml` — merged with user-managed `[tool.*]` tables.
+- `pyproject.toml` at the project root, merged with user-managed `[tool.*]` tables.
+
+Use separate source and output directories. The compiler rejects identical roots and protects handwritten files when the trees overlap. For a standalone file outside a project, use `tyc run --compile FILE.ty`.
 
 `[emit] format = true` (the default) runs `ruff format` post-emit, then sorts imports with `ruff check --fix --select I` (project ruff settings), so the output passes `ruff check`.
 
@@ -100,7 +104,7 @@ Run on stdio as a Language Server.
 - Semantic tokens: `newtype` paints as `class` at declaration and references (v0.6.0); class-body fields paint as `property` (v0.6.0).
 - "Remove unused import" code action.
 
-Editor wiring: `editors/vscode/` ships a reference extension (v0.2.3). Any LSP-aware editor can attach `tyc lsp` directly. The server does not provide `textDocument/formatting` — run `tyc fmt` from a pre-commit hook or an editor task.
+Editor wiring: `editors/vscode/` ships a reference extension. Any LSP-aware editor can attach `tyc lsp` directly. The server does not provide `textDocument/formatting` — run `tyc fmt` from a pre-commit hook or an editor task.
 
 ### `tyc init [NAME] [--dir DIR]`
 
@@ -120,9 +124,9 @@ The default `typhon.toml` enables `[strictness] no-implicit-any = true`, `unused
 
 ## Run / execute
 
-### `tyc run [PATHS]`
+### `tyc run [PATH]`
 
-Execute a Typhon program. **Default mode: the in-process tree-walking VM (`tyc-vm`)** — no `.py` written, no CPython spawn.
+Run a project or a single file. The in-process VM is the default when the program uses supported features.
 
 ```bash
 tyc run                              # VM, resolves src/main.ty
@@ -136,7 +140,7 @@ tyc run --compile --temp -- --port 8080
 | Flag | Mode | Purpose |
 |---|---|---|
 | `--compile` (alias `--no-vm`) | switch | Force build → exec CPython instead of using the VM |
-| `--no-fallback` | vm-only | Fail with the VM's `ModuleNotFoundError` instead of taking the compiled path for an unmodelled import |
+| `--no-fallback` | vm-only | Require VM execution. Models and template strings fail before user code runs. |
 | `--entry FILE` | compile-only | Entry-point relative to build dir (default `main.py`) |
 | `--python PATH` | both | Interpreter for the compiled path. Default: project `.venv` → `python3.<minor>` for `[python] target` → `python3` |
 | `--temp` / `-t` | compile-only | Build into a tempdir deleted on exit; mutually exclusive with `--no-build` |
@@ -144,22 +148,13 @@ tyc run --compile --temp -- --port 8080
 
 Compile-only flags are rejected by clap unless `--compile` is also passed. The script's exit code propagates verbatim.
 
-**v1.0.0-beta.1 — automatic fallback.** `tyc run` scans the program's
-imports *before* executing anything. An import the VM does not model
-(`sqlite3`, `subprocess`, `numpy`, …) prints a `note:` and takes the
-`--compile` path, so `tyc run` is a real drop-in for `tyc build` +
-CPython rather than failing where the compiled path works. Nothing
-half-executes and restarts. `--no-fallback` refuses instead.
-Build *progress* now goes to stderr, so the program's stdout is the
-program's alone.
+Before execution, `tyc run` checks whether the program needs CPython. Unsupported imports, Pydantic models (`model` or Pydantic's `BaseModel`) and template strings select compiled execution. Install Pydantic in the selected interpreter for models. Template strings require a project targeting Python 3.14+ and a matching interpreter. With `--no-fallback`, models and template strings fail before user code runs. Unsupported imports surface the VM's own error.
 
-**v0.3.1:** `tyc run` (VM mode) gates on the static `tyc check` pipeline first — unresolved names, type mismatches, and arity errors fail the same way `tyc check` would. Set `TYC_SKIP_CHECK=1` to bypass. `--compile` mode always gates on the full `tyc build` pipeline (no equivalent bypass).
+Run a file directly with `tyc run --compile src/cli.ty`. A file under the configured source root keeps its project's settings, interpreter, dependencies and package context. A standalone script uses a temporary project targeting Python 3.13 and keeps its original source name and imported siblings. Both file modes use temporary output and reject `--no-build`. Temporary runs reuse the existing environment without updating project metadata. Use `tyc sync` first if dependencies need installing.
 
-**Standalone scripts.** `tyc run --compile script.ty` stages a temporary project with the script and its local imports. In beta.9 a sibling named `main.ty` keeps its own identity, and errors refer to the original files.
+The VM checks the program first. `TYC_SKIP_CHECK=1` bypasses only the VM check. Compiled execution keeps the build's type checks. For package entry points, use `tyc run --compile` or `python -m build.main` from the project root.
 
-**Pydantic (v1.0.0-beta.9).** `tyc run` detects model declarations and Pydantic imports before execution and switches to compiled Python for validation. For a standalone script, install Pydantic in the interpreter selected by `--python` or the default interpreter. The VM alone (`--no-fallback`) does not validate model inputs.
-
-**v0.9.0:** the VM now handles multi-file projects natively. Sibling `.ty` modules under the project source root load on demand; relative imports (`from .repo import x`, `from ..pkg.users import load`) resolve through a `Value::Module` cache. `tyc run --compile` now spawns `python -m <pkg>.main` instead of `python build/main.py` so relative imports in the entry point resolve correctly under the compiled path too. The VM also gained `Result` combinators, write/append/binary `open()` modes, class patterns on built-in types, `frozenset` dict keys, deep `freeze let`, comptime substitution, `lazy import np = numpy`, `class!` exception fields, `dataclasses.field(default_factory=...)` per-instance factories, and native shims for `collections.deque` / `heapq` / `contextlib` / `pydantic`. See [RUNTIME.md](RUNTIME.md) §2.4–§2.4c for the full surface.
+See [RUNTIME.md](RUNTIME.md) §2.4–§2.4c for the full surface.
 
 See [RUNTIME.md](RUNTIME.md) for the VM's full feature surface and the fallback rules.
 
@@ -276,7 +271,7 @@ pip install ty                    # or: uv tool install ty
 tyc ty
 tyc ty --out build/               # write emitted Python to an explicit directory
 tyc ty --watch                    # re-runs on .ty/.dty change
-tyc ty -- --strict                # forward flags to `ty check`
+tyc ty -- --error-on-warning      # forward flags to `ty check`
 tyc ty --raw                      # disable .ty path attribution
 ```
 
@@ -290,7 +285,7 @@ tyc ty --raw                      # disable .ty path attribution
 
 **v0.12.0: the same `ty` pass is wired into the build.** Set `[checker] external = "ty"` in `typhon.toml` (or pass `--with-ty` to `tyc build` / `tyc check`) to run `ty` automatically after a successful emit — `ty` errors fail the build, so it's CI-gating. The standalone `tyc ty` command and the build hook share one `run_ty_check` helper. `tyc ty` remains the way to run it ad-hoc (with `--watch`, explicit `--out`, etc.). The embedded in-process `ty` (Phase 2) was prototyped but is **not shipped** — it needs a git dependency the repo's `cargo deny` policy disallows, and adds no capability over the subprocess path.
 
-See `docs/ty-integration.md` for the integration design notes.
+The checker resolves project modules and package imports. It excludes compiler-owned runtime helpers and still checks application code. For nonpersistent output use `tyc check --with-ty` or `tyc ty`. See `docs/ty-integration.md`.
 
 ### `tyc stubtest`
 
@@ -430,7 +425,7 @@ tyc install skill --list          # print the files that would be written, write
 | `--dir PATH` | Install into `PATH/.claude/skills/typhon/` instead of the current directory |
 | `--list` | Dry-run: print every relative path that would be written, then exit `0` without touching disk |
 
-The installed copy is a verbatim snapshot of the skill shipped with the `tyc` you ran, so `tyc --version` tells you which release of the skill you'll get. Re-run with `--force` after upgrading `tyc` to refresh a vendored copy.
+The skill contains 30 files, including 21 example programs and their index. The installed copy is a verbatim snapshot of the skill shipped with the `tyc` you ran, so `tyc --version` tells you which release of the skill you'll get. Re-run with `--force` after upgrading `tyc` to refresh a vendored copy.
 
 ---
 
@@ -454,14 +449,13 @@ For projects that publish their `tyc`-built `.py` alongside Typhon source:
 
 ---
 
-## Exit codes (uniform across subcommands)
+## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success, no diagnostics at `"error"` severity |
-| `1` | Diagnostics at `"error"` severity present (or parse/type/build/spawn failure) |
+| `1` | Error diagnostics, a missing or empty check target, or another command failure |
 | `2` | Usage / argument error |
-| `>2` | Unexpected internal error (please file an issue with the full output) |
 
 Diagnostics at `"warn"` severity do **not** affect exit code.
 
@@ -473,7 +467,7 @@ For `tyc run` / `tyc debug`, the child's exit code propagates verbatim.
 
 | Var | Effect |
 |---|---|
-| `TYPHON_VERSION` | Used by `install.sh` / `install.ps1` to pin a release tag (default: latest) |
+| `TYPHON_VERSION` | Used by `install.sh` / `install.ps1` to pin a release tag (set a full tag for a specific preview) |
 | `TYPHON_INSTALL_DIR` | Used by installers to override the install location |
 | `TYC_SKIP_CHECK=1` | Skip the pre-VM static check in `tyc run` (v0.3.1) — does NOT affect `--compile` mode |
 | `TYC_NO_SYNC=1` | Equivalent to `--no-sync` on `tyc build` (`tyc add` / `tyc remove` only honour the explicit `--no-sync` flag) |

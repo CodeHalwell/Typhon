@@ -101,15 +101,20 @@ pub(super) fn contract(
             ));
         }
         c.inside_await += 1;
-        let mut unpacked_gather = false;
-        let mut results: Vec<Type> = call
+        // Literal expansion preserves the task types, but a starred gather
+        // still returns a list, even when the spread is empty.
+        let has_spread = call
             .arguments
             .args
+            .iter()
+            .any(|arg| matches!(arg, Expr::Starred(_)));
+        let expanded = expand_literal_call_spreads(&call.arguments.args);
+        let args = expanded.as_deref().unwrap_or(&call.arguments.args);
+        let mut results: Vec<Type> = args
             .iter()
             .map(|arg| {
                 if name == "gather" {
                     if let Expr::Starred(star) = arg {
-                        unpacked_gather = true;
                         let tasks = infer_expr(c, &star.value);
                         return iterable_element_type(&c.unwrap_alias(&tasks))
                             .and_then(|task| unwrap_awaitable(&task, &c.classes))
@@ -156,12 +161,7 @@ pub(super) fn contract(
         }
         if spawn || create_task {
             // A `*`/`**` unpacking supplies an unknown number of arguments.
-            let unpacked = call
-                .arguments
-                .args
-                .iter()
-                .any(|arg| matches!(arg, Expr::Starred(_)))
-                || call.arguments.keywords.iter().any(|kw| kw.arg.is_none());
+            let unpacked = has_spread || call.arguments.keywords.iter().any(|kw| kw.arg.is_none());
             if results.len() != 1 && !unpacked {
                 c.wrong_args(
                     name,
@@ -189,7 +189,7 @@ pub(super) fn contract(
         // With an unpacked iterable the number of results is not the
         // number of syntactic arguments. Model the returned list directly,
         // keeping the per-position types for fixed calls used by gather:.
-        let output = if unpacked_gather {
+        let output = if has_spread {
             let hint = container_expectation(c, expected, "list", 1);
             let element = widen_fresh_element(
                 c,

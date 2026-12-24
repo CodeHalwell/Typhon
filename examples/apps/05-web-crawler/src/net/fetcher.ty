@@ -68,7 +68,8 @@ pub async def fetch(
                 str(url),
                 headers={"User-Agent": config.user_agent},
                 timeout=config.fetch_timeout_seconds,
-                follow_redirects=True,
+                # A redirect target has not passed the origin and robots checks.
+                follow_redirects=False,
             )
             let elapsed_ms: int = int((time.monotonic() - started) * 1000.0)
             let code: int = int(resp.status_code)

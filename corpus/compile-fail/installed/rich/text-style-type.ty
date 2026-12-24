@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `int | None`, found `str`
+# dependencies: rich
+
+from rich.text import Text
+
+# fix: Text("hello", tab_size=8)
+Text("hello", tab_size="8")

@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `bindparam`: `key`
+# dependencies: SQLAlchemy
+
+from sqlalchemy import bindparam
+
+# fix: bindparam("item")
+bindparam()

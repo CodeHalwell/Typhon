@@ -19,15 +19,22 @@ pub class DatasetStage[I, O]:
     fn: Callable[[Dataset[I]], Result[Dataset[O], PipelineError]]
 
 
-pub def standardise() -> Stage[list[float], list[float]]:
+pub def standardise(training: list[Sample[list[float]]]) -> Stage[list[float], list[float]]:
     def go(batch: Batch[list[float]]) -> Result[Batch[list[float]], PipelineError]:
         if len(batch.samples) == 0:
             return Err(PipelineError(stage="standardise", message="empty batch"))
-        let n_features: int = len(batch.samples[0].features)
+        if len(training) == 0:
+            return Err(PipelineError(stage="standardise", message="empty training set"))
+        let n_features: int = len(training[0].features)
+        for row in batch.samples:
+            if len(row.features) != n_features:
+                return Err(PipelineError(stage="standardise", message="inconsistent feature count"))
         mut sums: list[float] = [0.0] * n_features
         mut sq_sums: list[float] = [0.0] * n_features
-        let count: int = len(batch.samples)
-        for sample in batch.samples:
+        let count: int = len(training)
+        for sample in training:
+            if len(sample.features) != n_features:
+                return Err(PipelineError(stage="standardise", message="inconsistent feature count"))
             for i in range(n_features):
                 sums[i] = sums[i] + sample.features[i]
                 sq_sums[i] = sq_sums[i] + sample.features[i] * sample.features[i]
@@ -59,6 +66,8 @@ pub def train_test_split(
         if ds.size() < 2:
             return Err(PipelineError(stage="split", message="need at least 2 samples"))
         let cutoff: int = int(float(ds.size()) * train_frac)
+        if cutoff <= 0 or cutoff >= ds.size():
+            return Err(PipelineError(stage="make_split", message="need non-empty train and test sets"))
         let train: Dataset[list[float]] = Dataset(
             id=new_id,
             version=version,
@@ -76,6 +85,8 @@ pub def make_split(
         if ds.size() < 2:
             return Err(PipelineError(stage="make_split", message="need at least 2 samples"))
         let cutoff: int = int(float(ds.size()) * train_frac)
+        if cutoff <= 0 or cutoff >= ds.size():
+            return Err(PipelineError(stage="make_split", message="need non-empty train and test sets"))
         let train: Dataset[list[float]] = Dataset(
             id=ds.id, version=ds.version, samples=ds.samples[:cutoff]
         )

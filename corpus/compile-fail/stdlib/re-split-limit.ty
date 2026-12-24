@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: function `split`
+import re
+
+# fix: let columns = re.split(",", "a,b,c", maxsplit=1)
+let columns = re.split(",", "a,b,c", maxsplit="1")

@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `set`: `value`
+
+from redis import Redis
+
+let cache = Redis()
+# fix: let stored = cache.set("color", "blue", ex=30)
+let stored = cache.set("color", ex=30)

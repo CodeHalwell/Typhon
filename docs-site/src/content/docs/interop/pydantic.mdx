@@ -10,9 +10,9 @@ import { Aside, TabItem, Tabs } from '@astrojs/starlight/components';
 `model Foo:` emits a Pydantic `BaseModel(extra="forbid")`. Use it for data crossing a trust boundary — HTTP requests, JSON files, env-derived structures, message-queue payloads — where you want runtime validation in addition to compile-time types.
 
 <Aside type="caution" title="Keep validation enabled">
-  `tyc run` automatically uses compiled Python for programs that declare a `model` or import Pydantic. This applies to direct construction as well as `model_validate`. For standalone scripts, install Pydantic in the selected interpreter or pass `--python` to choose one that has it.
+  `tyc run` selects CPython for a `model` declaration or Pydantic’s `BaseModel`. Both direct construction and `model_validate` use Pydantic. Install it in the selected interpreter or use `--python` to choose an environment that has it.
 
-  Avoid `--no-fallback` for external input. It forces the in-process VM, whose model support can accept invalid data.
+  With `--no-fallback`, the compiler refuses these programs before user code runs.
 </Aside>
 
 ## A worked example
@@ -95,7 +95,7 @@ async def create_user(input: CreateUser) -> UserResponse:
 
 Pydantic's stock setting is `extra="ignore"`, which **silently drops unexpected fields**. Typhon's safety pitch forbids quiet failures: if a client sends `{"email": "a@b", "extra": "boom"}`, you want a 422 response, not a silent drop.
 
-If you genuinely need permissive mode, the configurable `[emit] model-extra` knob is roadmapped. There is no Typhon syntax for overriding the per-class `model_config` today — edit the emitted `.py` by hand, write the model as a plain Pydantic class in a `.py` file alongside your `.ty` sources (the build pipeline copies plain `.py` through untouched), or wait for the config knob to land.
+To change the project default, set `model-extra = "ignore"` or `model-extra = "allow"` in `[emit]`. For a single model, specify `model_config = ConfigDict(extra="ignore")` in the model body and import `ConfigDict` from `pydantic`.
 
 ## Frozen models
 

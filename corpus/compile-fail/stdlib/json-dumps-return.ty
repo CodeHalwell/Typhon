@@ -1,0 +1,8 @@
+# expect: ty::invalid-explicit-return
+# message: Return type does not match returned value
+import json
+
+
+def encode(message: str) -> bytes:
+    # fix: return json.dumps(message).encode("utf-8")
+    return json.dumps(message)

@@ -13,19 +13,19 @@ pub def print_banner() -> None:
 pub def print_help() -> None:
     print("usage: stream-processor [demo|collect|describe|help]")
     print("  demo      — run the stock-price moving-average demo end-to-end")
-    print("  collect   — run a buffer-sink variant and print collected rows")
+    print("  collect   — run a buffer-sink variant and print row counts")
     print("  describe  — print the topology of the demo job and exit")
     print("  help      — print this help text")
 
 
-pub async def cmd_demo() -> None:
+pub async def cmd_demo() -> int:
     mut cfg: JobConfig = default_config()
     match loaded_config():
         case Ok(c):
             cfg = c
         case Err(e):
             print("config error: " + error_message(e))
-            return
+            return 2
     let rows: list[AggregateRow] = await run_demo(cfg)
     print(f"demo finished: emitted {len(rows)} aggregate row(s)")
     mut shown: int = 0
@@ -39,6 +39,7 @@ pub async def cmd_demo() -> None:
             f"max={row.max_value:.2f}"
         )
         shown = shown + 1
+    return 0
 
 
 pub async def cmd_collect() -> None:
@@ -72,8 +73,7 @@ pub def dispatch(argv: list[str]) -> int:
         cmd_describe()
         return 0
     if cmd == "demo":
-        asyncio.run(cmd_demo())
-        return 0
+        return asyncio.run(cmd_demo())
     if cmd == "collect":
         asyncio.run(cmd_collect())
         return 0

@@ -456,6 +456,11 @@ pub fn assignable(expected: &Type, actual: &Type) -> bool {
         {
             assignable(&aa[0], &Type::Int)
         }
+        (Type::Generic(an, aa), Type::Class(name))
+            if name == "range" && read_view_head_accepts(an, name) && aa.len() == 1 =>
+        {
+            assignable(&aa[0], &Type::Int)
+        }
         // Bare (unparameterized) `Ok` or `Err` is assignable to `Result[T, E]`
         // without parameter checking. This arises when the `?` operator expands
         // into `if isinstance(x, Err): return x`, and the isinstance-narrowing
@@ -1325,38 +1330,11 @@ fn check_init_constructor_arity(
             );
             c.unknown_kwarg(name, &kw, help, span);
         }
+        ArityCheck::DuplicateArgument { name: param, span } => {
+            c.duplicate_argument(name, param, span);
+        }
         ArityCheck::Other => {
-            let has_star = pos_args.iter().any(|e| matches!(e, Expr::Starred(_)))
-                || kw_args.iter().any(|k| k.arg.is_none());
-            let named: Vec<&str> = kw_args
-                .iter()
-                .filter_map(|k| k.arg.as_ref().map(|i| i.as_str()))
-                .collect();
-            let mut missing: Vec<String> = Vec::new();
-            if !has_star {
-                for (i, p) in info.param_names.iter().enumerate() {
-                    let required = info.required_positional.get(i).copied().unwrap_or(false);
-                    let by_keyword = i >= info.posonly_count && named.contains(&p.as_str());
-                    if required && i >= pos_args.len() && !by_keyword {
-                        missing.push(p.clone());
-                    }
-                }
-                for p in &info.kwonly_required {
-                    if !named.contains(&p.as_str()) {
-                        missing.push(p.clone());
-                    }
-                }
-            }
-            if !missing.is_empty() {
-                c.missing_argument(name, missing, call_span);
-            } else {
-                c.wrong_args(
-                    name,
-                    info.min_positional,
-                    pos_args.len() + named.len(),
-                    call_span,
-                );
-            }
+            report_call_count(c, name, &info, pos_args, kw_args, call_span);
         }
     }
 }
@@ -1467,8 +1445,8 @@ fn check_generic_constructor_args(
     // Positional args bind to fields in declaration order.
     for (idx, arg) in pos_args.iter().enumerate() {
         if matches!(arg, Expr::Starred(_)) {
-            // `*iter` unpack — can't map to a specific field.
-            continue;
+            // Parameters beyond an unresolved spread have no definite slot.
+            break;
         }
         let Some(field_name) = positional_order.get(idx) else {
             continue;
@@ -1554,7 +1532,7 @@ fn check_concrete_constructor_args(
 ) {
     for (idx, arg) in pos_args.iter().enumerate() {
         if matches!(arg, Expr::Starred(_)) {
-            continue;
+            break;
         }
         let Some(field_name) = positional_order.get(idx) else {
             continue;
@@ -1671,15 +1649,11 @@ fn check_explicit_typearg_constructor(
                 ArityCheck::Ok
                 | ArityCheck::UnknownKwarg { .. }
                 | ArityCheck::PositionalOnlyByKeyword { .. } => {}
+                ArityCheck::DuplicateArgument { name: param, span } => {
+                    c.duplicate_argument(&name, param, span);
+                }
                 ArityCheck::Other => {
-                    let missing = missing_required_fields(&shape, pos_args, kw_args);
-                    if !missing.is_empty() {
-                        c.missing_argument(&name, missing, call_span);
-                    } else {
-                        let supplied =
-                            pos_args.len() + kw_args.iter().filter(|k| k.arg.is_some()).count();
-                        c.wrong_args(&name, info.min_positional, supplied, call_span);
-                    }
+                    report_call_count(c, &name, &info, pos_args, kw_args, call_span);
                 }
             }
         }
@@ -1725,7 +1699,12 @@ fn check_explicit_typearg_constructor(
     );
     // The remaining (concrete) parameters are checked as on a plain call;
     // anything unmatched is still inferred so its own diagnostics surface.
+    let known_prefix = positional_prefix(pos_args).len();
     for (i, arg) in pos_args.iter().enumerate() {
+        if i >= known_prefix {
+            let _ = infer_expr(c, arg);
+            continue;
+        }
         if typevar_field_idxs.contains(&i) {
             continue;
         }
@@ -2554,7 +2533,26 @@ pub fn type_from_annotation_with_params(
             // see `tuple[T, ?]` (length 2) versus a 3-tuple literal
             // (length 3) and reject the assignment.
             if head == "tuple" {
+                // PEP 646 permits both `*Ts` and `Unpack[Ts]`, including
+                // a single unparenthesized subscript (no Tuple AST node).
+                let is_pack = |e: &Expr| match e {
+                    Expr::Starred(_) => true,
+                    Expr::Subscript(part) => match part.value.as_ref() {
+                        Expr::Name(n) => {
+                            n.id.as_str() == "Unpack" && !classes.iter().any(|cls| cls == "Unpack")
+                        }
+                        Expr::Attribute(a) => a.attr.as_str() == "Unpack",
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if is_pack(&s.slice) {
+                    return Type::Generic("tuple_variadic".into(), vec![Type::Unknown]);
+                }
                 if let Expr::Tuple(t) = s.slice.as_ref() {
+                    if t.elts.iter().any(is_pack) {
+                        return Type::Generic("tuple_variadic".into(), vec![Type::Unknown]);
+                    }
                     if t.elts.len() == 2 && matches!(t.elts[1], Expr::EllipsisLiteral(_)) {
                         let elem =
                             type_from_annotation_with_params(&t.elts[0], classes, type_params);
@@ -3834,6 +3832,9 @@ const READ_VIEW_LATTICE: &[(&str, &[&str])] = &[
             "deque",
             "range",
             "dict",
+            "Mapping",
+            "MutableMapping",
+            "frozendict",
             "KeysView",
             "ValuesView",
             "ItemsView",
@@ -3855,6 +3856,9 @@ const READ_VIEW_LATTICE: &[(&str, &[&str])] = &[
             "deque",
             "range",
             "dict",
+            "Mapping",
+            "MutableMapping",
+            "frozendict",
             "KeysView",
             "ValuesView",
             "ItemsView",
@@ -3873,6 +3877,9 @@ const READ_VIEW_LATTICE: &[(&str, &[&str])] = &[
             "deque",
             "range",
             "dict",
+            "Mapping",
+            "MutableMapping",
+            "frozendict",
             "KeysView",
             "ItemsView",
             "Sequence",
@@ -4232,6 +4239,8 @@ struct Checker<'a> {
     /// All classes declared in the module along with their declared member
     /// names.  Used for structural conformance against an interface.
     class_shapes: HashMap<String, InterfaceShape>,
+    /// Original qualified identity of a class brought in by a from-import.
+    class_origins: HashMap<String, String>,
     /// PEP 728: the `extra_items=T` type of each `TypedDict` that declares
     /// one. A dict literal may then carry keys beyond the declared fields,
     /// each with a `T` value.
@@ -4359,6 +4368,9 @@ struct Checker<'a> {
     /// factory — conservatively dropping to not-partial rather than
     /// inventing a missing field. Reset at each `check_function` entry.
     reassigned_names: std::collections::HashSet<String>,
+    /// An inferred comparison result can be a third-party object even
+    /// though comparison expressions currently have static type `bool`.
+    opaque_comparison_bindings: HashSet<(usize, usize)>,
     /// Cross-function field-init audit: functions whose body is the
     /// literal pattern `return X.__new__(X)` / `return object.__new__(X)`
     /// (with no intervening field assignment) are recorded here. When
@@ -4393,7 +4405,7 @@ struct Checker<'a> {
     /// metadata; queried by [`check_stmt`] when entering an `if` body to
     /// decide whether to bump `unsafe_depth`.
     unsafe_line_starts: Vec<u32>,
-    /// Yield types of functions decorated with `@contextmanager` or
+    /// Async flavor and yield type of functions decorated with `@contextmanager` or
     /// `@asynccontextmanager`. When `with cm() as r:` (or `async with`)
     /// is bound, the as-target's type is the wrapped function's first
     /// `yield expr` type — not the function's declared return type,
@@ -4401,7 +4413,7 @@ struct Checker<'a> {
     /// rarely annotated as such. R3-3. Populated during the function-
     /// signature pre-scan from `@contextmanager` / `@asynccontextmanager`
     /// (bare-name and `contextlib.<name>` forms).
-    contextmanager_yields: HashMap<String, Type>,
+    contextmanager_yields: HashMap<String, (bool, Type)>,
 }
 
 /// Per-function arity metadata kept alongside `Type::Function` so the
@@ -4569,10 +4581,20 @@ pub struct MethodSig {
 /// type.
 #[derive(Debug, Clone, Default)]
 pub struct InterfaceShape {
+    /// The original declaring module when a `pub *` facade copies a class.
+    pub reexported_from: Option<String>,
+    /// Constructor convention recorded when a declaration crosses a module boundary.
+    pub constructor_style: ConstructorStyle,
     /// Method name → arity + return type.
     pub methods: HashMap<String, MethodSig>,
     /// Field name → annotation type.
     pub fields: HashMap<String, Type>,
+    /// Exported attributes that can be read but do not participate in the
+    /// constructor (class variables and assignments to `self` in methods).
+    pub readable_attrs: HashSet<String>,
+    /// For a mapping whose get(key, default) returns either a stored value
+    /// or the supplied default. Never infer this from a method name alone.
+    pub mapping_value: Option<Type>,
     /// Field names in declaration order. The emitted `@dataclass` /
     /// `BaseModel` constructor binds positional arguments to fields in
     /// this order, so positional-arity matching and keyword-arg
@@ -4614,6 +4636,14 @@ pub struct InterfaceShape {
     /// or a Protocol), so calling an instance is CPython's `TypeError: 'X'
     /// object is not callable`. Typhon-source classes leave it `false`.
     pub instances_not_callable: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ConstructorStyle {
+    #[default]
+    Fields,
+    Plain,
+    Raw,
 }
 
 /// Tracking state for a binding constructed via `X.__new__(X)` or
@@ -4691,6 +4721,7 @@ impl<'a> Checker<'a> {
             active_type_params: Vec::new(),
             interfaces: HashMap::new(),
             class_shapes: HashMap::new(),
+            class_origins: HashMap::new(),
             typed_dict_extra_items: HashMap::new(),
             class_type_params: HashMap::new(),
             hkt_param_names: std::collections::HashSet::new(),
@@ -4718,6 +4749,7 @@ impl<'a> Checker<'a> {
             current_class: None,
             uninit_instances: HashMap::new(),
             reassigned_names: std::collections::HashSet::new(),
+            opaque_comparison_bindings: HashSet::new(),
             partial_returning_fns: HashMap::new(),
             module_registry: std::sync::Arc::new(HashMap::new()),
             has_foreign_classes: false,
@@ -4741,6 +4773,10 @@ impl<'a> Checker<'a> {
     /// and `tyc::manual_init` must be suppressed for it.
     fn is_plain_class(&self, name: &str) -> bool {
         self.resolved.plain_classes.contains(name)
+            || self
+                .class_shapes
+                .get(name)
+                .is_some_and(|shape| shape.constructor_style == ConstructorStyle::Plain)
     }
 
     /// True iff `name` was declared with `class! NAME(...):` (raw class).
@@ -4749,6 +4785,10 @@ impl<'a> Checker<'a> {
     /// verbatim — so `tyc::manual_init` must not fire on it.
     fn is_raw_class(&self, name: &str) -> bool {
         self.resolved.raw_classes.contains(name)
+            || self
+                .class_shapes
+                .get(name)
+                .is_some_and(|shape| shape.constructor_style == ConstructorStyle::Raw)
     }
 
     /// True iff `name` (or any of its known base classes) defines a
@@ -5230,6 +5270,38 @@ impl<'a> Checker<'a> {
                 return true;
             }
         }
+        if matches!(expected, Type::Class(name) if name == "typing.SupportsIndex") {
+            if self.is_assignable(&Type::Int, actual) {
+                return true;
+            }
+            if let Type::Class(name) | Type::Generic(name, _) = actual {
+                // Extension classes can expose the index protocol even
+                // when inspect.signature cannot describe the constructor.
+                let qualified = self.canonical_class_name(name);
+                if let Some((module, member)) = qualified.rsplit_once('.') {
+                    if self
+                        .module_registry
+                        .get(module)
+                        .is_some_and(|shapes| shapes.index_types.contains(member))
+                    {
+                        return true;
+                    }
+                }
+                if let Some(method) = self.find_method(name, "__index__") {
+                    return method.arity_info.min_positional == 0
+                        && method.arity_info.kwonly_required.is_empty()
+                        && self.is_assignable(&Type::Int, &method.return_type);
+                }
+                // Third-party types with partial shapes can have dunder
+                // methods that their available annotations omit.
+                if self
+                    .resolve_class_shape(name)
+                    .is_some_and(|shape| shape.partial)
+                {
+                    return true;
+                }
+            }
+        }
         // Variant → sealed union coercion. Two flavours:
         //   - non-parametric: `Shape = Circle | Rectangle` — both
         //     expected and actual are `Type::Class(...)`.
@@ -5688,25 +5760,14 @@ impl<'a> Checker<'a> {
     /// (`infer_attribute` → `Class("foo.Cls")`) representations.
     fn canonicalize_module_aliases(&self, ty: &Type) -> Type {
         match ty {
-            Type::Class(name) => {
-                if let Some((prefix, suffix)) = name.split_once('.') {
-                    if let Some(binding) = self.env.lookup(prefix) {
-                        if let Type::Module(canonical) = &binding.declared {
-                            if canonical != prefix {
-                                return Type::Class(format!("{canonical}.{suffix}"));
-                            }
-                        }
-                    }
-                }
-                ty.clone()
-            }
+            Type::Class(name) => Type::Class(self.canonical_class_name(name)),
             Type::Union(vs) => Type::Union(
                 vs.iter()
                     .map(|v| self.canonicalize_module_aliases(v))
                     .collect(),
             ),
             Type::Generic(head, args) => Type::Generic(
-                head.clone(),
+                self.canonical_class_name(head),
                 args.iter()
                     .map(|a| self.canonicalize_module_aliases(a))
                     .collect(),
@@ -5730,6 +5791,35 @@ impl<'a> Checker<'a> {
             },
             other => other.clone(),
         }
+    }
+
+    fn canonical_class_name(&self, name: &str) -> String {
+        let Some((prefix, suffix)) = name.split_once('.') else {
+            return self
+                .class_origins
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_owned());
+        };
+        // A class identity supplied by another module is already qualified.
+        // A consumer's same-spelled alias only applies to its own source.
+        if let Some((module, class)) = name.rsplit_once('.') {
+            if let Some(shapes) = self.module_registry.get(module) {
+                if shapes.class_shapes.contains_key(class) {
+                    return shapes.qualified_class_name(module, class);
+                }
+            }
+        }
+        let qualified = match self.env.lookup(prefix).map(|b| &b.declared) {
+            Some(Type::Module(canonical)) => format!("{canonical}.{suffix}"),
+            _ => name.to_owned(),
+        };
+        if let Some((module, class)) = qualified.rsplit_once('.') {
+            if let Some(shapes) = self.module_registry.get(module) {
+                return shapes.qualified_class_name(module, class);
+            }
+        }
+        qualified
     }
 
     /// H5 guard for the qualified ↔ bare tail-unification in
@@ -5843,14 +5933,10 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // Canonicalise an import alias prefix (`import producer as p`).
-        let module = match self.env.lookup(prefix) {
-            Some(binding) => match &binding.declared {
-                Type::Module(canonical) => canonical.as_str(),
-                _ => prefix,
-            },
-            None => prefix,
-        };
+        let canonical = self.canonical_class_name(qualified);
+        let module = canonical
+            .rsplit_once('.')
+            .map_or(prefix, |(module, _)| module);
         let foreign_shape = self
             .module_registry
             .get(module)
@@ -6212,20 +6298,50 @@ impl<'a> Checker<'a> {
     }
 
     fn class_inherits_from(&self, child: &str, parent: &str) -> bool {
-        let mut stack: Vec<&str> = vec![child];
-        let mut visited: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let parent = self.canonical_class_name(parent);
+        let mut stack = vec![self.canonical_class_name(child)];
+        let mut visited = HashSet::new();
         while let Some(name) = stack.pop() {
             if name == parent {
                 return true;
             }
-            if !visited.insert(name) {
+            if !visited.insert(name.clone()) {
                 continue;
             }
-            if let Some(parents) = self.class_parents.get(name) {
-                stack.extend(parents.iter().map(String::as_str));
+            // An imported subclass's bases were written in its own module.
+            // Resolve them there before consulting names in the consumer.
+            if let Some((module, class)) = name.rsplit_once('.') {
+                if let Some(shapes) = self.module_registry.get(module) {
+                    if let Some(shape) = shapes.class_shapes.get(class) {
+                        for base in &shape.bases {
+                            if shapes.class_shapes.contains_key(base) {
+                                stack.push(shapes.qualified_class_name(module, base));
+                            } else {
+                                stack.push(self.canonical_class_name(base));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(parents) = self.class_parents.get(&name) {
+                stack.extend(parents.iter().map(|base| self.canonical_class_name(base)));
             }
         }
         false
+    }
+
+    /// A factory can return a class that was never imported by name.
+    /// Seed only the accessed receiver and its bases, as for a constructor.
+    fn seed_qualified_shape(&mut self, name: &str) {
+        if !name.contains('.') || self.class_shapes.contains_key(name) {
+            return;
+        }
+        let registry = std::sync::Arc::clone(&self.module_registry);
+        let canonical = self.canonical_class_name(name);
+        if let Some(shape) = qualified_shape(&canonical, &registry) {
+            seed_external_class_with_bases(self, name, shape, &registry);
+        }
     }
 
     /// Resolve a class/interface shape by name, falling back to the
@@ -6461,6 +6577,9 @@ impl<'a> Checker<'a> {
                 if let Some(ty) = shape.fields.get(field_name) {
                     return Some(ty);
                 }
+                if shape.readable_attrs.contains(field_name) {
+                    return Some(&UNKNOWN);
+                }
                 stack.extend(shape.bases.iter().map(String::as_str));
             }
             // Attributes assigned via `self.NAME = ...` in a method body
@@ -6543,6 +6662,77 @@ impl<'a> Checker<'a> {
             }
             if let Some(parents) = self.class_parents.get(name) {
                 stack.extend(parents.iter().map(String::as_str));
+            }
+        }
+        true
+    }
+
+    /// After method and field lookup failed, can a read be rejected? A class
+    /// returned by a factory may only exist in the registry: seeing its
+    /// constructor first must not change how we check its instances.
+    fn class_member_missing(&self, name: &str, attr: &str) -> bool {
+        if !name.contains('.') && self.class_shapes.contains_key(name) {
+            return self.class_hierarchy_fully_known(name) && !self.class_defines_getattr(name);
+        }
+        if self.foreign_class(name).is_some_and(|shape| shape.partial) {
+            return false;
+        }
+        // Do not apply the general bare-name lookup's first-match heuristic
+        // to a negative claim. A second producer may describe a different
+        // class of the same name.
+        let canonical = self.canonicalize_module_aliases(&Type::Class(name.to_owned()));
+        let Type::Class(name) = &canonical else {
+            return false;
+        };
+        let (module, class) = if let Some(qualified) = name.rsplit_once('.') {
+            qualified
+        } else {
+            // An opaque import may share its spelling with an unrelated
+            // class elsewhere in the project.
+            if self
+                .env
+                .lookup(name)
+                .is_some_and(|binding| matches!(binding.declared, Type::Unknown | Type::Any))
+            {
+                return false;
+            }
+            let mut owners = self
+                .module_registry
+                .iter()
+                .filter(|(_, m)| m.class_shapes.contains_key(name));
+            let Some((owner, _)) = owners.next() else {
+                return false;
+            };
+            if owners.next().is_some() {
+                return false;
+            }
+            (owner.as_str(), name.as_str())
+        };
+        // Bare bases belong to the producer, not the consumer. If an
+        // imported base isn't available in its namespace, stay lenient.
+        let mut stack = vec![(module, class)];
+        let mut seen = HashSet::new();
+        while let Some((owner, current)) = stack.pop() {
+            if !seen.insert((owner, current)) {
+                continue;
+            }
+            let Some(module) = self.module_registry.get(owner) else {
+                return false;
+            };
+            let Some(shape) = module.class_shapes.get(current) else {
+                return false;
+            };
+            if shape.partial
+                || shape.methods.contains_key("__getattr__")
+                || shape.methods.contains_key("__getattribute__")
+                || shape.methods.contains_key(attr)
+                || shape.fields.contains_key(attr)
+                || shape.readable_attrs.contains(attr)
+            {
+                return false;
+            }
+            for base in &shape.bases {
+                stack.push(base.rsplit_once('.').unwrap_or((owner, base)));
             }
         }
         true
@@ -6697,10 +6887,9 @@ impl<'a> Checker<'a> {
                     // User-defined generic class: resolve method/field,
                     // but stay lenient when the hierarchy isn't fully
                     // known or the class defines `__getattr__`.
-                    if !self.class_hierarchy_fully_known(head) || self.class_defines_getattr(head) {
-                        return true;
-                    }
-                    self.find_method(head, attr).is_some() || self.find_field(head, attr).is_some()
+                    self.find_method(head, attr).is_some()
+                        || self.find_field(head, attr).is_some()
+                        || !self.class_member_missing(head, attr)
                 }
             }
             Type::Class(name) => {
@@ -6709,8 +6898,11 @@ impl<'a> Checker<'a> {
                 }
                 let declared =
                     self.find_method(name, attr).is_some() || self.find_field(name, attr).is_some();
-                if self.class_hierarchy_fully_known(name) {
-                    return declared;
+                if declared {
+                    return true;
+                }
+                if self.class_member_missing(name, attr) {
+                    return false;
                 }
                 // A base the checker cannot see may supply `attr` — unless
                 // every such base is a builtin exception, whose attributes
@@ -6721,10 +6913,9 @@ impl<'a> Checker<'a> {
                 // it permissive.
                 match self.builtin_exception_bases(name) {
                     Some(bases) => {
-                        declared
-                            || bases
-                                .iter()
-                                .any(|b| tyc_syntax::builtin_exceptions::has_attr(b, attr))
+                        bases
+                            .iter()
+                            .any(|b| tyc_syntax::builtin_exceptions::has_attr(b, attr))
                             || self.module_may_store_attr(attr)
                     }
                     None => true,
@@ -7113,11 +7304,22 @@ impl<'a> Checker<'a> {
     }
 
     fn wrong_args(&mut self, name: &str, expected: usize, actual: usize, span: (usize, usize)) {
+        self.wrong_args_with_hint(name, expected, actual, span, &[]);
+    }
+
+    fn wrong_args_with_hint(
+        &mut self,
+        name: &str,
+        expected: usize,
+        actual: usize,
+        span: (usize, usize),
+        keyword_only: &[String],
+    ) {
         if self.unsafe_depth > 0 {
             return;
         }
         let length = span.1.saturating_sub(span.0).max(1);
-        self.diagnostics.push_error(TycError::wrong_arg_count(
+        let mut diagnostic = TycError::wrong_arg_count(
             name,
             expected,
             actual,
@@ -7125,7 +7327,24 @@ impl<'a> Checker<'a> {
             self.source,
             span.0,
             length,
-        ));
+        );
+        if !keyword_only.is_empty() {
+            diagnostic = diagnostic.with_keyword_only_help(keyword_only);
+        }
+        self.diagnostics.push_error(diagnostic);
+    }
+
+    fn duplicate_argument(&mut self, name: &str, param: String, span: (usize, usize)) {
+        if self.unsafe_depth == 0 {
+            self.diagnostics.push_error(TycError::duplicate_argument(
+                name,
+                param,
+                &self.path,
+                self.source,
+                span.0,
+                span.1.saturating_sub(span.0).max(1),
+            ));
+        }
     }
 
     /// Emit `tyc::missing_argument` when we can identify *which*
@@ -7588,6 +7807,92 @@ pub struct ModuleShapes {
     /// shapes are never constructor targets (they are not `class_shapes`
     /// entries), and they are permissive in assignability.
     pub foreign_classes: HashMap<String, InterfaceShape>,
+    /// Exported Python classes exposing the integer index protocol. Kept
+    /// independently of constructor shapes for opaque C extension types.
+    pub index_types: HashSet<String>,
+}
+
+impl ModuleShapes {
+    pub fn qualified_class_name(&self, module: &str, name: &str) -> String {
+        let owner = self
+            .class_shapes
+            .get(name)
+            .and_then(|shape| shape.reexported_from.as_deref())
+            .unwrap_or(module);
+        format!("{owner}.{name}")
+    }
+
+    /// Keep both sides of an imported signature in the declaring module.
+    /// A consumer can have an unrelated class with the same bare name.
+    pub fn imported_function(&self, module: &str, name: &str) -> Option<ArityInfo> {
+        let mut sig = self.function_arities.get(name)?.clone();
+        self.qualify_arity(module, &mut sig);
+        Some(sig)
+    }
+
+    /// Resolve a class's field and method annotations where it was written.
+    /// A facade can re-export the class without exporting its field types.
+    pub fn imported_class(
+        &self,
+        module: &str,
+        name: &str,
+        registry: &HashMap<String, ModuleShapes>,
+    ) -> Option<InterfaceShape> {
+        let mut shape = self.class_shapes.get(name)?.clone();
+        let owner = shape.reexported_from.as_deref().unwrap_or(module);
+        let source = registry.get(owner).unwrap_or(self);
+        for base in &mut shape.bases {
+            if source.class_shapes.contains_key(base) {
+                *base = source.qualified_class_name(owner, base);
+            }
+        }
+        for ty in shape.fields.values_mut().chain(&mut shape.mapping_value) {
+            source.qualify_signature_type(owner, ty);
+        }
+        for method in shape.methods.values_mut() {
+            source.qualify_arity(owner, &mut method.arity_info);
+            for ty in &mut method.param_types {
+                source.qualify_signature_type(owner, ty);
+            }
+            source.qualify_signature_type(owner, &mut method.return_type);
+        }
+        Some(shape)
+    }
+
+    fn qualify_arity(&self, module: &str, sig: &mut ArityInfo) {
+        for ty in sig
+            .param_types
+            .iter_mut()
+            .chain(&mut sig.kwonly_types)
+            .chain(&mut sig.vararg_type)
+            .chain(&mut sig.kwarg_type)
+            .chain(std::iter::once(&mut sig.return_type))
+        {
+            self.qualify_signature_type(module, ty);
+        }
+    }
+
+    fn qualify_signature_type(&self, module: &str, ty: &mut Type) {
+        match ty {
+            Type::Class(class) if self.class_shapes.contains_key(class) => {
+                *class = self.qualified_class_name(module, class);
+            }
+            // Generic variance and substitutions are keyed by the declared
+            // head. Preserve that key while qualifying the arguments.
+            Type::Generic(_, args) | Type::Union(args) => {
+                for arg in args {
+                    self.qualify_signature_type(module, arg);
+                }
+            }
+            Type::Function { params, ret, .. } => {
+                for param in params {
+                    self.qualify_signature_type(module, param);
+                }
+                self.qualify_signature_type(module, ret);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Imports resolved to their source modules' [`ModuleShapes`], keyed
@@ -7612,6 +7917,7 @@ pub struct ModuleShapes {
 #[derive(Debug, Clone, Default)]
 pub struct ExternalShapes {
     pub class_shapes: HashMap<String, InterfaceShape>,
+    pub class_origins: HashMap<String, String>,
     pub class_type_params: HashMap<String, Vec<String>>,
     pub function_arities: HashMap<String, ArityInfo>,
     /// Sealed-union aliases re-keyed under the local import name of the
@@ -7747,7 +8053,16 @@ pub fn extract_module_shapes_with(
     for stmt in &module.body {
         if let Stmt::ClassDef(cd) = stmt {
             let name = cd.name.as_str().to_owned();
-            let shape = collect_class_shape(cd, &classes);
+            let mut shape = collect_class_shape(cd, &classes);
+            if !name.starts_with("__typhon_impl_") {
+                shape.readable_attrs = collect_class_attribute_names(cd);
+                shape.readable_attrs.extend(collect_self_assigned_attrs(cd));
+                // A subscript or computed base omitted by the constructor
+                // collector may still provide inherited members.
+                if shape.bases.len() != cd.bases().len() {
+                    shape.bases.push("__typhon_unknown_base__".to_owned());
+                }
+            }
             class_shapes.insert(name.clone(), shape);
             let tps = type_param_names_from(cd.type_params.as_deref());
             if !tps.is_empty() {
@@ -7815,6 +8130,9 @@ pub fn extract_module_shapes_with(
                 } else {
                     let impl_shape = collect_class_shape(cd, &classes);
                     let target_shape = class_shapes.get_mut(target).expect("checked above");
+                    target_shape
+                        .readable_attrs
+                        .extend(collect_self_assigned_attrs(cd));
                     for (m, sig) in impl_shape.methods {
                         target_shape.methods.entry(m).or_insert(sig);
                     }
@@ -8002,12 +8320,13 @@ pub fn extract_module_shapes_with(
         // Frozen-ness is preprocessor line-based, not visible in the
         // parsed AST this fn walks. The callers that have the preprocess
         // metadata (`extract_shapes_for_path` / `module_shapes_query`)
-        // fill this in via `frozen_class_names`.
+        // fill this in via `class_names_on_modifier_lines`.
         frozen_classes: std::collections::HashSet::new(),
         gatherable_async_fns,
         class_param_variance,
         hkt_param_names,
         foreign_classes: HashMap::new(),
+        index_types: HashSet::new(),
     }
 }
 
@@ -8053,6 +8372,13 @@ pub fn check_module_with(
     )
 }
 
+fn qualified_shape(name: &str, registry: &HashMap<String, ModuleShapes>) -> Option<InterfaceShape> {
+    let (module, class) = name.rsplit_once('.')?;
+    registry
+        .get(module)?
+        .imported_class(module, class, registry)
+}
+
 /// Variant of [`check_module_with`] that consults a pre-resolved
 /// [`ExternalShapes`] snapshot so constructor + method arity checks
 /// fire across module boundaries. The caller (CLI build / check, LSP
@@ -8074,10 +8400,10 @@ pub fn check_module_with(
 fn seed_external_class_with_bases(
     c: &mut Checker,
     name: &str,
-    shape: &InterfaceShape,
+    shape: InterfaceShape,
     by_module: &HashMap<String, ModuleShapes>,
 ) {
-    let mut stack: Vec<(String, InterfaceShape)> = vec![(name.to_owned(), shape.clone())];
+    let mut stack = vec![(name.to_owned(), shape)];
     while let Some((cur_name, cur_shape)) = stack.pop() {
         if c.class_shapes.contains_key(&cur_name) {
             continue;
@@ -8093,9 +8419,13 @@ fn seed_external_class_with_bases(
             if c.class_shapes.contains_key(base) {
                 continue;
             }
-            for module_shapes in by_module.values() {
-                if let Some(base_shape) = module_shapes.class_shapes.get(base) {
-                    stack.push((base.to_string(), base_shape.clone()));
+            if let Some(base_shape) = qualified_shape(base, by_module) {
+                stack.push((base.clone(), base_shape));
+                continue;
+            }
+            for (module, module_shapes) in by_module {
+                if let Some(base_shape) = module_shapes.imported_class(module, base, by_module) {
+                    stack.push((base.clone(), base_shape));
                     break;
                 }
             }
@@ -8143,6 +8473,94 @@ impl CheckedModule {
     }
 }
 
+/// Resolve aliases at their source when a local import shadows a real
+/// module name. Otherwise a written `a.Row` and a factory result from the
+/// actual module `a` become indistinguishable once both are plain types.
+/// Only the checker sees the adjusted annotations. Keep the original AST
+/// (and all source ranges) for emission and diagnostics.
+fn disambiguate_annotation_aliases(module: &ModModule, ext: &ExternalShapes) -> Option<ModModule> {
+    use ruff_python_ast::visitor::transformer::{walk_expr, walk_stmt, Transformer};
+
+    let aliases: HashMap<_, _> = ext
+        .bare_imports
+        .iter()
+        .filter(|(alias, target)| alias != target && ext.by_module.contains_key(alias.as_str()))
+        .map(|(alias, target)| (alias.as_str(), target.as_str()))
+        .collect();
+    if aliases.is_empty() {
+        return None;
+    }
+    struct AnnotationNames<'a>(&'a HashMap<&'a str, &'a str>);
+    impl Transformer for AnnotationNames<'_> {
+        fn visit_expr(&self, expr: &mut Expr) {
+            // Literal values and all-string unions carry data, not types.
+            if matches!(expr, Expr::Subscript(s) if base_last_segment(&s.value) == Some("Literal"))
+                || (matches!(expr, Expr::BinOp(_)) && is_string_literal_union(expr))
+            {
+                return;
+            }
+            if let Expr::StringLiteral(s) = expr {
+                // Rewrite only module identifiers in a parsed forward reference.
+                // A nested Literal["a.Row"] contains no attribute expression.
+                let mut text = s.value.to_str().trim().to_owned();
+                let inner = text.strip_suffix('?').unwrap_or(&text).trim_end();
+                let Ok(parsed) = tyc_syntax::parse_expression(inner) else {
+                    return;
+                };
+                let mut edits = Vec::new();
+                ruff_python_ast::helpers::any_over_expr(&parsed.syntax().body, |node| {
+                    if let Expr::Attribute(attr) = node {
+                        if let Expr::Name(base) = attr.value.as_ref() {
+                            if let Some(module) = self.0.get(base.id.as_str()) {
+                                edits.push((base.range, *module));
+                            }
+                        }
+                    }
+                    false
+                });
+                if !edits.is_empty() {
+                    edits.sort_unstable_by_key(|(range, _)| range.start());
+                    for (range, module) in edits.into_iter().rev() {
+                        text.replace_range(
+                            range.start().to_usize()..range.end().to_usize(),
+                            module,
+                        );
+                    }
+                    let mut literal = s.value.as_slice()[0].clone();
+                    literal.value = text.into_boxed_str();
+                    s.value = ruff_python_ast::StringLiteralValue::single(literal);
+                }
+                return;
+            }
+            if let Expr::Attribute(attr) = expr {
+                if let Expr::Name(base) = attr.value.as_mut() {
+                    if let Some(module) = self.0.get(base.id.as_str()) {
+                        base.id = ruff_python_ast::name::Name::new(module);
+                        return;
+                    }
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    struct Annotations<'a>(AnnotationNames<'a>);
+    impl Transformer for Annotations<'_> {
+        fn visit_annotation(&self, expr: &mut Expr) {
+            self.0.visit_expr(expr);
+        }
+        fn visit_stmt(&self, stmt: &mut Stmt) {
+            if let Stmt::TypeAlias(alias) = stmt {
+                self.visit_annotation(&mut alias.value);
+            } else {
+                walk_stmt(self, stmt);
+            }
+        }
+    }
+    let mut checked = module.clone();
+    Annotations(AnnotationNames(&aliases)).visit_body(&mut checked.body);
+    Some(checked)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn check_module_with_imports_and_types(
     path: impl Into<String>,
@@ -8154,6 +8572,8 @@ pub fn check_module_with_imports_and_types(
     impl_distributed_lines: &[usize],
     external: Option<&ExternalShapes>,
 ) -> CheckedModule {
+    let annotations = external.and_then(|ext| disambiguate_annotation_aliases(module, ext));
+    let module = annotations.as_ref().unwrap_or(module);
     let mut c = Checker::new(path.into(), source, resolved);
     c.module = Some(module);
     c.unsafe_line_starts = unsafe_byte_starts(source, unsafe_lines);
@@ -8206,8 +8626,9 @@ pub fn check_module_with_imports_and_types(
         //    overwritten in the in-module pass (see the
         //    `parents.is_empty()` branch around line 4612).
         let by_module = ext.by_module.as_ref();
+        c.class_origins.clone_from(&ext.class_origins);
         for (name, shape) in &ext.class_shapes {
-            seed_external_class_with_bases(&mut c, name, shape, by_module);
+            seed_external_class_with_bases(&mut c, name, shape.clone(), by_module);
         }
         for (name, tps) in &ext.class_type_params {
             c.class_type_params
@@ -8612,21 +9033,50 @@ fn class_ancestry_fully_local(c: &Checker, name: &str) -> bool {
     true
 }
 
-/// If the `with`/`async with` subject type is a fully-local class that does
-/// NOT implement the required context-manager protocol, return `(class, the
-/// missing dunder)`. Returns `None` (permissive) for Unknown/Generic/external
-/// types and `@contextmanager` factories (whose call type is never a bare
-/// local class), so stdlib and third-party context managers are unaffected.
-fn with_protocol_missing(
+/// Equality and ordering can return arbitrary objects on overloaded
+/// receivers. Identity and membership comparisons always return bool.
+fn opaque_comparison(c: &Checker, expr: &Expr) -> bool {
+    use ruff_python_ast::CmpOp;
+    match expr {
+        Expr::Name(n) => c
+            .env
+            .lookup(n.id.as_str())
+            .is_some_and(|b| c.opaque_comparison_bindings.contains(&b.span)),
+        Expr::Compare(cmp) => {
+            cmp.ops
+                .iter()
+                .any(|op| !matches!(op, CmpOp::Is | CmpOp::IsNot | CmpOp::In | CmpOp::NotIn))
+                && std::iter::once(cmp.left.as_ref())
+                    .chain(&cmp.comparators)
+                    .any(|e| {
+                        let span = (e.range().start().to_usize(), e.range().end().to_usize());
+                        !matches!(
+                            c.expression_types.get(&span),
+                            Some(
+                                Type::Bool
+                                    | Type::Int
+                                    | Type::Float
+                                    | Type::Str
+                                    | Type::Bytes
+                                    | Type::None
+                            )
+                        )
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// Only reject a context protocol when the mismatch is provable. In
+/// particular, an external type or one viable union member keeps the
+/// expression dynamic.
+fn with_protocol_error(
     c: &Checker,
+    expr: &Expr,
     ctx_ty: &Type,
     is_async: bool,
-) -> Option<(String, &'static str)> {
-    let name = match ctx_ty {
-        Type::Class(n) => n.as_str(),
-        _ => return None,
-    };
-    if !class_ancestry_fully_local(c, name) {
+) -> Option<TycError> {
+    if c.unsafe_depth > 0 || opaque_comparison(c, expr) {
         return None;
     }
     let (enter, exit) = if is_async {
@@ -8634,13 +9084,108 @@ fn with_protocol_missing(
     } else {
         ("__enter__", "__exit__")
     };
-    if c.find_method(name, enter).is_none() {
-        return Some((name.to_owned(), enter));
+    let diagnostic = |ty: String, method: &str, detail: Option<String>| {
+        let mut error = TycError::not_a_context_manager(
+            ty,
+            method,
+            is_async,
+            &c.path,
+            c.source,
+            expr.range().start().to_usize(),
+            expr.range().len().to_usize(),
+        );
+        if let (TycError::NotAContextManager { reason, .. }, Some(detail)) = (&mut error, detail) {
+            *reason = detail;
+        }
+        error
+    };
+    if let Some((async_factory, _)) = with_factory_yield(c, expr) {
+        let name = if *async_factory {
+            "@asynccontextmanager"
+        } else {
+            "@contextmanager"
+        };
+        return (*async_factory != is_async).then(|| diagnostic(name.into(), enter, None));
     }
-    if c.find_method(name, exit).is_none() {
-        return Some((name.to_owned(), exit));
-    }
-    None
+    let invalid = |ty: &Type| match ty {
+        Type::Int
+        | Type::Float
+        | Type::Str
+        | Type::LitStr(_)
+        | Type::Bool
+        | Type::Bytes
+        | Type::None => Some((enter, None)),
+        Type::Generic(head, _)
+            if matches!(
+                head.as_str(),
+                "list" | "dict" | "set" | "frozenset" | "frozendict" | "tuple" | "tuple_variadic"
+            ) && !c.local_classes.contains(head) =>
+        {
+            Some((enter, None))
+        }
+        Type::Class(name)
+            if matches!(name.as_str(), "range" | "slice" | "bytearray" | "complex")
+                && !c.module_bindings.contains_key(name) =>
+        {
+            Some((enter, None))
+        }
+        Type::Class(name) if name == "asyncio.TaskGroup" && !is_async => Some((enter, None)),
+        Type::Class(name) | Type::Generic(name, _) if class_ancestry_fully_local(c, name) => {
+            for (method, count) in [(enter, 0), (exit, 3)] {
+                let Some(sig) = c.find_method(name, method) else {
+                    return Some((method, None));
+                };
+                let info = &sig.arity_info;
+                if (info.min_positional > count
+                    || info.max_positional.is_some_and(|max| max < count)
+                    || !info.kwonly_required.is_empty())
+                    && !callables::decorated(c, method)
+                {
+                    return Some((method, Some(format!(
+                        "`{method}` must accept {count} positional arguments after binding the receiver"
+                    ))));
+                }
+                if is_async
+                    && !sig.is_async
+                    && definitely_not_awaitable(c, &c.unwrap_alias(&sig.return_type))
+                    && !callables::decorated(c, method)
+                {
+                    return Some((
+                        method,
+                        Some(format!(
+                            "`{method}` returns `{}`, which is not awaitable",
+                            sig.return_type.display()
+                        )),
+                    ));
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    let ty = c.unwrap_alias(ctx_ty);
+    let (method, reason) = match &ty {
+        Type::Union(members) => {
+            let mut errors = members.iter().map(|m| invalid(&c.unwrap_alias(m)));
+            let first = errors.next()??;
+            let mut same = true;
+            for error in errors {
+                same &= error? == first;
+            }
+            if same {
+                first
+            } else {
+                (
+                    enter,
+                    Some(format!(
+                    "no member of the union provides both compatible `{enter}` and `{exit}` methods"
+                )),
+                )
+            }
+        }
+        _ => invalid(&ty)?,
+    };
+    Some(diagnostic(ty.display(), method, reason))
 }
 
 /// True only when `name` is a known local class whose entire ancestry is
@@ -8677,28 +9222,23 @@ fn class_is_certainly_not_exception(c: &Checker, name: &str) -> bool {
     true
 }
 
-/// Public sibling of [`populate_frozen_classes`] used by cross-module
-/// shape extraction: given a module's source, parsed body, and the
-/// preprocessor's 0-based `frozen_class_lines`, return the set of
-/// top-level class names declared `frozen`. Only the real class names
-/// are returned (no `__typhon_impl_` pseudo-class entries — consumers
-/// never see those). Used by `tyc-db` to fill `ModuleShapes.frozen_classes`
-/// so a field write on an *imported* frozen class trips `frozen_assign`.
-pub fn frozen_class_names(
+/// Match top-level class declarations to 0-based modifier lines produced
+/// by the preprocessor, which removes the modifiers before parsing.
+pub fn class_names_on_modifier_lines(
     source: &str,
     body: &[Stmt],
-    frozen_lines: &[usize],
+    modifier_lines: &[usize],
 ) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
-    if frozen_lines.is_empty() {
+    if modifier_lines.is_empty() {
         return names;
     }
-    let frozen_starts = unsafe_byte_starts(source, frozen_lines);
+    let modifier_starts = unsafe_byte_starts(source, modifier_lines);
     for stmt in body {
         if let Stmt::ClassDef(cd) = stmt {
             let class_start = u32::from(cd.range.start());
             let name_start = u32::from(cd.name.range.start());
-            if frozen_starts
+            if modifier_starts
                 .iter()
                 .any(|&m| m >= class_start && m <= name_start)
             {
@@ -10492,7 +11032,7 @@ fn check_resource_discipline_stmt(c: &mut Checker, stmt: &Stmt, rest: &[Stmt]) {
             // opens the resource and yields it. Firing
             // `tyc::resource_not_managed` on the `open(...)` inside is
             // a false positive. Skip the body of these wrappers.
-            if has_contextmanager_decorator(&f.decorator_list) {
+            if contextmanager_flavor(&f.decorator_list).is_some() {
                 return;
             }
             check_resource_discipline(c, &f.body);
@@ -11048,6 +11588,7 @@ fn collect_classes_and_functions(c: &mut Checker, body: &[Stmt]) {
                     },
                 );
             }
+            c.class_origins.remove(&name);
             c.class_shapes.insert(name.clone(), shape);
             // Enum classes (`enum Name:` desugars to `class Name(enum.Enum):`)
             // get their member list recorded — the closed member set powers
@@ -11080,7 +11621,7 @@ fn collect_classes_and_functions(c: &mut Checker, body: &[Stmt]) {
             // (they aren't `__init__` parameters) but remain real class
             // attributes — register them here so `Cls.NAME` / `obj.NAME` reads
             // don't false-positive `tyc::attribute_not_found`.
-            let class_vars = collect_classvar_field_names(cd);
+            let class_vars = collect_class_attribute_names(cd);
             if !class_vars.is_empty() {
                 c.class_var_attrs
                     .entry(name.clone())
@@ -11379,11 +11920,10 @@ fn collect_classes_and_functions(c: &mut Checker, body: &[Stmt]) {
             // this, the canonical
             // `@asynccontextmanager async def session(): yield Session()`
             // factory leaves `r` as `Unknown` at every consumer site.
-            if has_contextmanager_decorator(&f.decorator_list) {
-                if let Some(yield_ty) = extract_first_yield_type(&f.body, &classes) {
-                    c.contextmanager_yields
-                        .insert(f.name.as_str().to_owned(), yield_ty);
-                }
+            if let Some(is_async) = contextmanager_flavor(&f.decorator_list) {
+                let ty = extract_first_yield_type(&f.body, &classes).unwrap_or(Type::Unknown);
+                c.contextmanager_yields
+                    .insert(f.name.as_str().to_owned(), (is_async, ty));
             }
         }
     }
@@ -11392,17 +11932,19 @@ fn collect_classes_and_functions(c: &mut Checker, body: &[Stmt]) {
     // (`impl Pool: @contextmanager def acquire(self): yield Conn()`)
     // live inside a `ClassDef` body and aren't visited by the
     // top-level FunctionDef pass above. Walk every class body and
-    // record the same yield type under the METHOD name, matching
-    // `with_target_type`'s attribute-callee lookup key.
+    // qualify method names to distinguish unrelated classes whose
+    // similarly named factories may use different protocols.
     for stmt in body {
         if let Stmt::ClassDef(cd) = stmt {
             for item in &cd.body {
                 if let Stmt::FunctionDef(f) = item {
-                    if has_contextmanager_decorator(&f.decorator_list) {
-                        if let Some(yield_ty) = extract_first_yield_type(&f.body, &classes) {
-                            c.contextmanager_yields
-                                .insert(f.name.as_str().to_owned(), yield_ty);
-                        }
+                    if let Some(is_async) = contextmanager_flavor(&f.decorator_list) {
+                        let name = cd.name.as_str();
+                        let class = name.strip_prefix("__typhon_impl_").unwrap_or(name);
+                        let ty =
+                            extract_first_yield_type(&f.body, &classes).unwrap_or(Type::Unknown);
+                        c.contextmanager_yields
+                            .insert(format!("{class}.{}", f.name.as_str()), (is_async, ty));
                     }
                 }
             }
@@ -11795,11 +12337,32 @@ fn has_runtime_checkable_decorator(decorators: &[ruff_python_ast::Decorator]) ->
     })
 }
 
-/// True when a function carries `@contextmanager` /
-/// `@asynccontextmanager` (bare name, `contextlib.contextmanager`, or
-/// aliased). Used by [`check_resource_discipline_stmt`] to skip the
-/// body of a context-manager factory whose `open(...)` / `socket(...)`
-/// call IS the resource-acquisition step the caller will manage.
+/// Decorated functions produce a manager regardless of the generator's
+/// declared return type. Its entry value is the expression it yields.
+fn with_factory_yield<'a>(c: &'a Checker, ctx_expr: &Expr) -> Option<&'a (bool, Type)> {
+    if c.contextmanager_yields.is_empty() {
+        return None;
+    }
+    let Expr::Call(call) = ctx_expr else {
+        return None;
+    };
+    match call.func.as_ref() {
+        Expr::Name(n) => c.contextmanager_yields.get(n.id.as_str()),
+        Expr::Attribute(a) => {
+            let class = match infer_expr_readonly(c, &a.value) {
+                Type::Class(name) | Type::Generic(name, _) => name,
+                _ if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self") => {
+                    c.current_class.clone()?
+                }
+                _ => return None,
+            };
+            c.contextmanager_yields
+                .get(&format!("{class}.{}", a.attr.as_str()))
+        }
+        _ => None,
+    }
+}
+
 /// Determine the type bound by `with cm() as r:` (or `async with`).
 /// R3-3: combines three lookups in priority order.
 ///
@@ -11825,20 +12388,9 @@ fn with_target_type(c: &Checker, ctx_expr: &Expr, ctx_ty: &Type, is_async: bool)
     }
     // (1) Factory call. Both bare-name (`acquire()`) and
     // attribute-style (`self.acquire()`, `pool.session()`) callees
-    // resolve through the contextmanager_yields registry — we key on
-    // the method/function name in both cases, which matches how the
-    // pre-scan populates the registry.
-    if let Expr::Call(call) = ctx_expr {
-        let name_opt = match call.func.as_ref() {
-            Expr::Name(n) => Some(n.id.as_str()),
-            Expr::Attribute(a) => Some(a.attr.as_str()),
-            _ => None,
-        };
-        if let Some(name) = name_opt {
-            if let Some(yield_ty) = c.contextmanager_yields.get(name) {
-                return yield_ty.clone();
-            }
-        }
+    // resolve through the contextmanager_yields registry.
+    if let Some((_, yield_ty)) = with_factory_yield(c, ctx_expr) {
+        return yield_ty.clone();
     }
     // (2) Class-based context manager via __enter__ / __aenter__.
     // For `async with`, the return type of `__aenter__` may be either
@@ -11868,8 +12420,8 @@ fn with_target_type(c: &Checker, ctx_expr: &Expr, ctx_ty: &Type, is_async: bool)
     Type::Unknown
 }
 
-fn has_contextmanager_decorator(decorators: &[ruff_python_ast::Decorator]) -> bool {
-    decorators.iter().any(|d| {
+fn contextmanager_flavor(decorators: &[ruff_python_ast::Decorator]) -> Option<bool> {
+    decorators.iter().find_map(|d| {
         let name = match &d.expression {
             Expr::Name(n) => Some(n.id.as_str()),
             Expr::Attribute(a) => Some(a.attr.as_str()),
@@ -11882,7 +12434,11 @@ fn has_contextmanager_decorator(decorators: &[ruff_python_ast::Decorator]) -> bo
             },
             _ => None,
         };
-        matches!(name, Some("contextmanager") | Some("asynccontextmanager"))
+        match name {
+            Some("contextmanager") => Some(false),
+            Some("asynccontextmanager") => Some(true),
+            _ => None,
+        }
     })
 }
 
@@ -12396,30 +12952,20 @@ fn collect_class_shape(cd: &ruff_python_ast::StmtClassDef, classes: &[String]) -
     shape
 }
 
-/// Walk every method body of a class declaration and return the set of
-/// attribute names assigned through `self` (`self.NAME = ...`,
-/// `self.NAME: T = ...`, `self.NAME += ...`). Recurses into nested
-/// control-flow blocks (`if` / `for` / `while` / `with` / `try` /
-/// `match`) so an attribute first assigned inside a branch is still
-/// discovered, but NOT into nested function / class definitions (a `self`
-/// there is a different binding's concern).
-///
-/// These are real instance attributes for attribute-resolution purposes —
-/// `find_field` consults the result so `self.NAME` / `obj.NAME` reads
-/// don't false-positive `tyc::attribute_not_found` — but they deliberately
-/// do NOT participate in constructor-arity / kwarg checking (a
-/// `self`-assigned attribute is initialised inside the body, never passed
-/// to a synthesised constructor). Kept off `InterfaceShape` for exactly
-/// that reason, and so the public shape struct stays unchanged.
-/// Collect the names of a class's `ClassVar[...]` (or bare `ClassVar`) fields.
-/// These are excluded from the constructor shape but are real class
-/// attributes, so they're registered into `self_attrs` for attribute
-/// resolution.
-fn collect_classvar_field_names(
+/// Unannotated constants and `ClassVar` declarations are readable on
+/// instances, but are not fields in the generated constructor.
+fn collect_class_attribute_names(
     cd: &ruff_python_ast::StmtClassDef,
 ) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
     for stmt in &cd.body {
+        if let Stmt::Assign(a) = stmt {
+            for target in &a.targets {
+                if let Expr::Name(name) = target {
+                    out.insert(name.id.as_str().to_owned());
+                }
+            }
+        }
         if let Stmt::AnnAssign(a) = stmt {
             if let Expr::Name(n) = a.target.as_ref() {
                 if is_classvar_annotation(a.annotation.as_ref()) {
@@ -12431,6 +12977,8 @@ fn collect_classvar_field_names(
     out
 }
 
+/// Collect assignments to `self` in methods, including nested control flow
+/// but excluding nested functions and classes with their own bindings.
 fn collect_self_assigned_attrs(
     cd: &ruff_python_ast::StmtClassDef,
 ) -> std::collections::HashSet<String> {
@@ -12637,102 +13185,15 @@ fn strip_receiver_from_arity(mut info: ArityInfo) -> ArityInfo {
     info
 }
 
-/// Build an [`ArityInfo`] modelling the auto-generated constructor of a
-/// class declared with `class X:` (or `class X frozen:` / `model X:`).
-/// Both `@dataclass` and Pydantic's `BaseModel` bind `__init__` arguments
-/// to fields in declaration order, treating fields with an `= default`
-/// as optional. Nullable fields (`T?`) without an explicit default are
-/// NOT defaulted — Typhon does not auto-inject `= None`, matching the
-/// emitted dataclass's runtime behaviour.
-///
-/// The returned `required_positional` records, per field, whether it is
-/// required at construction — `true` for any field without an explicit
-/// `= default`, regardless of declaration order. This is essential for
-/// `model X:` (Pydantic) where a required field can legally follow a
-/// defaulted one; the `@dataclass` form would already have failed at
-/// class-definition time on the same shape, so the rule is conservative
-/// in both directions.
-///
-/// An empty `param_names` (zero-field class) means the call site
-/// short-circuits the arity check entirely.
-/// Identify the constructor's required fields (no `= default`) that
-/// weren't filled by the call site. Returns names in declaration
-/// order — matches what the user sees scrolling the class definition.
-///
-/// A field is "filled" when it's either:
-/// - Covered positionally (the call's `pos_args.len()`-th index in
-///   `field_order` and below).
-/// - Named in a kwarg.
-///
-/// Powers the `tyc::missing_argument` diagnostic. Returns an empty
-/// vec — forcing the caller to fall back to `tyc::arg_count` — in
-/// every case where the arity failure *isn't* reducible to "you
-/// forgot field X":
-///
-/// - **Too many positionals** (`Point(1, 2, 3)` for a 2-field
-///   class): the surplus arguments are the bug, not a missing
-///   field.
-/// - **Positional+kwarg double-binding** (`Point(1, x=2)`): the
-///   conflict is the bug; saying "missing `y`" sends the user the
-///   wrong fix.
-/// - **`*iter` positional unpack** or **`**dict` kwarg unpack**:
-///   the call's effective shape is unknowable statically, so any
-///   missing-field guess could be wrong.
-fn missing_required_fields(
-    shape: &InterfaceShape,
-    pos_args: &[Expr],
-    kw_args: &[ruff_python_ast::Keyword],
-) -> Vec<String> {
-    let has_starred_pos = pos_args.iter().any(|e| matches!(e, Expr::Starred(_)));
-    let has_double_star = kw_args.iter().any(|k| k.arg.is_none());
-    if has_starred_pos || has_double_star {
-        return Vec::new();
-    }
-    if pos_args.len() > shape.field_order.len() {
-        // Too many positionals — surplus is the bug, not a missing
-        // field. Fall back to the count-based diagnostic.
-        return Vec::new();
-    }
-    let filled_positionally = pos_args.len().min(shape.field_order.len());
-    let supplied_kwargs: std::collections::HashSet<&str> = kw_args
-        .iter()
-        .filter_map(|k| k.arg.as_ref().map(|i| i.as_str()))
-        .collect();
-    // Positional+kwarg double-binding: a kwarg names a field that
-    // the positional args already filled. `check_arity_with_info`
-    // flags this as `ArityCheck::Other`, but the *real* error is the
-    // conflict — listing other unfilled fields as "missing" would
-    // suggest the wrong fix.
-    for (idx, name) in shape.field_order.iter().enumerate() {
-        if idx < filled_positionally && supplied_kwargs.contains(name.as_str()) {
-            return Vec::new();
-        }
-    }
-    shape
-        .field_order
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| !shape.field_defaults.contains(name.as_str()))
-        .filter(|(idx, name)| {
-            *idx >= filled_positionally && !supplied_kwargs.contains(name.as_str())
-        })
-        .map(|(_, name)| name.clone())
-        .collect()
-}
-
-/// Free-function counterpart of [`missing_required_fields`]. Names
-/// the required parameters (positional-without-default plus
+/// Names the required parameters (positional-without-default plus
 /// kw-only-without-default) that weren't filled by the call.
 ///
 /// Returns names in declaration order — positional params first,
 /// then kw-only — so the diagnostic message reads in the same order
 /// the user sees in the signature.
 ///
-/// Returns an empty vec in the same set of "not really a
-/// missing-field error" cases [`missing_required_fields`] handles
-/// (too many positionals, positional+kwarg double-binding,
-/// `*iter` / `**dict` unpacks) so the caller falls back to the
-/// count-based `tyc::arg_count` diagnostic.
+/// Only names parameters that a spread cannot provide. Surplus positionals
+/// take precedence over missing parameters in the diagnostic.
 fn missing_required_params(
     info: &ArityInfo,
     pos_args: &[Expr],
@@ -12740,17 +13201,14 @@ fn missing_required_params(
 ) -> Vec<String> {
     let has_starred_pos = pos_args.iter().any(|e| matches!(e, Expr::Starred(_)));
     let has_double_star = kw_args.iter().any(|k| k.arg.is_none());
-    // A `*iter` positional or `**dict` keyword unpack expands to an
-    // unknown number of arguments; we can't reason about specific
-    // missing names so don't emit a misleading list. The caller falls
-    // through to `wrong_args` in that case.
-    if has_starred_pos || has_double_star {
+    // An unresolved keyword spread can supply either kind of parameter.
+    if has_double_star {
         return Vec::new();
     }
     // Too many positionals (only meaningful when the function isn't
     // variadic; `*args` uncaps `max_positional` to `None`).
     if let Some(max_pos) = info.max_positional {
-        if pos_args.len() > max_pos {
+        if explicit_positionals(pos_args) > max_pos {
             return Vec::new();
         }
     }
@@ -12758,21 +13216,6 @@ fn missing_required_params(
         .iter()
         .filter_map(|k| k.arg.as_ref().map(|i| i.as_str()))
         .collect();
-    // Positional+kwarg double-binding: a kwarg names a positional
-    // parameter that the positional args already filled. The real
-    // error is the conflict; suggesting another name as "missing"
-    // would be misleading.
-    // A starred argument can contribute zero values. Only ordinary
-    // positionals are guaranteed to occupy slots, including those after *xs.
-    let guaranteed = positional_values(pos_args)
-        .filter(|a| !matches!(a, Expr::Starred(_)))
-        .count();
-    let filled_positionally = guaranteed.min(info.param_names.len());
-    for name in info.param_names.iter().take(filled_positionally) {
-        if supplied_kwargs.contains(name.as_str()) {
-            return Vec::new();
-        }
-    }
     let use_per_param = info.required_positional.len() == info.param_names.len()
         && !info.required_positional.is_empty();
     let mut missing: Vec<String> = Vec::new();
@@ -12782,13 +13225,10 @@ fn missing_required_params(
         } else {
             i < info.min_positional
         };
-        if !required {
+        if !required || has_starred_pos || i < pos_args.len() {
             continue;
         }
-        if i < pos_args.len() {
-            continue;
-        }
-        if supplied_kwargs.contains(name.as_str()) {
+        if i >= info.posonly_count && supplied_kwargs.contains(name.as_str()) {
             continue;
         }
         missing.push(name.clone());
@@ -12824,6 +13264,8 @@ fn required_first(info: ArityInfo) -> ArityInfo {
     }
 }
 
+/// Model generated dataclass and Pydantic constructors. A field without an
+/// explicit default is required, even when its type allows `None`.
 fn class_constructor_arity(shape: &InterfaceShape) -> ArityInfo {
     class_constructor_arity_for(shape, None)
 }
@@ -13086,7 +13528,44 @@ fn method_arity_info_for_attribute(
     // The same Expr::Attribute resolution path the call site uses to
     // pick a method's return type, mirrored here so we can grab the
     // richer arity surface that `Type::Function` discards.
-    let recv = infer_expr_readonly(c, &attr.value);
+    let recv = c.expression_types.get(&(
+        attr.value.range().start().to_usize(),
+        attr.value.range().end().to_usize(),
+    ));
+    let recv = match recv {
+        Some(ty) => ty.clone(),
+        None => infer_expr_readonly(c, &attr.value),
+    };
+    let method = attr.attr.as_str();
+    if matches!(method, "get" | "pop") {
+        if let Type::Generic(head, args) = c.unwrap_alias(&recv) {
+            if let ("dict", [key, value]) = (head.as_str(), args.as_slice()) {
+                let return_type = if method == "get" {
+                    Type::optional(value.clone())
+                } else {
+                    value.clone()
+                };
+                return Some(ArityInfo {
+                    param_names: vec!["key".into(), "default".into()],
+                    min_positional: 1,
+                    required_positional: vec![true, false],
+                    max_positional: Some(2),
+                    posonly_count: 2,
+                    kwonly_names: Vec::new(),
+                    kwonly_required: Vec::new(),
+                    has_kwarg: false,
+                    vararg_type: None,
+                    kwarg_type: None,
+                    param_types: vec![key.clone(), Type::Unknown],
+                    kwonly_types: Vec::new(),
+                    return_type,
+                    is_async: false,
+                    declared_sync: false,
+                    deprecated: None,
+                });
+            }
+        }
+    }
     let class_name = match &recv {
         Type::Class(n) => n.clone(),
         Type::Generic(n, _) => n.clone(),
@@ -13096,7 +13575,7 @@ fn method_arity_info_for_attribute(
         attr.value.as_ref(),
         Expr::Name(n) if c.classes.iter().any(|cn| cn == n.id.as_str())
     );
-    let sig = c.find_method(&class_name, attr.attr.as_str())?;
+    let sig = c.find_method(&class_name, method)?;
     if sig.is_property {
         return None;
     }
@@ -13108,7 +13587,62 @@ fn method_arity_info_for_attribute(
     if receiver_is_class_name && !sig.is_static && !sig.is_classmethod {
         return None;
     }
-    Some(sig.arity_info.clone())
+    Some(specialize_method_arity(
+        &sig.arity_info,
+        &receiver_type_bindings(c, &recv),
+    ))
+}
+
+fn specialize_method_arity(info: &ArityInfo, bindings: &HashMap<String, Type>) -> ArityInfo {
+    let mut info = info.clone();
+    for ty in info
+        .param_types
+        .iter_mut()
+        .chain(&mut info.kwonly_types)
+        .chain(&mut info.vararg_type)
+        .chain(&mut info.kwarg_type)
+    {
+        *ty = substitute_typevars(ty, bindings);
+    }
+    info
+}
+
+fn instance_call_signature(
+    c: &Checker,
+    callee: &Expr,
+    receiver: &Type,
+) -> Option<(Type, ArityInfo)> {
+    let (Type::Class(name) | Type::Generic(name, _)) = receiver else {
+        return None;
+    };
+    let method = c.find_method(name, "__call__")?;
+    if method.is_property
+        || class_contracts::class_object(c, callee)
+        || matches!(callee, Expr::Attribute(attr) if matches!(infer_expr_readonly(c, &attr.value), Type::Module(_)))
+    {
+        return None;
+    }
+    let bindings = receiver_type_bindings(c, receiver);
+    let info = specialize_method_arity(&method.arity_info, &bindings);
+    let ret = substitute_typevars(&method.return_type, &bindings);
+    let ret = if method.is_async {
+        Type::Generic("Coroutine".into(), vec![ret])
+    } else {
+        ret
+    };
+    Some((
+        Type::Function {
+            params: method
+                .param_types
+                .iter()
+                .map(|ty| substitute_typevars(ty, &bindings))
+                .collect(),
+            ret: Box::new(ret),
+            variadic: info.max_positional.is_none(),
+            min_params: Some(info.min_positional),
+        },
+        info,
+    ))
 }
 
 /// A side-effect-free variant of [`infer_expr`] that walks the same
@@ -13240,7 +13774,9 @@ fn infer_expr_readonly_uncached(c: &Checker, e: &Expr) -> Type {
             }
             // Builtin container methods carry a real signature (`d.get(k)` is
             // `V | None`, `xs.pop()` is `T`), so a wrapping call sees it.
-            if let Some(method_type) = builtin_generic_method(&recv, a.attr.as_str()) {
+            if let Some(method_type) =
+                builtin_generic_method(&c.unwrap_alias(&recv), a.attr.as_str())
+            {
                 return method_type;
             }
             if let Type::Class(name) = &recv {
@@ -13352,8 +13888,12 @@ fn infer_expr_readonly_uncached(c: &Checker, e: &Expr) -> Type {
                                 .map(|n| (n.as_str(), infer_expr_readonly(c, &kw.value)))
                         })
                         .collect();
-                    return builtins::result(name.id.as_str(), &args, &kwargs)
-                        .unwrap_or(Type::Unknown);
+                    return builtin_call_result(
+                        name.id.as_str(),
+                        &call.arguments.args,
+                        &args,
+                        &kwargs,
+                    );
                 }
             }
             // `__typhon_checked_cast__(EXPR, TYPE)` (the lowering of
@@ -13380,25 +13920,14 @@ fn infer_expr_readonly_uncached(c: &Checker, e: &Expr) -> Type {
                     return Type::Generic("Result".into(), vec![ok_ty, err_ty]);
                 }
             }
-            // `<dict[K, V]>.get(k, default)` is `V | type(default)` — never
-            // `None` — exactly as the main inference path types it (FINDINGS
-            // #71); the one-argument signature's `V | None` must not leak in
-            // here either, or a read-only consumer (the builtin-argument
-            // check, a `match` subject) would call `int(d.get(k, 0))` nullable.
+            // With a supplied default, get and pop return either the
+            // dictionary value or the default. Preserve that type here
+            // as well as in the main call inference path.
             if let Expr::Attribute(attr) = call.func.as_ref() {
-                if attr.attr.as_str() == "get" {
-                    let default_expr: Option<&Expr> = match call.arguments.args.len() {
-                        2 => Some(&call.arguments.args[1]),
-                        1 => call
-                            .arguments
-                            .keywords
-                            .iter()
-                            .find(|k| k.arg.as_ref().is_some_and(|i| i.as_str() == "default"))
-                            .map(|k| &k.value),
-                        _ => None,
-                    };
-                    if let Some(default_expr) = default_expr {
-                        if let Type::Generic(head, dict_args) = infer_expr_readonly(c, &attr.value)
+                if matches!(attr.attr.as_str(), "get" | "pop") {
+                    if let [_, default_expr] = call.arguments.args.as_ref() {
+                        if let Type::Generic(head, dict_args) =
+                            c.unwrap_alias(&infer_expr_readonly(c, &attr.value))
                         {
                             if head == "dict" && dict_args.len() == 2 {
                                 let v = dict_args[1].clone();
@@ -13467,12 +13996,29 @@ fn infer_expr_readonly_uncached(c: &Checker, e: &Expr) -> Type {
         // A tuple subject `match (state, event):` infers to
         // `tuple[T0, T1, …]` from its elements, so the exhaustiveness pass
         // can reason about product coverage (`tuple_cases_cover`).
+        Expr::Tuple(t) if t.elts.iter().any(|e| matches!(e, Expr::Starred(_))) => {
+            Type::Generic("tuple_variadic".into(), vec![Type::Unknown])
+        }
         Expr::Tuple(t) => Type::Generic(
             "tuple".into(),
             t.elts.iter().map(|e| infer_expr_readonly(c, e)).collect(),
         ),
         _ => Type::Unknown,
     }
+}
+
+/// A spread in `zip(*rows)` supplies a runtime number of iterables, so
+/// counting syntax nodes cannot establish the width of a result row.
+fn builtin_call_result(
+    name: &str,
+    positional: &[Expr],
+    actuals: &[Type],
+    keywords: &[(&str, Type)],
+) -> Type {
+    if name == "zip" && positional.iter().any(|e| matches!(e, Expr::Starred(_))) {
+        return Type::Generic("Iterator".into(), vec![Type::Unknown]);
+    }
+    builtins::result(name, actuals, keywords).unwrap_or(Type::Unknown)
 }
 
 /// What a CPython builtin's *first positional argument* must be, for the
@@ -13601,24 +14147,13 @@ enum ArityCheck {
         name: String,
         span: (usize, usize),
     },
-    /// Any other arity failure (count mismatch, double-bound name,
-    /// missing required, etc.). Falls back to `tyc::arg_count`.
+    /// A keyword also names a parameter already filled by position.
+    DuplicateArgument {
+        name: String,
+        span: (usize, usize),
+    },
+    /// A count mismatch or an unfilled required parameter.
     Other,
-}
-
-/// A literal tuple or list unpack supplies its elements in order. Keep
-/// dynamic unpacks as boundaries where the following positions are unknown.
-fn positional_values(args: &[Expr]) -> impl Iterator<Item = &Expr> {
-    args.iter().flat_map(|arg| {
-        if let Expr::Starred(star) = arg {
-            match star.value.as_ref() {
-                Expr::List(l) => return l.elts.as_slice(),
-                Expr::Tuple(t) => return t.elts.as_slice(),
-                _ => {}
-            }
-        }
-        std::slice::from_ref(arg)
-    })
 }
 
 /// Decide whether a call site's positional + keyword arguments are
@@ -13631,7 +14166,7 @@ fn positional_values(args: &[Expr]) -> impl Iterator<Item = &Expr> {
 ///    or kw-only), or be absorbed by `**kwargs`. Mismatch →
 ///    [`ArityCheck::UnknownKwarg`].
 /// 2. A parameter can be filled by either a positional or a kw arg —
-///    not both. Conflicts → [`ArityCheck::Other`].
+///    not both. Conflicts → [`ArityCheck::DuplicateArgument`].
 /// 3. Every required positional / kw-only param must be filled.
 /// 4. The total positional count must not exceed `max_positional`
 ///    (unless the function has `*args`, in which case `max_positional`
@@ -13649,14 +14184,14 @@ fn check_arity_with_info(
         .filter_map(|k| k.arg.as_ref().map(|i| i.as_str()))
         .collect();
     let has_double_star = kw_args.iter().any(|k| k.arg.is_none());
-    // A `*iter` positional unpack expands to an unknown number of
-    // positionals; we can't reason about specific positional slots so
-    // the arity check degrades to "trust the user". FINDINGS #109.
-    let has_starred_positional = pos_args.iter().any(|e| matches!(e, Expr::Starred(_)));
+    // A dynamic positional spread leaves the total length unknown, but
+    // each ordinary positional counts toward a lower bound.
+    let explicit_positional = explicit_positionals(pos_args);
+    let has_starred_positional = explicit_positional != pos_args.len();
 
     // Rule 4: positional count must fit max_positional (None → unbounded).
     if let Some(max) = info.max_positional {
-        if !has_starred_positional && pos_args.len() > max {
+        if explicit_positional > max {
             return ArityCheck::Other;
         }
     }
@@ -13675,10 +14210,7 @@ fn check_arity_with_info(
                 .take(info.posonly_count)
                 .any(|p| p == name)
             {
-                let span = (
-                    ident.range.start().to_usize(),
-                    ident.range.start().to_usize() + name.len(),
-                );
+                let span = (ident.range.start().to_usize(), ident.range.end().to_usize());
                 return ArityCheck::PositionalOnlyByKeyword {
                     name: name.to_owned(),
                     span,
@@ -13689,10 +14221,7 @@ fn check_arity_with_info(
             if !hits_pos && !hits_kwonly {
                 let mut candidates = info.param_names.clone();
                 candidates.extend(info.kwonly_names.iter().cloned());
-                let span = (
-                    ident.range.start().to_usize(),
-                    ident.range.start().to_usize() + name.len(),
-                );
+                let span = (ident.range.start().to_usize(), ident.range.end().to_usize());
                 return ArityCheck::UnknownKwarg {
                     name: name.to_owned(),
                     candidates,
@@ -13705,23 +14234,26 @@ fn check_arity_with_info(
     // Rule 2: a positional-bound name can't also appear as a kw — except
     // for a positional-only parameter, whose name is free for `**kwargs`
     // to take (`def update(self, other, /, **kw)` accepts `other=1`).
-    // A starred argument can contribute zero values. Only ordinary
-    // positionals are guaranteed to occupy slots, including those after *xs.
-    let guaranteed = positional_values(pos_args)
-        .filter(|a| !matches!(a, Expr::Starred(_)))
-        .count();
-    let filled_positionally = guaranteed.min(info.param_names.len());
+    // Every explicit positional guarantees one filled slot even if it
+    // follows a spread whose length we do not know.
+    let filled_positionally = explicit_positional.min(info.param_names.len());
     let conflict_from = if info.has_kwarg {
         info.posonly_count.min(filled_positionally)
     } else {
         0
     };
-    for name in &named_kwargs {
-        if info.param_names[conflict_from..filled_positionally]
-            .iter()
-            .any(|p| p == name)
+    let mut seen_keywords = HashSet::new();
+    for ident in kw_args.iter().filter_map(|kw| kw.arg.as_ref()) {
+        let name = ident.as_str();
+        if !seen_keywords.insert(name)
+            || info.param_names[conflict_from..filled_positionally]
+                .iter()
+                .any(|p| p == name)
         {
-            return ArityCheck::Other;
+            return ArityCheck::DuplicateArgument {
+                name: name.to_owned(),
+                span: (ident.range.start().to_usize(), ident.range.end().to_usize()),
+            };
         }
     }
 
@@ -13779,7 +14311,9 @@ fn check_arity_with_info(
                 return ArityCheck::Other;
             }
         }
-        // Rule 3b: every required kw-only must be filled.
+    }
+    // A positional spread cannot fill keyword-only parameters.
+    if !has_double_star {
         for required in &info.kwonly_required {
             if !named_kwargs.iter().any(|kw| kw == required) {
                 return ArityCheck::Other;
@@ -13787,6 +14321,221 @@ fn check_arity_with_info(
         }
     }
     ArityCheck::Ok
+}
+
+fn explicit_positionals(args: &[Expr]) -> usize {
+    args.iter()
+        .filter(|arg| !matches!(arg, Expr::Starred(_)))
+        .count()
+}
+
+fn report_call_count(
+    c: &mut Checker,
+    name: &str,
+    info: &ArityInfo,
+    pos_args: &[Expr],
+    kw_args: &[ruff_python_ast::Keyword],
+    span: (usize, usize),
+) {
+    let missing = missing_required_params(info, pos_args, kw_args);
+    if missing.is_empty() {
+        c.wrong_args_with_hint(
+            name,
+            info.max_positional.unwrap_or(info.min_positional),
+            explicit_positionals(pos_args),
+            span,
+            &info.kwonly_names,
+        );
+    } else {
+        c.missing_argument(name, missing, span);
+    }
+}
+
+fn check_call_argument(c: &mut Checker, arg: &Expr, expected: &Type) -> Type {
+    let actual = infer_expr_ctx(c, arg, Some(expected));
+    if !c.is_assignable(expected, &actual) {
+        let span = (arg.range().start().to_usize(), arg.range().end().to_usize());
+        if actual.is_nullable()
+            && !c.unwrap_alias(expected).is_nullable()
+            && !matches!(expected, Type::TypeVar(_))
+        {
+            if let Expr::Name(name) = arg {
+                c.nullable_use(name.id.as_str(), expected, span);
+                return actual;
+            }
+        }
+        c.mismatch(expected, &actual, span);
+    }
+    actual
+}
+
+fn positional_prefix(args: &[Expr]) -> &[Expr] {
+    let len = args
+        .iter()
+        .position(|arg| matches!(arg, Expr::Starred(_)))
+        .unwrap_or(args.len());
+    &args[..len]
+}
+
+/// Expand a call's literal positional spreads for checking, without changing
+/// the AST the emitter uses. An unresolved spread still marks an unknown
+/// number of positional arguments.
+fn expand_literal_call_spreads(args: &[Expr]) -> Option<Vec<Expr>> {
+    if !args.iter().any(|arg| {
+        matches!(arg, Expr::Starred(star) if matches!(star.value.as_ref(), Expr::Tuple(_) | Expr::List(_)))
+    }) {
+        return None;
+    }
+    let mut pending: Vec<_> = args.iter().rev().collect();
+    let mut expanded = Vec::with_capacity(args.len());
+    while let Some(arg) = pending.pop() {
+        if let Expr::Starred(star) = arg {
+            let elements = match star.value.as_ref() {
+                Expr::Tuple(tuple) => Some(&tuple.elts),
+                Expr::List(list) => Some(&list.elts),
+                _ => None,
+            };
+            if let Some(elements) = elements {
+                pending.extend(elements.iter().rev());
+                continue;
+            }
+        }
+        expanded.push(arg.clone());
+    }
+    Some(expanded)
+}
+
+/// Static tuple slots stand in for `*name` during call binding. Only a
+/// simple name is read per slot so a provider call is never evaluated twice.
+fn expand_call_positionals(c: &Checker, original: &[Expr]) -> Option<Vec<Expr>> {
+    use ruff_python_ast::{AtomicNodeIndex, ExprContext, ExprNumberLiteral, ExprSubscript, Number};
+
+    let literals = expand_literal_call_spreads(original);
+    let args = literals.as_deref().unwrap_or(original);
+    let width = |arg: &Expr| {
+        let Expr::Starred(star) = arg else {
+            return None;
+        };
+        let Expr::Name(name) = star.value.as_ref() else {
+            return None;
+        };
+        // An earlier argument can call code that invalidates a narrowing.
+        // The declared width stays valid even in that case.
+        match &c.env.lookup(name.id.as_str())?.declared {
+            Type::Generic(head, slots) if head == "tuple" => Some(slots.len()),
+            _ => None,
+        }
+    };
+    if !args.iter().any(|arg| width(arg).is_some()) {
+        return literals;
+    }
+    let mut result = Vec::with_capacity(args.len());
+    for arg in args {
+        if let (Expr::Starred(star), Some(count)) = (arg, width(arg)) {
+            for index in 0..count {
+                result.push(Expr::Subscript(ExprSubscript {
+                    node_index: AtomicNodeIndex::NONE,
+                    range: star.range,
+                    value: star.value.clone(),
+                    slice: Box::new(Expr::NumberLiteral(ExprNumberLiteral {
+                        node_index: AtomicNodeIndex::NONE,
+                        range: ruff_text_size::TextRange::empty(star.range.start()),
+                        value: Number::Int((index as u64).into()),
+                    })),
+                    ctx: ExprContext::Load,
+                }));
+            }
+        } else {
+            result.push(arg.clone());
+        }
+    }
+    Some(result)
+}
+
+/// Expand keyword dictionaries with distinct literal string keys. Leave
+/// dynamic keys and dictionary-level overwrites to the mapping itself.
+fn expand_call_keywords(
+    keywords: &[ruff_python_ast::Keyword],
+) -> Option<Vec<ruff_python_ast::Keyword>> {
+    use ruff_python_ast::{AtomicNodeIndex, Identifier, Keyword};
+    if !keywords
+        .iter()
+        .any(|kw| kw.arg.is_none() && matches!(kw.value, Expr::Dict(_)))
+    {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(keywords.len());
+    for kw in keywords {
+        if let (None, Expr::Dict(dict)) = (&kw.arg, &kw.value) {
+            let mut keys = HashSet::new();
+            let entries: Option<Vec<_>> = dict
+                .items
+                .iter()
+                .map(|item| {
+                    let Some(Expr::StringLiteral(key)) = &item.key else {
+                        return None;
+                    };
+                    let name = key.value.to_str();
+                    keys.insert(name).then(|| Keyword {
+                        range: key.range,
+                        node_index: AtomicNodeIndex::NONE,
+                        arg: Some(Identifier::new(name, key.range)),
+                        value: item.value.clone(),
+                    })
+                })
+                .collect();
+            if let Some(entries) = entries {
+                expanded.extend(entries);
+                continue;
+            }
+        }
+        expanded.push(kw.clone());
+    }
+    Some(expanded)
+}
+
+fn check_spread_operands(c: &mut Checker, pos_args: &[Expr], kw_args: &[ruff_python_ast::Keyword]) {
+    let operand_type = |c: &Checker, value: &Expr| {
+        let ty = c.unwrap_alias(&infer_expr_readonly(c, value));
+        if ty == Type::Unknown {
+            literal_widened_type(value)
+        } else {
+            ty
+        }
+    };
+    for arg in pos_args {
+        if let Expr::Starred(star) = arg {
+            let ty = operand_type(c, &star.value);
+            if matches!(ty, Type::Int | Type::Float | Type::Bool | Type::None) {
+                c.mismatch_with(
+                    "iterable".into(),
+                    ty.display(),
+                    (star.range.start().to_usize(), star.range.end().to_usize()),
+                );
+            }
+        }
+    }
+    for kw in kw_args.iter().filter(|kw| kw.arg.is_none()) {
+        let ty = operand_type(c, &kw.value);
+        if matches!(
+            ty,
+            Type::Int
+                | Type::Float
+                | Type::Bool
+                | Type::Str
+                | Type::LitStr(_)
+                | Type::Bytes
+                | Type::None
+        ) || matches!(&ty, Type::Generic(head, _) if matches!(head.as_str(),
+                "list" | "tuple" | "tuple_variadic" | "set" | "frozenset"))
+        {
+            c.mismatch_with(
+                "keyword mapping".into(),
+                ty.display(),
+                (kw.range.start().to_usize(), kw.range.end().to_usize()),
+            );
+        }
+    }
 }
 
 /// Compute the [`ArityInfo`] sidecar for a `def`'s parameter list.
@@ -14221,8 +14970,8 @@ fn check_invariant_arg_positions(
         return;
     }
     // Use the same source locations as the forward pass.
-    let invariant_formals: Vec<_> = positional_values(pos_args)
-        .take_while(|arg| !matches!(arg, Expr::Starred(_)))
+    let invariant_formals: Vec<_> = positional_prefix(pos_args)
+        .iter()
         .take(positional_cutoff.min(params.len()).min(actuals.len()))
         .enumerate()
         .filter(|(i, _)| formal_has_invariant_typevar(c, &params[*i]))
@@ -15753,6 +16502,10 @@ fn check_stmt(c: &mut Checker, stmt: &Stmt) {
                         n.range.start().to_usize() + n.id.as_str().len(),
                     );
                     let existing = c.env.lookup(n.id.as_str()).cloned();
+                    if value_type == Type::Bool && opaque_comparison(c, &a.value) {
+                        c.opaque_comparison_bindings
+                            .insert(existing.as_ref().map_or(span, |b| b.span));
+                    }
                     if let Some(b) = existing {
                         // A name rebound inside this function no longer
                         // resolves to the pre-scanned module-level `def`
@@ -16719,25 +17472,16 @@ fn check_stmt(c: &mut Checker, stmt: &Stmt) {
             for item in &w.items {
                 // `with open_conn():` runs the callee before the body.
                 let ctx_ty = eval_stmt_expr(c, &item.context_expr);
-                // Reject a `with`/`async with` subject that is a fully-local
-                // class definitely missing the context-manager protocol
-                // (`__enter__`/`__exit__`, or `__aenter__`/`__aexit__` for
-                // `async with`). CPython raises TypeError at the `with`;
-                // external/`@contextmanager` subjects stay permissive.
-                if let Some((cls, method)) = with_protocol_missing(c, &ctx_ty, w.is_async) {
-                    let span = (
-                        item.context_expr.range().start().to_usize(),
-                        item.context_expr.range().end().to_usize(),
-                    );
-                    c.diagnostics.push_error(TycError::not_a_context_manager(
-                        cls,
-                        method,
-                        w.is_async,
-                        c.path.clone(),
-                        c.source,
-                        span.0,
-                        span.1.saturating_sub(span.0),
-                    ));
+                // Check the protocol before binding the entry value. The
+                // manager and the value returned by __enter__ can differ.
+                if let Some(diagnostic) =
+                    with_protocol_error(c, &item.context_expr, &ctx_ty, w.is_async)
+                {
+                    if frozen_context::failure_is_caught(c, &item.context_expr, "TypeError") {
+                        c.diagnostics.push_warning(diagnostic);
+                    } else {
+                        c.diagnostics.push_error(diagnostic);
+                    }
                 }
                 // R3-3: bind the `as r:` target to the context manager's
                 // entry type. Three paths, in priority order:
@@ -16751,19 +17495,9 @@ fn check_stmt(c: &mut Checker, stmt: &Stmt) {
                 //
                 // Supersedes main's `with_item_bound_type` which only
                 // handled the `__enter__`/`__aenter__` cases.
-                if let Some(Expr::Name(target_name)) = item.optional_vars.as_deref() {
+                if let Some(target) = item.optional_vars.as_deref() {
                     let target_ty = with_target_type(c, &item.context_expr, &ctx_ty, w.is_async);
-                    let span = (
-                        target_name.range.start().to_usize(),
-                        target_name.range.start().to_usize() + target_name.id.as_str().len(),
-                    );
-                    c.env.declare(TypeBinding {
-                        name: target_name.id.as_str().to_owned(),
-                        declared: target_ty.clone(),
-                        narrowed: target_ty,
-                        span,
-                        from_unsafe: c.unsafe_depth > 0,
-                    });
+                    bind_unpacking_target(c, target, &target_ty);
                 }
             }
             for s in &w.body {
@@ -18634,6 +19368,20 @@ fn match_is_exhaustive_for_da(c: &Checker, subject: &Expr, cases: &[MatchCase]) 
     }
     // (b) sealed-union subject with full variant coverage.
     let subject_ty = infer_expr_readonly(c, subject);
+    // For Result, payloads may together cover a closed type even when
+    // no individual arm covers the entire constructor.
+    let expanded = c.unwrap_alias(&subject_ty);
+    if matches!(&expanded, Type::Generic(head, _) if matches!(head.as_str(), "Result" | "Ok" | "Err"))
+    {
+        let patterns: Vec<_> = cases
+            .iter()
+            .filter(|case| case.guard.is_none())
+            .map(|case| &case.pattern)
+            .collect();
+        // An opaque or open payload does not prove that a constrained
+        // pattern always assigns a binding.
+        return missing_cases(c, &patterns, &expanded, 0).is_some_and(|missing| missing.is_empty());
+    }
     // (b') enum subject: every member covered by `case Enum.MEMBER:` arms
     // means no implicit fall-through — the member set is closed.
     if let Type::Class(name) = &subject_ty {
@@ -18701,9 +19449,12 @@ fn match_is_exhaustive_for_da(c: &Checker, subject: &Expr, cases: &[MatchCase]) 
                     covered.insert(variant.as_str());
                 }
             }
-            collect_matched_class_names(&case.pattern, &mut covered);
+            collect_matched_class_names(c, &case.pattern, &mut covered);
         }
-        if union_variants.iter().all(|v| covered.contains(v.as_str())) {
+        if union_variants
+            .iter()
+            .all(|v| covered.contains(v.as_str()) || cases_cover_fields(c, cases, v))
+        {
             return true;
         }
     }
@@ -18717,7 +19468,7 @@ fn match_is_exhaustive_for_da(c: &Checker, subject: &Expr, cases: &[MatchCase]) 
         if case.guard.is_some() {
             continue;
         }
-        collect_matched_class_names(&case.pattern, &mut pattern_classes);
+        collect_matched_class_names(c, &case.pattern, &mut pattern_classes);
     }
     if pattern_classes.is_empty() {
         return false;
@@ -19570,11 +20321,11 @@ fn cases_cover_type(c: &Checker, cases: &[MatchCase], ty: &Type) -> bool {
                 if pattern_covers_class(c, &case.pattern, class_name) {
                     return true;
                 }
-                collect_matched_class_names(&case.pattern, &mut covered);
+                collect_matched_class_names(c, &case.pattern, &mut covered);
             }
             // Also collect guarded coverage for the pragmatic
             // exhaustive-with-guards relaxation below. FINDINGS v0.7.1 #15.
-            collect_matched_class_names(&case.pattern, &mut covered_with_guards);
+            collect_matched_class_names(c, &case.pattern, &mut covered_with_guards);
             // A guarded `case _:` / capture also signals intent to handle
             // every leftover variant (e.g. `case other if cond: ...`).
             if case.guard.is_some()
@@ -19586,7 +20337,10 @@ fn cases_cover_type(c: &Checker, cases: &[MatchCase], ty: &Type) -> bool {
                 has_guarded_wildcard = true;
             }
         }
-        if variants.iter().all(|v| covered.contains(v.as_str())) {
+        if variants
+            .iter()
+            .all(|v| covered.contains(v.as_str()) || cases_cover_fields(c, cases, v))
+        {
             return true;
         }
         // FINDINGS v0.7.1 #15: when every sealed-union variant has at least
@@ -19632,13 +20386,21 @@ fn cases_cover_type(c: &Checker, cases: &[MatchCase], ty: &Type) -> bool {
 /// A coverage is total when there is a tail-star arm of minimum length N
 /// and every shorter length 0..N is matched by a fixed-length arm.
 fn sequence_cases_cover_all_lengths(cases: &[MatchCase]) -> bool {
+    sequence_patterns_cover_all_lengths(
+        cases
+            .iter()
+            .filter(|case| case.guard.is_none())
+            .map(|case| &case.pattern),
+    )
+}
+
+fn sequence_patterns_cover_all_lengths<'a>(
+    patterns: impl IntoIterator<Item = &'a Pattern>,
+) -> bool {
     let mut exact: HashSet<usize> = HashSet::new();
     let mut tail_star_min: Option<usize> = None;
-    for case in cases {
-        if case.guard.is_some() {
-            continue;
-        }
-        let Pattern::MatchSequence(seq) = &case.pattern else {
+    for pattern in patterns {
+        let Pattern::MatchSequence(seq) = pattern else {
             continue;
         };
         let star_count = seq
@@ -19690,7 +20452,7 @@ fn sequence_cases_cover_all_lengths(cases: &[MatchCase]) -> bool {
 /// check bail to `false`, so it can only ever *add* proven coverage.
 fn tuple_cases_cover(c: &Checker, cases: &[MatchCase], elems: &[Type]) -> bool {
     let arity = elems.len();
-    let mut rows: Vec<Vec<&Pattern>> = Vec::new();
+    let mut rows: Vec<Vec<Option<&Pattern>>> = Vec::new();
     for case in cases {
         if case.guard.is_some() {
             continue;
@@ -19714,7 +20476,7 @@ fn tuple_cases_cover(c: &Checker, cases: &[MatchCase], elems: &[Type]) -> bool {
         {
             return false;
         }
-        rows.push(seq.patterns.iter().collect());
+        rows.push(seq.patterns.iter().map(Some).collect());
     }
     !rows.is_empty() && cover_pattern_columns(c, &rows, elems)
 }
@@ -19724,69 +20486,94 @@ fn tuple_cases_cover(c: &Checker, cases: &[MatchCase], elems: &[Type]) -> bool {
 /// list of column types. A column is covered when, for every "head
 /// constructor" the column type can take, the rows that match that head
 /// cover the remaining columns.
-fn cover_pattern_columns(c: &Checker, rows: &[Vec<&Pattern>], types: &[Type]) -> bool {
-    // All columns consumed: this constructor-path is covered iff some arm
-    // reached here (every one of its columns matched the chosen path).
-    if types.is_empty() {
-        return !rows.is_empty();
-    }
-    let col_ty = c.unwrap_alias(&types[0]);
-    let rest = &types[1..];
-    // A row's leading subpattern is irrefutable for this column (covers it
-    // whatever the head): a bare capture / wildcard.
-    let irrefutable = |p: &Pattern| is_capture_or_underscore(p);
-    // Specialise: keep rows whose leading subpattern is irrefutable OR
-    // matches `keep`, dropping the leading column.
-    let specialise = |keep: &dyn Fn(&Pattern) -> bool| -> Vec<Vec<&Pattern>> {
-        rows.iter()
-            .filter(|row| irrefutable(row[0]) || keep(row[0]))
-            .map(|row| row[1..].to_vec())
-            .collect()
-    };
-
-    // Sealed-union column: every variant must be covered.
-    let union_variants: Option<Vec<String>> = match &col_ty {
-        Type::Class(name) => c.sealed_unions.get(name.as_str()).cloned(),
-        Type::Union(vs) => {
-            let names: Vec<String> = vs
-                .iter()
-                .filter_map(|v| match v {
-                    Type::Class(n) => Some(n.clone()),
-                    _ => None,
-                })
-                .collect();
-            if names.len() == vs.len() && !names.is_empty() {
-                Some(names)
-            } else {
-                None
+fn cover_pattern_columns(c: &Checker, rows: &[Vec<Option<&Pattern>>], types: &[Type]) -> bool {
+    // Treat union alternatives independently and split a boolean alternative
+    // into its two singleton values, including inside a nullable column.
+    fn alternatives(
+        c: &Checker,
+        ty: &Type,
+        depth: usize,
+        check: &mut impl FnMut(&dyn Fn(&Pattern) -> bool) -> bool,
+    ) -> bool {
+        fn any_alternative(pattern: &Pattern, matches: &dyn Fn(&Pattern) -> bool) -> bool {
+            match pattern {
+                Pattern::MatchOr(or) => or.patterns.iter().any(|p| any_alternative(p, matches)),
+                Pattern::MatchAs(alias) => alias
+                    .pattern
+                    .as_deref()
+                    .is_none_or(|p| any_alternative(p, matches)),
+                p => matches(p),
             }
         }
-        _ => None,
-    };
-    if let Some(variants) = union_variants {
-        return variants.iter().all(|v| {
-            let sub = specialise(&|p: &Pattern| pattern_covers_class(c, p, v));
-            cover_pattern_columns(c, &sub, rest)
-        });
+        if depth > 16 {
+            return false;
+        }
+        let ty = c.unwrap_alias(ty);
+        let mut accepting = |matches: &dyn Fn(&Pattern) -> bool| {
+            check(&|p| subpattern_total_for_field(c, p, Some(&ty)) || any_alternative(p, matches))
+        };
+        match &ty {
+            Type::Bool => [true, false].iter().all(|&value| {
+                accepting(&|p| {
+                    pattern_bool_value(p) == Some(value)
+                        || pattern_covers_class(c, p, "bool")
+                        || pattern_covers_class(c, p, "int")
+                })
+            }),
+            Type::None => accepting(
+                &|p| matches!(p, Pattern::MatchSingleton(s) if s.value == ruff_python_ast::Singleton::None),
+            ),
+            Type::LitStr(value) => accepting(&|p| {
+                pattern_str_value(p).as_deref() == Some(value.as_str())
+                    || pattern_covers_class(c, p, "str")
+            }),
+            Type::Class(name) if c.sealed_unions.contains_key(name) => {
+                flatten_sealed_variants(c, &c.sealed_unions[name])
+                    .iter()
+                    .all(|variant| accepting(&|p| pattern_covers_class(c, p, variant)))
+            }
+            Type::Union(variants) => variants
+                .iter()
+                .all(|ty| alternatives(c, ty, depth + 1, check)),
+            _ => accepting(&|p| {
+                builtin_class_pattern_name(&ty).is_some_and(|name| pattern_covers_class(c, p, name))
+            }),
+        }
     }
 
-    // `bool` column: cover both True and False.
-    if matches!(col_ty, Type::Bool) {
-        return [true, false].iter().all(|&want| {
-            let sub = specialise(&|p: &Pattern| pattern_bool_value(p) == Some(want));
-            cover_pattern_columns(c, &sub, rest)
-        });
-    }
+    // Bound the work for sparse, high-dimensional matches. Exhausting the
+    // budget leaves coverage unproven. A wildcard row often closes a branch
+    // immediately, without walking every combination of field values.
+    fn cover(
+        c: &Checker,
+        rows: &[&[Option<&Pattern>]],
+        types: &[Type],
+        budget: &mut usize,
+    ) -> bool {
+        if rows.is_empty() || *budget < rows.len() {
+            return false;
+        }
+        *budget -= rows.len();
+        if rows
+            .iter()
+            .any(|row| row.iter().all(|p| p.is_none_or(is_wildcard_pattern)))
+        {
+            return true;
+        }
 
-    // Any other column type (int, str, an open class, …) has unbounded /
-    // unmodelled inhabitants: the only way to cover it totally is an
-    // irrefutable leading subpattern. Keep just those rows and recurse.
-    let sub: Vec<Vec<&Pattern>> = rows
-        .iter()
-        .filter(|row| irrefutable(row[0]))
-        .map(|row| row[1..].to_vec())
-        .collect();
-    cover_pattern_columns(c, &sub, rest)
+        alternatives(c, &types[0], 0, &mut |matches| {
+            let sub: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row[0].is_none_or(matches).then_some(&row[1..]))
+                .collect();
+            cover(c, &sub, &types[1..], budget)
+        })
+    }
+    if types.len() > 128 {
+        return false;
+    }
+    let rows: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+    cover(c, &rows, types, &mut 16_384)
 }
 
 /// True if `pattern` (in an unguarded arm) matches every instance of
@@ -19818,6 +20605,17 @@ fn pattern_covers_class(c: &Checker, pattern: &Pattern, class_name: &str) -> boo
             if mc.arguments.patterns.is_empty() && mc.arguments.keywords.is_empty() {
                 return true;
             }
+            // A capture never restricts a field, including on imported
+            // variants without a local shape. A literal does.
+            if mc.arguments.patterns.iter().all(is_capture_or_underscore)
+                && mc
+                    .arguments
+                    .keywords
+                    .iter()
+                    .all(|kw| is_capture_or_underscore(&kw.pattern))
+            {
+                return true;
+            }
             let Some(shape) = c.class_shapes.get(class_name) else {
                 return false;
             };
@@ -19832,7 +20630,9 @@ fn pattern_covers_class(c: &Checker, pattern: &Pattern, class_name: &str) -> boo
             // instance of the class (FINDINGS E6 + copilot review on
             // PR #87).
             if !mc.arguments.patterns.is_empty() {
-                if !mc.arguments.keywords.is_empty() {
+                if !mc.arguments.keywords.iter().all(|kw| {
+                    subpattern_total_for_field(c, &kw.pattern, shape.fields.get(kw.attr.as_str()))
+                }) {
                     return false;
                 }
                 if mc.arguments.patterns.len() > shape.field_order.len() {
@@ -20772,7 +21572,7 @@ fn emit_builtin_attr_not_found(
 /// call instead of a silently corrupted container. Every entry mirrors the
 /// CPython signature: the checked parameters are the ones that take an element
 /// (or key / value); anything else (`key=` / `reverse=` on `sort`, the index
-/// on `pop`, the iterable on `extend` / `update`) is left `variadic` so the
+/// on `pop`, the iterable on `update`) is left `variadic` so the
 /// arity rule stays permissive. Return types follow CPython (`None` for the
 /// in-place mutators, `T` for `pop`, `int` for `index` / `count`).
 fn builtin_container_mutator(head: &str, attr: &str, args: &[Type]) -> Option<Type> {
@@ -20791,7 +21591,11 @@ fn builtin_container_mutator(head: &str, attr: &str, args: &[Type]) -> Option<Ty
         ("list", "index", [t]) => sig(vec![t.clone()], Type::Int, true),
         ("list", "count", [t]) => sig(vec![t.clone()], Type::Int, false),
         ("list", "pop", [t]) => sig(vec![], t.clone(), true),
-        ("list", "extend", [_]) => sig(vec![Type::Unknown], Type::None, false),
+        ("list", "extend", [t]) => sig(
+            vec![Type::Generic("Iterable".into(), vec![t.clone()])],
+            Type::None,
+            false,
+        ),
         ("list", "clear", [_]) | ("list", "reverse", [_]) => sig(vec![], Type::None, false),
         ("list", "sort", [_]) => sig(vec![], Type::None, true),
         ("list", "copy", [t]) => sig(vec![], Type::Generic("list".into(), vec![t.clone()]), false),
@@ -20805,8 +21609,13 @@ fn builtin_container_mutator(head: &str, attr: &str, args: &[Type]) -> Option<Ty
         ("set", "issubset", [_]) | ("set", "issuperset", [_]) | ("set", "isdisjoint", [_]) => {
             sig(vec![Type::Unknown], Type::Bool, false)
         }
-        ("dict", "setdefault", [k, v]) => sig(vec![k.clone()], v.clone(), true),
-        ("dict", "pop", [k, v]) => sig(vec![k.clone()], v.clone(), true),
+        ("dict", "setdefault", [k, v]) => sig(vec![k.clone(), v.clone()], v.clone(), false),
+        ("dict", "pop", [k, v]) => Some(Type::Function {
+            params: vec![k.clone(), Type::Unknown],
+            ret: Box::new(v.clone()),
+            variadic: false,
+            min_params: Some(1),
+        }),
         ("dict", "clear", [_, _]) => sig(vec![], Type::None, false),
         ("dict", "update", [_, _]) => sig(vec![], Type::None, true),
         ("dict", "copy", [k, v]) => sig(
@@ -20867,6 +21676,57 @@ fn builtin_str_method(attr: &str) -> Option<Type> {
     }
 }
 
+/// Consult the already checked argument types so a chain of get calls is
+/// traversed only once and each subexpression reports its errors once.
+fn mapping_lookup_with_default(
+    c: &Checker,
+    func: &Expr,
+    pos: &[Expr],
+    kw: &[ruff_python_ast::Keyword],
+) -> Option<Type> {
+    let Expr::Attribute(attr) = func else {
+        return None;
+    };
+    let method = attr.attr.as_str();
+    if !matches!(method, "get" | "pop") {
+        return None;
+    }
+    let recorded = |expr: &Expr| {
+        c.expression_types.get(&(
+            expr.range().start().to_usize(),
+            expr.range().end().to_usize(),
+        ))
+    };
+    let receiver = c.unwrap_alias(recorded(&attr.value)?);
+    let (value, accepts_keywords) = match receiver {
+        Type::Generic(head, args) if head == "dict" && args.len() == 2 => (args[1].clone(), false),
+        Type::Class(name) if method == "get" => {
+            (c.resolve_class_shape(&name)?.mapping_value.clone()?, true)
+        }
+        _ => return None,
+    };
+    // A call through the class also supplies the unbound receiver.
+    let default_slot = 1 + usize::from(class_contracts::class_object(c, &attr.value));
+    let default = pos.get(default_slot).or_else(|| {
+        if !accepts_keywords {
+            return None;
+        }
+        kw.iter()
+            .find(|k| {
+                k.arg
+                    .as_ref()
+                    .is_some_and(|name| name.as_str() == "default")
+            })
+            .map(|k| &k.value)
+    })?;
+    let default_ty = recorded(default)?;
+    Some(if c.is_assignable(&value, default_ty) {
+        value
+    } else {
+        Type::union_of(vec![value, default_ty.clone()])
+    })
+}
+
 fn builtin_generic_method(recv: &Type, attr: &str) -> Option<Type> {
     let Type::Generic(head, args) = recv else {
         return None;
@@ -20899,16 +21759,14 @@ fn builtin_generic_method(recv: &Type, attr: &str) -> Option<Type> {
             min_params: Some(0),
         }),
         ("dict", "get", [k, v]) => {
-            // `d.get(k)` → V?  ;  `d.get(k, default)` → also typed as V?
-            // (the default may broaden the runtime type, but the static
-            // contract Typhon advertises is "V?"). Variadic so 1- and
-            // 2-arg call sites both pass the arity check.
+            // Without a default the result is nullable. Direct call inference
+            // specializes the return type when a default is present.
             let ret = Type::union_of(vec![v.clone(), Type::None]);
             Some(Type::Function {
-                params: vec![k.clone()],
+                params: vec![k.clone(), Type::Unknown],
                 ret: Box::new(ret),
-                variadic: true,
-                min_params: None,
+                variadic: false,
+                min_params: Some(1),
             })
         }
         // Result / Ok / Err combinators — emitted on the runtime classes
@@ -22735,17 +23593,14 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
             // return the constructed `Generic` type. Mirrors how the
             // annotation-pinned path (`let b: Box[int] = Box(...)`) is
             // handled in the `Type::Class` arm below.
-            if let Some(generic) = check_explicit_typearg_constructor(
-                c,
-                call,
-                &call.arguments.args,
-                &call.arguments.keywords,
-            ) {
+            let expanded_pos = expand_call_positionals(c, &call.arguments.args);
+            let pos_args = expanded_pos.as_deref().unwrap_or(&call.arguments.args);
+            let expanded_kw = expand_call_keywords(&call.arguments.keywords);
+            let kw_args = expanded_kw.as_deref().unwrap_or(&call.arguments.keywords);
+            check_spread_operands(c, pos_args, kw_args);
+            if let Some(generic) = check_explicit_typearg_constructor(c, call, pos_args, kw_args) {
                 return generic;
             }
-            // Ruff folds positional and keyword arguments into `call.arguments`.
-            let pos_args = &call.arguments.args;
-            let kw_args = &call.arguments.keywords;
             // Audit: passing a bypass-constructed instance into a
             // call is an escape — the callee may use the missing
             // fields. Then observe the call for forms that should
@@ -22911,8 +23766,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                             }
                         }
                     }
-                    let result =
-                        builtins::result(ctor, &actuals, &keywords).unwrap_or(Type::Unknown);
+                    let result = builtin_call_result(ctor, pos_args, &actuals, &keywords);
                     // Constructors allocate a fresh container: its elements may
                     // widen covariantly into the receiving annotation, unlike
                     // assignment of an existing mutable container.
@@ -22982,12 +23836,8 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                                         .iter()
                                         .map(|t| substitute_typevars(t, &bindings))
                                         .collect();
-                                    sig.arity_info.kwonly_types = sig
-                                        .arity_info
-                                        .kwonly_types
-                                        .iter()
-                                        .map(|t| substitute_typevars(t, &bindings))
-                                        .collect();
+                                    sig.arity_info =
+                                        specialize_method_arity(&sig.arity_info, &bindings);
                                     sig
                                 }),
                             _ => None,
@@ -22995,8 +23845,20 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         .collect();
                     if let Some(signatures) = signatures {
                         let _ = infer_expr(c, &call.func);
-                        let actuals: Vec<Type> =
-                            pos_args.iter().map(|a| infer_expr(c, a)).collect();
+                        let actuals: Vec<Type> = positional_prefix(pos_args)
+                            .iter()
+                            .map(|a| infer_expr(c, a))
+                            .collect();
+                        // A dynamic spread obscures the remaining parameter
+                        // positions. Still check each expression once, before
+                        // validating the fixed prefix against every method.
+                        for arg in &pos_args[actuals.len()..] {
+                            if let Expr::Starred(star) = arg {
+                                infer_expr(c, &star.value);
+                            } else {
+                                infer_expr(c, arg);
+                            }
+                        }
                         let kw_actuals: Vec<Type> =
                             kw_args.iter().map(|k| infer_expr(c, &k.value)).collect();
                         for sig in &signatures {
@@ -23010,10 +23872,16 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                                     (call.range.start().to_usize(), call.range.end().to_usize()),
                                 );
                             }
-                            for (actual, (arg, expected)) in
-                                actuals.iter().zip(pos_args.iter().zip(&sig.param_types))
-                            {
-                                if !c.is_assignable(expected, actual) {
+                            let info = &sig.arity_info;
+                            for (index, (actual, arg)) in actuals.iter().zip(pos_args).enumerate() {
+                                let expected = sig
+                                    .param_types
+                                    .get(index)
+                                    .filter(|_| index < info.param_names.len())
+                                    .or(info.vararg_type.as_ref());
+                                if let Some(expected) =
+                                    expected.filter(|ty| !c.is_assignable(ty, actual))
+                                {
                                     c.mismatch(
                                         expected,
                                         actual,
@@ -23026,18 +23894,20 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                             }
                             for (kw, actual) in kw_args.iter().zip(&kw_actuals) {
                                 if let Some(name) = &kw.arg {
-                                    let info = &sig.arity_info;
                                     let expected = info
                                         .param_names
                                         .iter()
-                                        .position(|p| p == name.as_str())
+                                        .enumerate()
+                                        .skip(info.posonly_count)
+                                        .find_map(|(i, p)| (p == name.as_str()).then_some(i))
                                         .and_then(|i| sig.param_types.get(i))
                                         .or_else(|| {
                                             info.kwonly_names
                                                 .iter()
                                                 .position(|p| p == name.as_str())
                                                 .and_then(|i| info.kwonly_types.get(i))
-                                        });
+                                        })
+                                        .or(info.kwarg_type.as_ref());
                                     if let Some(expected) = expected {
                                         if !c.is_assignable(expected, actual) {
                                             c.mismatch(
@@ -23076,9 +23946,16 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
             // (constructor) arm or `not_callable` and we'd lose both the
             // arity check and the return type. FINDINGS E4.
             let func_type = c.unwrap_alias(&func_type_raw);
+            let (func_type, instance_arity) = if let Some((callable, info)) =
+                instance_call_signature(c, &call.func, &func_type)
+            {
+                (callable, Some(info))
+            } else {
+                (func_type, None)
+            };
             let call_span = (call.range.start().to_usize(), call.range.end().to_usize());
             if let Type::Union(members) = &func_type {
-                if let Some(result) = callables::union_call(c, call, members) {
+                if let Some(result) = callables::union_call(c, call, members, pos_args, kw_args) {
                     return result;
                 }
             }
@@ -23170,6 +24047,22 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                 if recv.is_nullable() {
                     check_nullable_receiver(c, &attr.value, &recv);
                 }
+                // setdefault(key) inserts None on a miss. An explicit
+                // default is checked by the ordinary signature below.
+                if attr.attr.as_str() == "setdefault"
+                    && pos_args.len() == 1
+                    && kw_args.is_empty()
+                    && !matches!(pos_args[0], Expr::Starred(_))
+                {
+                    if let Type::Generic(head, args) = c.unwrap_alias(&recv) {
+                        if head == "dict"
+                            && args.len() == 2
+                            && !c.is_assignable(&args[1], &Type::None)
+                        {
+                            c.mismatch(&args[1], &Type::None, call_span);
+                        }
+                    }
+                }
             }
 
             match func_type {
@@ -23225,7 +24118,8 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         } else {
                             None
                         };
-                    let arity_info: Option<ArityInfo> = method_arity_info
+                    let arity_info: Option<ArityInfo> = instance_arity
+                        .or(method_arity_info)
                         .or_else(|| callables::origin(c, &call.func))
                         .or_else(|| {
                             fn_key
@@ -23288,22 +24182,19 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                             );
                             c.unknown_kwarg(fn_label, &name, help, span);
                         }
+                        ArityCheck::DuplicateArgument { name, span } => {
+                            c.duplicate_argument(fn_label, name, span);
+                        }
                         ArityCheck::Other => {
-                            // Prefer naming the missing parameter(s) when
-                            // we can — the "expected N, got M" wording buries
-                            // the actionable detail whenever the caller
-                            // supplied some args by keyword but missed
-                            // others. Falls back to `wrong_args` when no
-                            // rich `ArityInfo` is available (callable
-                            // values, method calls without a known sig).
-                            let missing: Vec<String> = arity_info
-                                .as_ref()
-                                .map(|info| missing_required_params(info, pos_args, kw_args))
-                                .unwrap_or_default();
-                            if !missing.is_empty() {
-                                c.missing_argument(fn_label, missing, call_span);
+                            if let Some(info) = &arity_info {
+                                report_call_count(c, fn_label, info, pos_args, kw_args, call_span);
                             } else {
-                                c.wrong_args(fn_label, params.len(), pos_args.len(), call_span);
+                                c.wrong_args(
+                                    fn_label,
+                                    params.len(),
+                                    explicit_positionals(pos_args),
+                                    call_span,
+                                );
                             }
                         }
                     }
@@ -23332,21 +24223,8 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     if suppresses_missing_await {
                         c.inside_await = c.inside_await.saturating_add(1);
                     }
-                    // After *xs, a later positional argument may fill any
-                    // remaining slot. Infer its expression without guessing
-                    // a type, unless only the variadic tail can receive it.
-                    let mut unknown_position = false;
-                    for arg in positional_values(pos_args) {
-                        if let Expr::Starred(star) = arg {
-                            infer_expr(c, &star.value);
-                            unknown_position = true;
-                            continue;
-                        }
-                        let i = actuals.len();
-                        if unknown_position && i < positional_cutoff {
-                            infer_expr(c, arg);
-                            continue;
-                        }
+                    let prefix = positional_prefix(pos_args);
+                    for (i, arg) in prefix.iter().enumerate() {
                         // Pick the right expected type:
                         // - First `positional_cutoff` pos_args fill the
                         //   declared positional parameters in order.
@@ -23361,49 +24239,26 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         } else {
                             break;
                         };
-                        let actual = infer_expr_ctx(c, arg, Some(&expected));
-                        // Check the nullable-use case first: when the actual
-                        // is nullable and the parameter is not, `nullable_use`
-                        // is the more helpful diagnostic — it points at the
-                        // narrowing fix (`if x is not None:` / `guard`).
-                        // Emitting `type_mismatch` alongside would just be
-                        // noise on the same span (FINDINGS #8). Only emit the
-                        // type_mismatch when nullable_use isn't going to fire.
-                        //
-                        // Unbound PEP 695 TypeVars are exempt (FINDINGS #69):
-                        // a `def f[T](x: T)` formal can absorb a `None`
-                        // actual at the call site; bidirectional inference
-                        // will bind `T = None` from the expected return.
-                        // Transparent type aliases are also exempt — a
-                        // `type JSON = int | str | None | ...` annotation
-                        // is nullable once unwrapped even though the bare
-                        // `Class("JSON")` doesn't look like it. FINDINGS #121.
-                        let expected_unwrapped_nullable = c.unwrap_alias(&expected).is_nullable();
-                        let nullable_into_non_nullable = !expected_unwrapped_nullable
-                            && actual.is_nullable()
-                            && !matches!(expected, Type::TypeVar(_))
-                            && !is_object_type(&expected);
-                        if nullable_into_non_nullable {
-                            if let Expr::Name(n) = arg {
-                                let span = (
-                                    n.range.start().to_usize(),
-                                    n.range.start().to_usize() + n.id.as_str().len(),
-                                );
-                                c.nullable_use(n.id.as_str(), &expected, span);
-                            } else {
-                                // Non-name arg (e.g. `greet(find())`) — no
-                                // identifier to point at, fall back to the
-                                // generic mismatch diagnostic.
-                                let span =
-                                    (arg.range().start().to_usize(), arg.range().end().to_usize());
-                                c.mismatch(&expected, &actual, span);
-                            }
-                        } else if !c.is_assignable(&expected, &actual) {
-                            let span =
-                                (arg.range().start().to_usize(), arg.range().end().to_usize());
-                            c.mismatch(&expected, &actual, span);
+                        actuals.push(check_call_argument(c, arg, &expected));
+                    }
+                    // After a dynamic spread the exact slot is unknown.
+                    // Once all fixed positions are guaranteed to be full,
+                    // an explicit argument can only bind to the variadic tail.
+                    let mut guaranteed = actuals.len();
+                    for arg in &pos_args[actuals.len()..] {
+                        if let Expr::Starred(star) = arg {
+                            infer_expr(c, &star.value);
+                            continue;
                         }
-                        actuals.push(actual);
+                        if let Some(t) = vararg_elem_type
+                            .as_ref()
+                            .filter(|_| guaranteed >= positional_cutoff)
+                        {
+                            check_call_argument(c, arg, t);
+                        } else {
+                            infer_expr(c, arg);
+                        }
+                        guaranteed += 1;
                     }
                     // Keyword-argument type checks: when we have name-keyed
                     // `ArityInfo`, each kwarg can be paired with the
@@ -23444,11 +24299,16 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         .map(|info| info.has_kwarg)
                         .unwrap_or(false);
                     let kwarg_value_type: Option<Type> = if has_kwarg {
-                        fn_key
-                            .as_deref()
-                            .and_then(|n| c.function_kwarg_types.get(n))
-                            .cloned()
-                            .or_else(|| class_contracts::call_kwarg_type(c, &call.func))
+                        arity_info
+                            .as_ref()
+                            .and_then(|info| info.kwarg_type.clone())
+                            .or_else(|| {
+                                fn_key
+                                    .as_deref()
+                                    .and_then(|n| c.function_kwarg_types.get(n))
+                                    .cloned()
+                                    .or_else(|| class_contracts::call_kwarg_type(c, &call.func))
+                            })
                     } else {
                         None
                     };
@@ -23470,64 +24330,14 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                                     .and_then(|ki| kwonly_types.get(ki).cloned())
                                     .or_else(|| kwarg_value_type.clone());
                                 if let Some(expected_kw) = expected_kw {
-                                    let actual = infer_expr_ctx(c, &kw.value, Some(&expected_kw));
-                                    let nullable_into_non_nullable =
-                                        !c.unwrap_alias(&expected_kw).is_nullable()
-                                            && actual.is_nullable()
-                                            && !is_object_type(&expected_kw);
-                                    if nullable_into_non_nullable {
-                                        if let Expr::Name(n) = &kw.value {
-                                            let span = (
-                                                n.range.start().to_usize(),
-                                                n.range.start().to_usize() + n.id.as_str().len(),
-                                            );
-                                            c.nullable_use(n.id.as_str(), &expected_kw, span);
-                                        } else {
-                                            let span = (
-                                                kw.value.range().start().to_usize(),
-                                                kw.value.range().end().to_usize(),
-                                            );
-                                            c.mismatch(&expected_kw, &actual, span);
-                                        }
-                                    } else if !c.is_assignable(&expected_kw, &actual) {
-                                        let span = (
-                                            kw.value.range().start().to_usize(),
-                                            kw.value.range().end().to_usize(),
-                                        );
-                                        c.mismatch(&expected_kw, &actual, span);
-                                    }
+                                    check_call_argument(c, &kw.value, &expected_kw);
                                 }
                                 continue;
                             };
                             if idx >= params.len() {
                                 continue;
                             }
-                            let actual = infer_expr_ctx(c, &kw.value, Some(&params[idx]));
-                            let nullable_into_non_nullable =
-                                !c.unwrap_alias(&params[idx]).is_nullable()
-                                    && actual.is_nullable()
-                                    && !is_object_type(&params[idx]);
-                            if nullable_into_non_nullable {
-                                if let Expr::Name(n) = &kw.value {
-                                    let span = (
-                                        n.range.start().to_usize(),
-                                        n.range.start().to_usize() + n.id.as_str().len(),
-                                    );
-                                    c.nullable_use(n.id.as_str(), &params[idx], span);
-                                } else {
-                                    let span = (
-                                        kw.value.range().start().to_usize(),
-                                        kw.value.range().end().to_usize(),
-                                    );
-                                    c.mismatch(&params[idx], &actual, span);
-                                }
-                            } else if !c.is_assignable(&params[idx], &actual) {
-                                let span = (
-                                    kw.value.range().start().to_usize(),
-                                    kw.value.range().end().to_usize(),
-                                );
-                                c.mismatch(&params[idx], &actual, span);
-                            }
+                            check_call_argument(c, &kw.value, &params[idx]);
                         }
                     }
                     if suppresses_missing_await {
@@ -23587,48 +24397,10 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         c.report_kind_errors(&kind_errors, call_span);
                         substituted
                     };
-                    // FINDINGS #71: narrow `<dict[K, V]>.get(k, default)` to
-                    // `V | type(default)`, which collapses to `V` when default
-                    // is V-compatible. Without this, the one-arg signature
-                    // (`V | None`) leaks into the two-arg call site even
-                    // though Python guarantees a non-None return when a
-                    // default is supplied. The default may be supplied
-                    // positionally (`d.get("a", 0)`) or by keyword
-                    // (`d.get("a", default=0)`); both forms are handled
-                    // by looking for either shape before falling through
-                    // to the nullable signature.
-                    if let Expr::Attribute(attr) = call.func.as_ref() {
-                        if attr.attr.as_str() == "get" {
-                            let default_expr: Option<&Expr> = if pos_args.len() == 2 {
-                                Some(&pos_args[1])
-                            } else if pos_args.len() == 1 {
-                                kw_args
-                                    .iter()
-                                    .find(|k| {
-                                        k.arg
-                                            .as_ref()
-                                            .map(|ident| ident.as_str() == "default")
-                                            .unwrap_or(false)
-                                    })
-                                    .map(|k| &k.value)
-                            } else {
-                                None
-                            };
-                            if let Some(default_expr) = default_expr {
-                                let recv = infer_expr(c, &attr.value);
-                                if let Type::Generic(head, dict_args) = &recv {
-                                    if head == "dict" && dict_args.len() == 2 {
-                                        let v = dict_args[1].clone();
-                                        let default_ty = infer_expr(c, default_expr);
-                                        return if c.is_assignable(&v, &default_ty) {
-                                            v
-                                        } else {
-                                            Type::union_of(vec![v, default_ty])
-                                        };
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(value) =
+                        mapping_lookup_with_default(c, &call.func, pos_args, kw_args)
+                    {
+                        return value;
                     }
                     // Calling an `async def` without `await` yields a coroutine,
                     // not the declared return type — `let s: str = fetch(3)`
@@ -23677,26 +24449,6 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                             let _ = infer_expr(c, &kw.value);
                         }
                         return Type::Unknown;
-                    }
-                    // Instance call: `a(5)` where `a: SomeClass` (the callee is
-                    // NOT a class name, so this isn't a constructor). When the
-                    // class defines `__call__`, the result is that method's
-                    // return type, not the class itself — without this a correct
-                    // `let r: int = a(5)` was wrongly rejected AND a wrong
-                    // `let r: SomeClass = a(5)` was wrongly accepted.
-                    if !func_is_class_name {
-                        if let Some(ret) = c
-                            .find_method(&name, "__call__")
-                            .map(|m| m.return_type.clone())
-                        {
-                            for a in pos_args.iter() {
-                                let _ = infer_expr(c, a);
-                            }
-                            for kw in kw_args.iter() {
-                                let _ = infer_expr(c, &kw.value);
-                            }
-                            return ret;
-                        }
                     }
                     if func_is_class_name
                         && c.find_method(&name, "__init__").is_none()
@@ -23857,38 +24609,13 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                                     // unknown-kwarg loop above (and a
                                     // synthesised constructor has no `/`).
                                 }
+                                ArityCheck::DuplicateArgument { name: param, span } => {
+                                    c.duplicate_argument(&name, param, span);
+                                }
                                 ArityCheck::Other => {
-                                    // Prefer the named-missing diagnostic
-                                    // (`missing required argument: `client``)
-                                    // when we can pinpoint which required
-                                    // field(s) weren't filled — the call
-                                    // already supplied some kwargs, so
-                                    // "expected 1, got 4" buries the lede.
-                                    // Falls back to `wrong_args` when the
-                                    // arity violation isn't reducible to a
-                                    // missing-name list (too many positionals,
-                                    // positional/kwarg conflict on the same
-                                    // parameter, etc.).
-                                    let missing =
-                                        missing_required_fields(&shape, pos_args, kw_args);
-                                    if !missing.is_empty() {
-                                        c.missing_argument(&name, missing, call_span);
-                                    } else {
-                                        let supplied = pos_args.len()
-                                            + kw_args.iter().filter(|k| k.arg.is_some()).count();
-                                        if supplied == info.min_positional {
-                                            c.diagnostics.push_error(TycError::generic(format!(
-                                                "conflicting constructor arguments to `{name}`"
-                                            )));
-                                        } else {
-                                            c.wrong_args(
-                                                &name,
-                                                info.min_positional,
-                                                supplied,
-                                                call_span,
-                                            );
-                                        }
-                                    }
+                                    report_call_count(
+                                        c, &name, &info, pos_args, kw_args, call_span,
+                                    );
                                 }
                             }
                         }
@@ -23966,7 +24693,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         if let Some(shape) = class_shape.clone() {
                             for (idx, arg) in pos_args.iter().enumerate() {
                                 if matches!(arg, Expr::Starred(_)) {
-                                    continue;
+                                    break;
                                 }
                                 if let Some(field_name) = positional_order.get(idx) {
                                     if let Some(field_ty) = shape.fields.get(field_name).cloned() {
@@ -24042,6 +24769,9 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                 check_nullable_receiver(c, &a.value, &recv);
             }
             let attr_name = a.attr.as_str();
+            if let Type::Class(name) | Type::Generic(name, _) = &recv {
+                c.seed_qualified_shape(name);
+            }
             if let Type::Class(name) = &recv {
                 if c.find_method(name, attr_name).is_none() {
                     if let Some(base) = c.newtypes.get(name).cloned() {
@@ -24084,7 +24814,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                 }
             }
             // Resolve attribute access on known class instances and TypeVar-bounded parameters.
-            if let Some(method_type) = builtin_generic_method(&recv, attr_name) {
+            if let Some(method_type) = builtin_generic_method(&c.unwrap_alias(&recv), attr_name) {
                 return method_type;
             }
             // Builtin generic heads (list / dict / set / tuple / str / bytes /
@@ -24164,9 +24894,8 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     // informative than the unqualified form.
                     // FINDINGS — gemini + codex review of v0.2.0.
                     let qualified = format!("{}.{}", mod_name, attr_name);
-                    if let Some(shape) = shapes.class_shapes.get(attr_name) {
-                        let shape = shape.clone();
-                        c.class_shapes.entry(qualified.clone()).or_insert(shape);
+                    if shapes.class_shapes.contains_key(attr_name) {
+                        c.seed_qualified_shape(&qualified);
                         if let Some(tps) = shapes.class_type_params.get(attr_name) {
                             let tps = tps.clone();
                             c.class_type_params.entry(qualified.clone()).or_insert(tps);
@@ -24188,8 +24917,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                         }
                         return Type::Class(qualified);
                     }
-                    if let Some(info) = shapes.function_arities.get(attr_name) {
-                        let info = info.clone();
+                    if let Some(info) = shapes.imported_function(mod_name, attr_name) {
                         // Use the introspected/annotated parameter and return
                         // types when present. They default to `Type::Unknown`
                         // (which accepts anything), so unannotated params stay
@@ -24301,8 +25029,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     // statically-missing attribute is NOT an error there.
                     if c.unsafe_depth == 0
                         && !attr_name.starts_with('_')
-                        && c.class_hierarchy_fully_known(class_name.as_str())
-                        && !c.class_defines_getattr(class_name.as_str())
+                        && c.class_member_missing(class_name.as_str(), attr_name)
                     {
                         let attr_start = a.attr.range.start().to_usize();
                         let attr_len = a
@@ -24409,8 +25136,7 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                     if !is_builtin_generic_head(class_name.as_str())
                         && c.unsafe_depth == 0
                         && !attr_name.starts_with('_')
-                        && c.class_hierarchy_fully_known(class_name.as_str())
-                        && !c.class_defines_getattr(class_name.as_str())
+                        && c.class_member_missing(class_name.as_str(), attr_name)
                     {
                         let attr_start = a.attr.range.start().to_usize();
                         let attr_len = a
@@ -24770,13 +25496,15 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
             Type::Generic("list".into(), vec![Type::union_of(elts)])
         }
         Expr::Tuple(t) => {
+            let expanded = expand_literal_call_spreads(&t.elts);
+            let values = expanded.as_deref().unwrap_or(&t.elts);
             // Fixed-length tuple: when the expected type is
             // `tuple[T1, T2, ...]` with the same arity, propagate each
             // slot's expected element type into the corresponding
             // literal element so nested empty literals / generic calls
             // pick up their type.
             let per_slot: Option<&Vec<Type>> = match expected {
-                Some(Type::Generic(h, a)) if h == "tuple" && a.len() == t.elts.len() => Some(a),
+                Some(Type::Generic(h, a)) if h == "tuple" && a.len() == values.len() => Some(a),
                 _ => None,
             };
             // Homogeneous variadic tuple expected: every slot inherits
@@ -24788,16 +25516,31 @@ fn infer_expr_ctx_inner(c: &mut Checker, expr: &Expr, expected: Option<&Type>) -
                 Some(Type::Generic(h, a)) if h == "tuple_variadic" && a.len() == 1 => Some(&a[0]),
                 _ => None,
             };
-            let elts: Vec<Type> = t
-                .elts
-                .iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    let hint = per_slot.map(|a| &a[i]).or(variadic_elem);
-                    infer_expr_ctx(c, e, hint)
-                })
-                .collect();
-            Type::Generic("tuple".into(), elts)
+            // A spread of a fixed tuple contributes all its slots. Other
+            // iterables have unknown length, even in a one-node `(*xs,)`.
+            let mut elts = Vec::with_capacity(values.len());
+            let mut dynamic = false;
+            for e in values {
+                if let Expr::Starred(star) = e {
+                    let ty = infer_expr(c, &star.value);
+                    match c.unwrap_alias(&ty) {
+                        Type::Generic(head, slots) if head == "tuple" => elts.extend(slots),
+                        // Keep a matching fixed annotation's slot expectation
+                        // for opaque spreads, as in `pair: tuple[int, int] =
+                        // (*xs, 1)`. Still check the known boundary values.
+                        _ if per_slot.is_some() => elts.push(Type::Unknown),
+                        _ => dynamic = true,
+                    }
+                } else {
+                    let hint = per_slot.and_then(|a| a.get(elts.len())).or(variadic_elem);
+                    elts.push(infer_expr_ctx(c, e, hint));
+                }
+            }
+            if dynamic {
+                Type::Generic("tuple_variadic".into(), vec![Type::Unknown])
+            } else {
+                Type::Generic("tuple".into(), elts)
+            }
         }
         Expr::Dict(d) => {
             // TypedDict-style match: when the expected type is a registered
@@ -25210,10 +25953,145 @@ fn infer_comprehension_generators(c: &mut Checker, generators: &[ruff_python_ast
     }
 }
 
-/// Recursively bind a comprehension `for` target to `elem_ty`. A bare
-/// `Name` binds directly; a tuple/list target (`for k, v in items`)
-/// distributes a fixed-arity tuple element type across its slots, falling
-/// back to `Unknown` per-slot when the element type isn't a matching tuple.
+/// Both fresh bindings and reassignments have the same unpacking shape.
+/// Only a fixed tuple proves a length. A starred target consumes the middle
+/// slots as a fresh list, leaving the suffix aligned with the tuple's end.
+fn unpack_sequence(c: &mut Checker, target: &Expr, elem_ty: &Type, reassign: bool) {
+    let visit = if reassign {
+        assign_unpacking_target
+    } else {
+        bind_unpacking_target
+    };
+    let targets = match target {
+        Expr::Tuple(t) => &t.elts,
+        Expr::List(l) => &l.elts,
+        _ => return,
+    };
+    let mut stars = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Expr::Starred(_)));
+    let star = stars.next().map(|(i, _)| i);
+    if let Some((_, extra)) = stars.next() {
+        // This is a Python syntax error, even in unsafe or a try block.
+        c.diagnostics.push_error(TycError::type_mismatch(
+            "at most one starred unpacking target",
+            "multiple starred targets",
+            &c.path,
+            c.source,
+            extra.range().start().to_usize(),
+            extra.range().len().to_usize(),
+        ));
+        for sub in targets {
+            visit(c, sub, &Type::Unknown);
+        }
+        return;
+    }
+    let required = targets.len() - usize::from(star.is_some());
+    let alternatives = match c.unwrap_alias(elem_ty) {
+        Type::Union(members) => members.iter().map(|m| c.unwrap_alias(m)).collect(),
+        other => vec![other],
+    };
+    // All members must be fixed tuples to prove an impossible shape.
+    // If any could fit, only use those alternatives for slot inference.
+    let mut choices = Vec::new();
+    let mut lengths = Vec::new();
+    for alt in &alternatives {
+        match alt {
+            Type::Generic(head, slots) if head == "tuple" => {
+                if slots.len() == required || (star.is_some() && slots.len() >= required) {
+                    choices.push(slots);
+                } else {
+                    lengths.push(slots.len());
+                }
+            }
+            _ => {
+                choices.clear();
+                lengths.clear();
+                break;
+            }
+        }
+    }
+    if choices.is_empty() && !lengths.is_empty() && c.unsafe_depth == 0 {
+        lengths.sort_unstable();
+        lengths.dedup();
+        let widths = lengths
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        let minimum = if star.is_some() { "at least " } else { "" };
+        let noun = if required == 1 { "value" } else { "values" };
+        let diagnostic = TycError::type_mismatch(
+            format!("{minimum}{required} {noun} to unpack"),
+            format!("tuple of length {widths}"),
+            &c.path,
+            c.source,
+            target.range().start().to_usize(),
+            target.range().len().to_usize(),
+        );
+        if frozen_context::failure_is_caught(c, target, "ValueError") {
+            c.diagnostics.push_warning(diagnostic);
+        } else {
+            c.diagnostics.push_error(diagnostic);
+        }
+    }
+    for (i, sub) in targets.iter().enumerate() {
+        if choices.is_empty() {
+            // Preserve the element type checked by a typed capture even
+            // when the length is dynamic. A failed fixed shape instead
+            // binds Unknown to avoid cascading slot errors.
+            let element = match (sub, alternatives.as_slice()) {
+                (Expr::Name(n), [source])
+                    if lengths.is_empty() && n.id.as_str().starts_with("__typhon_unpack_") =>
+                {
+                    iterable_element_type(source).unwrap_or(Type::Unknown)
+                }
+                _ => Type::Unknown,
+            };
+            visit(c, sub, &element);
+            continue;
+        }
+        if let Expr::Starred(rest) = sub {
+            let middle = choices
+                .iter()
+                .map(|slots| &slots[i..i + (slots.len() - required)]);
+            if matches!(rest.value.as_ref(), Expr::Tuple(_) | Expr::List(_)) {
+                // The intermediate list is itself being unpacked immediately.
+                // Retain its exact length for the nested pattern.
+                let shapes = middle
+                    .map(|s| Type::Generic("tuple".into(), s.to_vec()))
+                    .collect();
+                visit(c, &rest.value, &Type::union_of(shapes));
+                continue;
+            }
+            // Python allocates a fresh list here. Just as with a list
+            // literal, it can take the declared element type.
+            let expected = match rest.value.as_ref() {
+                Expr::Name(n) if reassign => c.env.lookup(n.id.as_str()).map(|b| &b.declared),
+                _ => None,
+            };
+            let middle = middle.flatten().cloned().collect::<Vec<_>>();
+            let element = container_expectation(c, expected, "list", 1)
+                .and_then(|mut args| args.pop())
+                .filter(|ty| middle.iter().all(|v| c.is_assignable(ty, v)))
+                .unwrap_or_else(|| Type::union_of(middle));
+            visit(c, &rest.value, &Type::Generic("list".into(), vec![element]));
+        } else {
+            let slots = choices.iter().map(|slots| {
+                if star.is_some_and(|pos| pos < i) {
+                    slots[slots.len() - (targets.len() - i)].clone()
+                } else {
+                    slots[i].clone()
+                }
+            });
+            visit(c, sub, &Type::union_of(slots.collect()));
+        }
+    }
+}
+
+/// Bind fresh names introduced by declarations, loops, comprehensions or
+/// context manager entry.
 fn bind_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
     match target {
         Expr::Name(n) => {
@@ -25229,21 +26107,7 @@ fn bind_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
                 from_unsafe: c.unsafe_depth > 0,
             });
         }
-        Expr::Tuple(t) => {
-            let slots: Option<&Vec<Type>> = match elem_ty {
-                Type::Generic(h, a) if h == "tuple" && a.len() == t.elts.len() => Some(a),
-                _ => None,
-            };
-            for (i, sub) in t.elts.iter().enumerate() {
-                let sub_ty = slots.map(|a| a[i].clone()).unwrap_or(Type::Unknown);
-                bind_unpacking_target(c, sub, &sub_ty);
-            }
-        }
-        Expr::List(l) => {
-            for sub in &l.elts {
-                bind_unpacking_target(c, sub, &Type::Unknown);
-            }
-        }
+        Expr::Tuple(_) | Expr::List(_) => unpack_sequence(c, target, elem_ty, false),
         _ => {}
     }
 }
@@ -25300,21 +26164,7 @@ fn assign_unpacking_target(c: &mut Checker, target: &Expr, elem_ty: &Type) {
             Some(path) => c.env.clear_attr_narrowing(&path),
             None => c.env.clear_attr_narrowings_of_field(a.attr.as_str(), ""),
         },
-        Expr::Tuple(t) => {
-            let slots: Option<&Vec<Type>> = match elem_ty {
-                Type::Generic(h, a) if h == "tuple" && a.len() == t.elts.len() => Some(a),
-                _ => None,
-            };
-            for (i, sub) in t.elts.iter().enumerate() {
-                let sub_ty = slots.map(|a| a[i].clone()).unwrap_or(Type::Unknown);
-                assign_unpacking_target(c, sub, &sub_ty);
-            }
-        }
-        Expr::List(l) => {
-            for sub in &l.elts {
-                assign_unpacking_target(c, sub, &Type::Unknown);
-            }
-        }
+        Expr::Tuple(_) | Expr::List(_) => unpack_sequence(c, target, elem_ty, true),
         _ => {}
     }
 }
@@ -26053,7 +26903,7 @@ fn check_match_exhaustiveness(
                 covered.insert(variant.as_str());
             }
         }
-        collect_matched_class_names(&case.pattern, &mut covered);
+        collect_matched_class_names(c, &case.pattern, &mut covered);
     }
 
     if has_wildcard {
@@ -26062,7 +26912,7 @@ fn check_match_exhaustiveness(
 
     let missing: Vec<&str> = variants
         .iter()
-        .filter(|v| !covered.contains(v.as_str()))
+        .filter(|v| !covered.contains(v.as_str()) && !cases_cover_fields(c, cases, v))
         .map(String::as_str)
         .collect();
 
@@ -26192,26 +27042,101 @@ fn check_isinstance_alias(c: &mut Checker, arg: &Expr) {
     }
 }
 
+fn flatten_pattern<'a>(p: &'a Pattern, out: &mut Vec<&'a Pattern>) {
+    match p {
+        Pattern::MatchAs(a) => match &a.pattern {
+            Some(inner) => flatten_pattern(inner, out),
+            None => out.push(p),
+        },
+        Pattern::MatchOr(o) => o.patterns.iter().for_each(|q| flatten_pattern(q, out)),
+        _ => out.push(p),
+    }
+}
+fn cases_cover_fields(c: &Checker, cases: &[MatchCase], name: &str) -> bool {
+    let mut flat = Vec::new();
+    for case in cases.iter().filter(|case| case.guard.is_none()) {
+        flatten_pattern(&case.pattern, &mut flat);
+    }
+    patterns_cover_fields(c, &flat, name, 0)
+}
+
+/// Prove coverage across all field combinations. Each row keeps the
+/// constraints from one arm together, including mixed keyword and positional
+/// patterns. An omitted field is unconstrained.
+fn patterns_cover_fields(c: &Checker, flat: &[&Pattern], name: &str, depth: usize) -> bool {
+    let Some(shape) = c.class_shapes.get(name) else {
+        return false;
+    };
+    let mut arms = Vec::new();
+    let mut fields = std::collections::BTreeSet::new();
+    for pattern in flat {
+        let Pattern::MatchClass(class) = pattern else {
+            continue;
+        };
+        if !matches!(class.cls.as_ref(), Expr::Name(n) if n.id.as_str() == name)
+            || class.arguments.patterns.len() > shape.field_order.len()
+        {
+            continue;
+        }
+        let mut arm = HashMap::new();
+        let mut valid = true;
+        for (field, pattern) in shape
+            .field_order
+            .iter()
+            .map(String::as_str)
+            .zip(&class.arguments.patterns)
+            .chain(
+                class
+                    .arguments
+                    .keywords
+                    .iter()
+                    .map(|kw| (kw.attr.as_str(), &kw.pattern)),
+            )
+        {
+            if !shape.fields.contains_key(field) || arm.insert(field, pattern).is_some() {
+                valid = false;
+                break;
+            }
+        }
+        if valid {
+            arm.retain(|_, pattern| !is_wildcard_pattern(pattern));
+            fields.extend(arm.keys().copied());
+            arms.push(arm);
+        }
+    }
+    let fields: Vec<_> = fields.into_iter().collect();
+    if fields.len() > 128 || arms.len().saturating_mul(fields.len()) > 65_536 {
+        return false;
+    }
+    let types: Vec<_> = fields
+        .iter()
+        .map(|name| shape.fields[*name].clone())
+        .collect();
+    let rows: Vec<Vec<_>> = arms
+        .iter()
+        .map(|arm| fields.iter().map(|name| arm.get(name).copied()).collect())
+        .collect();
+    // A single field can have deeper nested coverage (enums, literals,
+    // or more record patterns) than the product check can classify.
+    if let [ty] = types.as_slice() {
+        if rows.iter().any(|row| row[0].is_none()) {
+            return true;
+        }
+        let patterns: Vec<_> = rows.iter().filter_map(|row| row[0]).collect();
+        return missing_cases(c, &patterns, ty, depth + 1).is_some_and(|m| m.is_empty());
+    }
+    cover_pattern_columns(c, &rows, &types)
+}
+
 /// Pattern coverage of a closed type, for `match` exhaustiveness and
 /// `missing_return` (review 2026-10-03 §3.3). `Some(missing)` lists what of
 /// `ty` no pattern in `pats` matches — empty when they are exhaustive —
 /// and `None` when `ty` is not a set this check can decompose (an open
 /// `str` matched only by literals).
 ///
-/// Leaf user classes stay as lenient as the sealed-union check has always
-/// been: any class pattern naming the class (or a base) covers it,
-/// whatever its sub-patterns. Only `Ok` / `Err` payloads are followed into.
+/// A class pattern must cover its payload too. A field with a closed type
+/// can be covered by several arms together, e.g. Flag(True) and Flag(False).
 fn missing_cases(c: &Checker, pats: &[&Pattern], ty: &Type, depth: usize) -> Option<Vec<String>> {
-    fn flatten<'a>(p: &'a Pattern, out: &mut Vec<&'a Pattern>) {
-        match p {
-            Pattern::MatchAs(a) => match &a.pattern {
-                Some(inner) => flatten(inner, out),
-                None => out.push(p),
-            },
-            Pattern::MatchOr(o) => o.patterns.iter().for_each(|q| flatten(q, out)),
-            _ => out.push(p),
-        }
-    }
     fn class_name(p: &Pattern) -> Option<&str> {
         match p {
             Pattern::MatchClass(mc) => match mc.cls.as_ref() {
@@ -26238,7 +27163,7 @@ fn missing_cases(c: &Checker, pats: &[&Pattern], ty: &Type, depth: usize) -> Opt
     }
     let mut flat: Vec<&Pattern> = Vec::new();
     for p in pats {
-        flatten(p, &mut flat);
+        flatten_pattern(p, &mut flat);
     }
     if flat.iter().any(|p| is_wildcard_pattern(p)) {
         return Some(Vec::new());
@@ -26293,6 +27218,41 @@ fn missing_cases(c: &Checker, pats: &[&Pattern], ty: &Type, depth: usize) -> Opt
             };
             builtin_total(&flat, name).then(Vec::new)
         }
+        Type::Generic(head, _) if matches!(head.as_str(), "list" | "tuple_variadic") => Some(
+            if sequence_patterns_cover_all_lengths(flat.iter().copied())
+                || builtin_total(&flat, if head == "list" { "list" } else { "tuple" })
+            {
+                Vec::new()
+            } else {
+                vec![head.clone()]
+            },
+        ),
+        Type::Generic(head, elems) if head == "tuple" => {
+            let rows: Vec<_> = flat
+                .iter()
+                .filter_map(|pattern| {
+                    let Pattern::MatchSequence(sequence) = pattern else {
+                        return None;
+                    };
+                    if sequence.patterns.len() != elems.len()
+                        || sequence
+                            .patterns
+                            .iter()
+                            .any(|p| matches!(p, Pattern::MatchStar(_)))
+                    {
+                        return None;
+                    }
+                    Some(sequence.patterns.iter().map(Some).collect())
+                })
+                .collect();
+            Some(
+                if cover_pattern_columns(c, &rows, elems) || builtin_total(&flat, "tuple") {
+                    Vec::new()
+                } else {
+                    vec![head.clone()]
+                },
+            )
+        }
         Type::Generic(h, args) if h == "Result" && args.len() == 2 => {
             let mut missing = result_half(c, &flat, "Ok", &args[0], depth);
             missing.extend(result_half(c, &flat, "Err", &args[1], depth));
@@ -26341,17 +27301,18 @@ fn missing_cases(c: &Checker, pats: &[&Pattern], ty: &Type, depth: usize) -> Opt
                 }
                 return None;
             }
-            if !c.class_shapes.contains_key(name) {
-                return None;
-            }
             let covered = flat.iter().any(|p| {
-                class_name(p).is_some_and(|n| n == name || c.class_inherits_from(name, n))
-            });
-            Some(if covered {
-                Vec::new()
+                class_name(p).is_some_and(|n| {
+                    (n == name || c.class_inherits_from(name, n)) && pattern_covers_class(c, p, n)
+                })
+            }) || patterns_cover_fields(c, &flat, name, depth);
+            if covered {
+                Some(Vec::new())
+            } else if c.class_shapes.contains_key(name) {
+                Some(vec![name.to_owned()])
             } else {
-                vec![name.to_owned()]
-            })
+                None
+            }
         }
         _ => None,
     }
@@ -26360,8 +27321,7 @@ fn missing_cases(c: &Checker, pats: &[&Pattern], ty: &Type, depth: usize) -> Opt
 /// The `Ok` or `Err` half of a `Result` coverage check: `[ctor]` when no
 /// arm matches that constructor at all, `ctor(<missing>)` for the parts of
 /// the payload type `inner` its arms leave out, nothing when they cover it
-/// — or when `inner` is an open type the payload patterns cannot be checked
-/// against (the arms are then trusted, as before).
+/// An unmodelled restriction leaves the constructor uncovered.
 fn result_half(
     c: &Checker,
     flat: &[&Pattern],
@@ -26371,7 +27331,6 @@ fn result_half(
 ) -> Vec<String> {
     let field = if ctor == "Ok" { "value" } else { "error" };
     let mut subs: Vec<&Pattern> = Vec::new();
-    let mut any = false;
     for p in flat {
         let Pattern::MatchClass(mc) = p else {
             continue;
@@ -26382,7 +27341,6 @@ fn result_half(
         if n.id.as_str() != ctor {
             continue;
         }
-        any = true;
         match (
             mc.arguments.patterns.first(),
             mc.arguments
@@ -26396,12 +27354,12 @@ fn result_half(
             (None, None) => return Vec::new(),
         }
     }
-    if !any {
+    if subs.is_empty() {
         return vec![ctor.to_owned()];
     }
     match missing_cases(c, &subs, inner, depth + 1) {
         Some(m) => m.into_iter().map(|x| format!("{ctor}({x})")).collect(),
-        None => Vec::new(),
+        None => vec![ctor.to_owned()],
     }
 }
 
@@ -26840,22 +27798,28 @@ fn is_wildcard_pattern(pattern: &Pattern) -> bool {
 /// Collect the class names matched by `PatternMatchClass` nodes in a pattern,
 /// recursing through wrapper forms (`MatchAs`, `MatchOr`) so that patterns
 /// like `case Circle() as c:` count as covering the `Circle` variant.
-fn collect_matched_class_names<'a>(pattern: &'a Pattern, covered: &mut HashSet<&'a str>) {
+fn collect_matched_class_names<'a>(
+    c: &Checker,
+    pattern: &'a Pattern,
+    covered: &mut HashSet<&'a str>,
+) {
     match pattern {
         Pattern::MatchClass(mc) => {
             if let Expr::Name(n) = mc.cls.as_ref() {
-                covered.insert(n.id.as_str());
+                if pattern_covers_class(c, pattern, n.id.as_str()) {
+                    covered.insert(n.id.as_str());
+                }
             }
         }
         // `case Circle() as c:` — unwrap the alias and count the inner class.
         Pattern::MatchAs(a) => {
             if let Some(inner) = &a.pattern {
-                collect_matched_class_names(inner, covered);
+                collect_matched_class_names(c, inner, covered);
             }
         }
         Pattern::MatchOr(o) => {
             for p in &o.patterns {
-                collect_matched_class_names(p, covered);
+                collect_matched_class_names(c, p, covered);
             }
         }
         _ => {}
@@ -27477,6 +28441,157 @@ mod tests {
             &prep.frozen_class_lines,
             &prep.impl_distributed_lines,
         )
+    }
+
+    #[test]
+    fn class_payload_coverage_keeps_field_constraints_together() {
+        let src = r#"
+class A:
+    x: bool
+    y: bool
+class B:
+    pass
+type AB = A | B
+def label(x: AB) -> str:
+    let text: str
+    match x:
+        case A(True, True): text = "tt"
+        case A(x=True, y=False): text = "tf"
+        case A(False, y=True): text = "ft"
+        case A(False, False): text = "ff"
+        case B(): text = "b"
+    return text
+"#;
+        let d = check(src);
+        assert!(!d.has_errors(), "{d:?}");
+        let bad = check(&src.replace("        case A(False, False): text = \"ff\"\n", ""));
+        assert!(
+            bad.errors()
+                .iter()
+                .any(|e| matches!(e, TycError::NonExhaustiveMatch { .. })),
+            "{bad:?}"
+        );
+        assert!(
+            bad.errors()
+                .iter()
+                .any(|e| matches!(e, TycError::UseOfUninitialised { .. })),
+            "{bad:?}"
+        );
+    }
+
+    #[test]
+    fn result_payload_requires_actual_sequence_coverage() {
+        let src = r#"
+type Packet = list[int]
+type Outcome = Result[Packet, str]
+def label(x: Outcome) -> str:
+    let text: str
+    match x:
+        case Ok([]): text = "empty"
+        case Err(_): text = "error"
+    return text
+"#;
+        let d = check(src);
+        assert!(
+            d.errors()
+                .iter()
+                .any(|e| matches!(e, TycError::UseOfUninitialised { .. })),
+            "{d:?}"
+        );
+        let d = check(&src.replace(
+            "        case Err",
+            "        case Ok([_, *rest]): text = \"nonempty\"\n        case Err",
+        ));
+        assert!(!d.has_errors(), "{d:?}");
+    }
+
+    #[test]
+    fn aliased_dict_methods_use_the_same_default_types() {
+        let src =
+            "type Names[K] = dict[K, str]\ndef f(names: Names[int]) -> str:\n    return names.";
+        for call in ["setdefault(1)", "setdefault(1, 42)", "pop(1, None)"] {
+            let d = check(&format!("{src}{call}.upper()\n"));
+            assert!(d.has_errors(), "accepted {call}");
+        }
+        for call in ["setdefault(1, 'guest')", "pop(1, 'guest')"] {
+            let d = check(&format!("{src}{call}.upper()\n"));
+            assert!(!d.has_errors(), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn constrained_class_patterns_do_not_initialize_a_let_on_every_path() {
+        let src = r#"
+class A:
+    n: int
+class B:
+    name: str
+type AB = A | B
+
+def label(x: AB) -> str:
+    let s: str
+    match x:
+        case A(1): s = "one"
+        case B(_): s = "other"
+    return s
+"#;
+        for pat in ["A(1)", "A(n=1)", "A(1) | A(2)"] {
+            let d = check(&src.replace("A(1)", pat));
+            assert!(
+                d.errors()
+                    .iter()
+                    .any(|e| matches!(e, TycError::NonExhaustiveMatch { .. })),
+                "{d:?}"
+            );
+            assert!(
+                d.errors()
+                    .iter()
+                    .any(|e| matches!(e, TycError::UseOfUninitialised { .. })),
+                "{d:?}"
+            );
+        }
+        let both = src
+            .replace("n: int", "n: bool")
+            .replace("A(1)", "A(True) | A(n=False)");
+        assert!(!check(&both).has_errors(), "{:?}", check(&both));
+        for pat in ["A(_)", "A(value)", "A(n=value)"] {
+            assert!(!check(&src.replace("A(1)", pat)).has_errors(), "{pat}");
+        }
+    }
+
+    #[test]
+    fn container_defaults_iterators_and_read_views_respect_element_types() {
+        for src in [
+            "def f(d: dict[int, str]) -> str:\n    return d.setdefault(1).upper()\n",
+            "def f(d: dict[int, str]) -> str:\n    return d.pop(1, None).upper()\n",
+            "def f(d: dict[int, str]) -> None:\n    d.setdefault(1, 42)\n",
+            "def f(names: list[str]) -> None:\n    names.extend([None])\n",
+            "from typing import Sequence\ndef f(x: tuple[str, int]) -> Sequence[str]:\n    return x\n",
+            "from typing import Iterator\ndef f(x: str) -> Iterator[str]:\n    return x\n",
+            "from typing import Iterator\ndef f(x: bytes) -> Iterator[int]:\n    return x\n",
+        ] {
+            assert!(check(src).has_errors(), "accepted {src}");
+        }
+        let d = check(
+            r#"
+from typing import Sequence, Iterable, Mapping
+def integers(xs: list[int], d: Mapping[int, str]) -> None:
+    xs.extend(range(3))
+    xs.extend(d)
+    xs.extend(b"abc")
+def upper(name: str) -> str:
+    return name.upper()
+def safe(d: dict[int, str], names: list[str], xs: tuple[str, str]) -> str:
+    names.extend(xs)
+    names.extend("ab")
+    let view: Sequence[str] = xs
+    let keys: Iterable[int] = d
+    return d.pop(1, "guest").upper() + d.setdefault(1, "guest") + d.pop(2)
+def nullable(d: dict[int, str?]) -> str?:
+    return d.setdefault(1)
+"#,
+        );
+        assert!(!d.has_errors(), "{d:?}");
     }
 
     /// Like `check`, but feeds the resolver the same `ResolveOptions`
@@ -29033,6 +30148,218 @@ render(title=1)
     }
 
     #[test]
+    fn unpack_fixed_tuples_checks_each_target_shape_once() {
+        for src in [
+            "for a, b, c in [(1, 2), (\"x\", \"y\")]:\n    print(a, b, c)\n",
+            "let first, *(x, y), last = (1, 2, 3)\n",
+            "def read(row: tuple[int] | tuple[int, int, int]) -> None:\n    let a, b = row\n",
+            "def read(row: tuple[int] | tuple[int, int]) -> None:\n    let a, *mid, b, c = row\n",
+            "def read(row: tuple[str, tuple[int] | tuple[int, int]]) -> None:\n    let k, (a, b, c) = row\n",
+            "let (key, value) = (\"size\", 1, True)\n",
+            "mut a: int = 0\nmut b: int = 0\na, b = (1,)\n",
+            "let first, *middle, last = (0,)\n",
+            "let [a, b] = (1, 2, 3)\n",
+            "def read(rows: list[tuple[str, tuple[int, int]]]) -> None:\n    for name, (x, y, z) in rows:\n        print(name, x, y, z)\n",
+            "type Pair = tuple[int, str]\ndef read(rows: list[Pair]) -> None:\n    print([a for a, b, c in rows])\n",
+            "def read(pair: tuple[int, int]) -> None:\n    let a, b = (*pair, 3)\n",
+            "class Pair:\n    pass\nimpl Pair:\n    def __enter__(self) -> tuple[int, int]:\n        return (1, 2)\n    def __exit__(self, a: object, b: object, c: object) -> None:\n        pass\nwith Pair() as (x, y, z):\n    print(x, y, z)\n",
+        ] {
+            let d = check(src);
+            assert_eq!(d.errors().len(), 1, "{src}: {:?}", d.errors());
+            assert!(d.errors()[0].to_string().contains("to unpack"), "{src}: {:?}", d.errors());
+        }
+    }
+
+    #[test]
+    fn unpack_rejects_multiple_stars_per_pattern_even_for_dynamic_lengths() {
+        for src in [
+            "let a, *b, *c = (1, 2, 3)\n",
+            "def run(rows: list[list[int]]) -> None:\n    for a, *b, *c in rows:\n        print(a, b, c)\n",
+        ] {
+            let d = check(src);
+            assert!(d.errors().iter().any(|e| e.to_string().contains("multiple starred targets")), "{src}: {:?}", d.errors());
+        }
+        let d = check("let (x, *y), *extra = ((1, 2), 3, 4)\n");
+        assert!(!d.has_errors(), "{:?}", d.errors());
+    }
+
+    #[test]
+    fn unpack_fixed_tuples_aligns_prefix_rest_and_suffix() {
+        let d = check(
+            r#"
+let first, *middle, last = (1, "x", "y", True)
+let n: int = first
+let names: list[str] = middle
+let flag: bool = last
+mut rest: list[object] = []
+mut end: int = 0
+*rest, end = ("x", 1)
+*rest, end = (1,)
+let a, b, c = (0, *(1, 2))
+"#,
+        );
+        assert!(!d.has_errors(), "{:?}", d.errors());
+
+        for src in [
+            "let first, *middle, last = (1, 2, 3, \"four\")\nlet n: int = last\n",
+            "let first, *middle, last = (1, \"two\", 3)\nlet n: int = middle[0]\n",
+        ] {
+            assert!(check(src).has_errors(), "{src}");
+        }
+    }
+
+    #[test]
+    fn unpack_unknown_lengths_stay_permissive() {
+        let d = check(
+            r#"
+import asyncio
+from typing import Any
+def unpack(xs: list[int], row: tuple[int, ...], dynamic: Any) -> None:
+    let a, b = xs
+    let c, d = row
+    let e, f = dynamic
+    let g, h = (*xs,)
+    let i, j = tuple(xs)
+    let pair: tuple[int, int] = (*xs, 1)
+def display[*Ts](row: tuple[*Ts]) -> None:
+    let a, b = row
+    print(a, b)
+from typing import Unpack
+def show[*Ts](row: tuple[Unpack[Ts]]) -> None:
+    let a, b = row
+    print(a, b)
+show((1, 2))
+def pair(row: tuple[int] | tuple[str, str]) -> None:
+    let a, b = row
+    print(a, b)
+def columns(rows: list[list[int]]) -> None:
+    for x, y in zip(*rows):
+        print(x, y)
+async def wait(tasks: list[Any]) -> None:
+    let left, right = await asyncio.gather(*tasks)
+    print(left, right)
+"#,
+        );
+        assert!(!d.has_errors(), "{:?}", d.errors());
+        let bad = check(
+            "def read(xs: list[int]) -> None:\n    let pair: tuple[int, int] = (*xs, \"bad\")\n",
+        );
+        assert!(bad.has_errors());
+    }
+
+    #[test]
+    fn unpack_and_with_caught_failures_are_warnings() {
+        let d = check(
+            r#"
+try:
+    let a, b = (0,)
+except ValueError:
+    pass
+try:
+    with False:
+        pass
+except TypeError:
+    pass
+"#,
+        );
+        assert!(!d.has_errors(), "{:?}", d.errors());
+        assert!(d
+            .warnings()
+            .iter()
+            .any(|e| matches!(e, TycError::TypeMismatch { .. })));
+        assert!(d
+            .warnings()
+            .iter()
+            .any(|e| matches!(e, TycError::NotAContextManager { .. })));
+    }
+
+    #[test]
+    fn with_rejects_concrete_non_managers() {
+        for src in [
+            "def run(ready: bool) -> None:\n    with ready:\n        pass\n",
+            "type Count = int\ndef run(n: Count) -> None:\n    with n:\n        pass\n",
+            "with 1 < 2:\n    pass\n",
+            "with None:\n    pass\n",
+            "with (\"x\", 3) as pair:\n    pass\n",
+            "def run(value: int | str) -> None:\n    with value:\n        pass\n",
+            "class Box[T]:\n    value: T\ndef run(box: Box[int]) -> None:\n    with box:\n        pass\n",
+            "async def run(xs: list[int]) -> None:\n    async with xs:\n        pass\n",
+        ] {
+            let d = check(src);
+            assert!(d.errors().iter().any(|e| matches!(e, TycError::NotAContextManager { .. })), "{src}: {:?}", d.errors());
+        }
+    }
+
+    #[test]
+    fn with_rejects_mismatched_protocols_and_nonawaitable_results() {
+        for (src, detail) in [
+            ("class Half:\n    pass\nimpl Half:\n    def __enter__(self) -> int: return 1\ndef run(cm: Half | bool) -> None:\n    with cm:\n        pass\n", "no member"),
+            ("class Guard:\n    pass\nimpl Guard:\n    def __enter__(self, n: int) -> int: return n\n    def __exit__(self, *args: object) -> None: pass\nwith Guard():\n    pass\n", "0 positional"),
+            ("class Guard:\n    pass\nimpl Guard:\n    def __enter__(self) -> int: return 1\n    def __exit__(self) -> None: pass\nwith Guard():\n    pass\n", "3 positional"),
+            ("class Guard:\n    pass\nimpl Guard:\n    async def __aenter__(self) -> int: return 1\n    def __aexit__(self, *args: object) -> bool: return False\nasync def run() -> None:\n    async with Guard():\n        pass\n", "not awaitable"),
+            ("from contextlib import contextmanager\nfrom typing import Iterator\n@contextmanager\ndef acquire() -> Iterator[int]:\n    yield 1\nasync def run() -> None:\n    async with acquire():\n        pass\n", "__aenter__"),
+            ("from contextlib import asynccontextmanager\nfrom typing import AsyncIterator\n@asynccontextmanager\nasync def acquire() -> AsyncIterator[int]:\n    yield 1\nwith acquire():\n    pass\n", "__enter__"),
+        ] {
+            let d = check(src);
+            assert!(d.errors().iter().any(|e| matches!(e, TycError::NotAContextManager { .. }) && e.to_string().contains(detail)), "{src}: {:?}", d.errors());
+        }
+    }
+
+    #[test]
+    fn with_accepts_async_factories_and_bound_optional_parameters() {
+        let d = check(
+            r#"
+from contextlib import contextmanager, asynccontextmanager
+from typing import Iterator, AsyncIterator
+class Pool:
+    pass
+impl Pool:
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[int]:
+        yield 1
+class Guard:
+    pass
+impl Guard:
+    def __enter__(self, n: int = 1) -> int: return n
+    def __exit__(self, *args: object) -> None: pass
+@contextmanager
+def acquire() -> Iterator[int]:
+    yield 1
+async def run(pool: Pool) -> None:
+    async with pool.acquire() as value:
+        print(value)
+    with acquire(), Guard():
+        pass
+"#,
+        );
+        assert!(!d.has_errors(), "{:?}", d.errors());
+    }
+
+    #[test]
+    fn with_keeps_opaque_comparisons_and_dynamic_protocols_permissive() {
+        let d = check(
+            r#"
+from typing import Any, Iterator
+from contextlib import contextmanager
+@contextmanager
+def opened() -> Iterator[int]:
+    yield 1
+def run(obj: Any, other: Any | str) -> None:
+    let result = obj == 1
+    with obj == 1:
+        pass
+    with result:
+        pass
+    with other:
+        pass
+    with opened() as n:
+        print(n)
+"#,
+        );
+        assert!(!d.has_errors(), "{:?}", d.errors());
+    }
+
+    #[test]
     fn with_requires_context_manager_protocol() {
         // `with X` on a local class lacking __enter__/__exit__, and
         // `async with X` on a sync-only CM, are rejected.
@@ -29585,6 +30912,28 @@ async def partial(tasks: list[Awaitable[int]]) -> list[object]:
                 .iter()
                 .any(|e| matches!(e, TycError::TypeMismatch { .. })),
             "gather must retain the task result type: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn gather_literal_spreads_keep_the_list_and_element_types() {
+        let src = r#"
+from typing import Awaitable
+
+async def collect(a: Awaitable[int], b: Awaitable[int]) -> list[int]:
+    return await asyncio.gather(*[a, b])
+
+async def empty() -> list[int]:
+    return await asyncio.gather(*())
+"#;
+        let d = check(src);
+        assert!(!d.has_errors(), "{d:?}");
+        let bad = check(&src.replacen("-> list[int]", "-> list[str]", 1));
+        assert!(
+            bad.errors()
+                .iter()
+                .any(|e| matches!(e, TycError::TypeMismatch { .. })),
+            "{bad:?}"
         );
     }
 
@@ -31424,12 +32773,7 @@ let p: Point = Point(1, 2, 3)
     }
 
     #[test]
-    fn ctor_positional_kwarg_conflict_falls_back_to_arg_count() {
-        // `Point(1, x=2)` double-binds `x` (positionally + by kwarg);
-        // `check_arity_with_info` returns `ArityCheck::Other`, but
-        // suggesting "missing `y`" would send the user the wrong
-        // fix. The named-missing diagnostic must defer to
-        // `wrong_args` here. PR-#90 codex review.
+    fn ctor_positional_kwarg_conflict_names_the_duplicate_parameter() {
         let src = "\
 class Point:
     x: int
@@ -31438,18 +32782,69 @@ class Point:
 let p: Point = Point(1, x=2)
 ";
         let d = check(src);
-        assert!(d.has_errors(), "double-bound positional must error");
-        let msg = format!("{}", d.errors()[0]);
         assert!(
-            !msg.contains("missing required argument"),
-            "conflict must not be reported as missing-field: {msg}"
+            matches!(d.errors(), [TycError::DuplicateArgument { param, .. }] if param == "x"),
+            "{:?}",
+            d.errors()
         );
     }
 
     #[test]
-    fn fn_positional_kwarg_conflict_falls_back_to_arg_count() {
-        // Same shape as the ctor case but for a free function:
-        // `f(1, a=2)` for `def f(a, b)`.
+    fn positional_spreads_preserve_runtime_binding() {
+        let src = "\
+def greet(age: int, name: str) -> str:
+    return name
+
+def call(ages: list[int]) -> str:
+    return greet(*ages, \"Ada\")
+
+def named(name: str, /, **meta: str) -> str:
+    return name
+
+print(named(*(\"Ada\",), name=\"label\"))
+";
+        let d = check(src);
+        assert!(!d.has_errors(), "{:?}", d.errors());
+    }
+
+    #[test]
+    fn union_methods_keep_positional_only_names_available_in_keywords() {
+        let src = r#"
+class A:
+    pass
+class B:
+    pass
+impl A:
+    def text(self, value: int, /, **options: str) -> str:
+        return options["value"]
+impl B:
+    def text(self, value: int, /, **options: str) -> str:
+        return options["value"]
+def render(x: A | B) -> str:
+    return x.text(1, **{"value": "tag"})
+assert render(A()) == "tag"
+"#;
+        let d = check_full(src);
+        assert!(!d.has_errors(), "{:?}", d.errors());
+    }
+
+    #[test]
+    fn none_is_valid_for_dynamic_parameters() {
+        let src = "\
+from typing import Any
+
+def consume(value: Any, *, option: Any) -> None:
+    pass
+
+consume(None, option=None)
+consume(value=None, option=None)
+";
+        let d = check(src);
+        assert!(!d.has_errors(), "{:?}", d.errors());
+    }
+
+    #[test]
+    fn fn_positional_kwarg_conflict_names_the_duplicate_parameter() {
         let src = "\
 def f(a: int, b: int) -> int:
     return a + b
@@ -31457,11 +32852,10 @@ def f(a: int, b: int) -> int:
 let r: int = f(1, a=2)
 ";
         let d = check(src);
-        assert!(d.has_errors(), "double-bound positional must error");
-        let msg = format!("{}", d.errors()[0]);
         assert!(
-            !msg.contains("missing required argument"),
-            "conflict must not be reported as missing-arg: {msg}"
+            matches!(d.errors(), [TycError::DuplicateArgument { param, .. }] if param == "a"),
+            "{:?}",
+            d.errors()
         );
     }
 
@@ -40402,6 +41796,87 @@ def lift(fx: Functor[list]) -> None:
     }
 
     #[test]
+    fn factory_members_use_the_declaring_class_and_its_inherited_surface() {
+        let external = cross_module_qualified_external(
+            "\
+class Base:
+    version: ClassVar[int] = 1
+    label: str
+    def read(self) -> str: ...
+class Row(Base):
+    pass
+impl Row:
+    def reset(self) -> None:
+        self.cached = True
+def row() -> producer.Row: ...
+def other() -> Row: ...
+",
+        );
+        let d = check_consumer(
+            "\
+import producer
+def main() -> None:
+    let row = producer.row()
+    print(row.version, row.label, row.read(), row.cached)
+    row.reset()
+    row.reed()
+    print(producer.other().lable)
+",
+            &external,
+        );
+        let missing: Vec<&str> = d
+            .errors()
+            .iter()
+            .filter_map(|e| match e {
+                TycError::AttributeNotFound { attr, .. } => Some(attr.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(missing, ["reed", "lable"], "{:?}", d.errors());
+        assert_eq!(d.errors().len(), 2);
+    }
+
+    #[test]
+    fn factory_members_stay_open_on_dynamic_or_incomplete_shapes() {
+        let mut external = cross_module_qualified_external(
+            "\
+class Dynamic:
+    def __getattr__(self, name: str) -> object: ...
+class Proxy(Dynamic):
+    pass
+class OpaqueName:
+    pass
+class Adapter(UnknownBase):
+    pass
+class Incomplete:
+    pass
+def proxy() -> producer.Proxy: ...
+def adapt() -> producer.Adapter: ...
+def partial() -> producer.Incomplete: ...
+def opaque() -> Any: ...
+",
+        );
+        let producer = std::sync::Arc::make_mut(&mut external.by_module)
+            .get_mut("producer")
+            .unwrap();
+        producer.class_shapes.get_mut("Incomplete").unwrap().partial = true;
+        let d = check_consumer(
+            "\
+import producer
+from external import OpaqueName
+def main(value: OpaqueName) -> None:
+    print(value.plugin_field)
+    print(producer.proxy().from_plugin)
+    producer.adapt().inherited()
+    producer.partial().unlisted()
+    producer.opaque().whatever()
+",
+            &external,
+        );
+        assert!(!d.has_errors(), "{:?}", d.errors());
+    }
+
+    #[test]
     fn cross_module_qualified_covariant_generic_accepts_upcast() {
         // C2 FALSE POSITIVE CLOSED: a covariant generic imported via a
         // bare `import producer` and used qualified
@@ -43760,8 +45235,18 @@ print(render(["a"]))
             assert!(d.errors().is_empty(), "{:?}", errors_of(&d));
 
             let d = check("def f(x: int) -> int:\n    return x\nprint(f(*(), 1, x=2))\n");
-            assert!(has_error(&d, arg_count), "{:?}", errors_of(&d));
+            assert!(
+                matches!(d.errors(), [TycError::DuplicateArgument { param, .. }] if param == "x"),
+                "{:?}",
+                errors_of(&d)
+            );
             let d = check("def f(x: int) -> int:\n    return x\nprint(f(*(), 'bad'))\n");
+            assert!(has_error(&d, mismatch), "{:?}", errors_of(&d));
+            // A dynamic spread cannot hide an explicit value that can
+            // only bind to the variadic tail.
+            let d = check(
+                "def f(first: int, *tail: int) -> None:\n    pass\ndef g(xs: list[int]) -> None:\n    f(*xs, 1, 'bad')\n",
+            );
             assert!(has_error(&d, mismatch), "{:?}", errors_of(&d));
         }
 

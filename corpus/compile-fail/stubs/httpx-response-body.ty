@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `bytes`, found `str`
+
+import httpx
+
+let client = httpx.Client(base_url="https://example.invalid")
+# fix: let payload: bytes = client.get("/records").content
+let payload: bytes = client.get("/records").text

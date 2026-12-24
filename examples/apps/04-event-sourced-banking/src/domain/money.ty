@@ -43,10 +43,10 @@ pub def is_non_negative(a: Money) -> bool:
 
 pub def format_money(amount: Money, ccy: Currency) -> str:
     let raw: int = int(amount)
-    let major: int = raw // 100
+    let major: int = abs(raw) // 100
     let minor: int = abs(raw) % 100
     let sign: str = "-" if raw < 0 else ""
-    return f"{sign}{abs(major)}.{minor:02d} {str(ccy)}"
+    return f"{sign}{major}.{minor:02d} {str(ccy)}"
 
 
 pub def convert(amount: Money, from_ccy: Currency, to_ccy: Currency) -> Result[Money, FxError]:

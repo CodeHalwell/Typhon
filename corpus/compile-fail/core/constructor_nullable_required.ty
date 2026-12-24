@@ -1,0 +1,10 @@
+# expect: tyc::missing_argument
+# message: `Account`: `alias`
+
+class Account:
+    name: str
+    alias: str?
+
+
+# fix: let user: Account = Account("Ada", alias=None)
+let user: Account = Account("Ada")

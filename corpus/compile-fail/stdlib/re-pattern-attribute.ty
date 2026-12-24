@@ -1,0 +1,6 @@
+# expect: ty::missing-attribute
+# message: has no attribute `group`
+import re
+
+# fix: let count = re.compile("x").groups
+let count = re.compile("x").group()

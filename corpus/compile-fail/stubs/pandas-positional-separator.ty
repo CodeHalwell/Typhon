@@ -1,0 +1,7 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `pandas.read_csv`
+
+import pandas as pd
+
+# fix: let fields = pd.read_csv("report.tsv", sep="\t")
+let fields = pd.read_csv("report.tsv", "\t")

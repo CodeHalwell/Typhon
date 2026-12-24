@@ -1,28 +1,3 @@
-# scripts/valid-corpus-baseline.txt
-#
-# Known VM <-> CPython divergences over corpus/valid (the valid-programs
-# corpus, W6-18). Gated by the valid-corpus CI job:
-#     scripts/vm-differential.sh --scope valid \
-#         --baseline scripts/valid-corpus-baseline.txt
-# Each line is a unit id (a corpus/valid/*.ty path) whose `tyc run` output
-# does NOT match `tyc build` + python3.13.
-#
-# Same contract as scripts/differential-baseline.txt: EVERY line here is a
-# bug, the gate fails on a NEW divergence and equally on a listed unit that
-# stops diverging, so the list can only shrink. Triage a single entry with:
-#     scripts/vm-differential.sh --scope valid \
-#         --baseline scripts/valid-corpus-baseline.txt --filter '<unit>' --keep
-# then diff cpy.out / vm.out (and read vm.err) in the kept workdir.
-#
-# Unlike the main baseline this corpus is stdlib-only, so no third-party
-# runtime packages are needed to verify it — but each unit's classification
-# (ok / diverge / vacuous) still depends on which stdlib C-accelerator
-# modules the ambient python3.13 and the VM model (_string is imported by
-# string.ty; heapq.ty prefers _heapq when importable).
-#
-# Seeded 2026-10-03 against tyc 1.0.0-alpha.9.
-#
-# (corpus/valid/textwrap.ty was seeded here for the VM's missing
-# `dict.fromkeys`; it imports `re`, so since W5-13 plain `tyc run` takes the
-# compiled path for it and it no longer diverges. The VM gap is tracked
-# separately.)
+# The valid corpus requires exit 0 and matching stdout for every unit.
+# Keep this file empty apart from comments. Inspect a failure with
+# scripts/vm-differential.sh --scope valid --baseline scripts/valid-corpus-baseline.txt --keep

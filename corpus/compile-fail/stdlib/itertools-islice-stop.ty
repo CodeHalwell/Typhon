@@ -1,0 +1,6 @@
+# expect: ty::no-matching-overload
+# message: constructor `islice.__new__`
+from itertools import islice
+
+# fix: let first_two = islice([1, 2, 3], 2)
+let first_two = islice([1, 2, 3])

@@ -1,0 +1,13 @@
+# expect: tyc::type_mismatch
+# message: expected `httpx.Request | None`
+# dependencies: httpx
+# run: offline
+
+from httpx import URL as Address, Request as Req, Response as Reply
+
+let dest: Address = Address("https://example.test")
+let request: Req = Req("GET", dest)
+# fix: let reply: Reply = Reply(200, request=request)
+let reply: Reply = Reply(200, request=dest)
+let final_url: Address = reply.url
+assert final_url == dest

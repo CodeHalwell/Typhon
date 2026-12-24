@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: function `reader`
+import csv
+
+# fix: let rows = csv.reader(["a,b", "c,d"])
+let rows = csv.reader([1, 2])

@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `load`: `Loader`
+# dependencies: PyYAML
+
+from yaml import load, SafeLoader
+
+# fix: load("value: 1", Loader=SafeLoader)
+load("value: 1")

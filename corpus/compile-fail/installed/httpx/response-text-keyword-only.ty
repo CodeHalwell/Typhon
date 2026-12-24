@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `Response`: expected 1, got 2
+# dependencies: httpx
+
+from httpx import Response
+
+# fix: Response(200, text="OK")
+Response(200, "OK")

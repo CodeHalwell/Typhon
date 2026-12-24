@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'dayz' to `relativedelta`
+# dependencies: python-dateutil
+
+from dateutil.relativedelta import relativedelta
+
+# fix: relativedelta(days=3)
+relativedelta(dayz=3)

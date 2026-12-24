@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `zeros`: `shape`
+# dependencies: numpy
+# run: offline
+
+from numpy import zeros
+
+# fix: assert zeros((2, 3)).shape == (2, 3)
+zeros()

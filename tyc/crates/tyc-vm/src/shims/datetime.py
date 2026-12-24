@@ -1,6 +1,7 @@
 # VM `datetime` module, in the dialect the tree-walking VM interprets.
 # Ported from CPython's pure-Python `_pydatetime`; validated against the real
 # module (see validate_dt.py). The VM's local time zone is UTC.
+import operator as _operator
 import time as _time
 
 MINYEAR = 1
@@ -66,17 +67,26 @@ def _ord2ymd(n):
     return (year, month, n + 1)
 
 
+def _date_index(value):
+    # CPython uses the index protocol, then stores an ordinary int,
+    # including for bool and IntEnum arguments.
+    result = _operator.index(value)
+    if not isinstance(result, int):
+        raise TypeError("__index__ returned non-int (type %s)" % type(result).__name__)
+    return int(result)
+
+
 def _check_date_fields(year, month, day):
-    if not isinstance(year, int) or isinstance(year, bool):
-        raise TypeError("'%s' object cannot be interpreted as an integer" % type(year).__name__)
-    if not isinstance(month, int) or not isinstance(day, int):
-        raise TypeError("an integer is required")
+    year = _date_index(year)
+    month = _date_index(month)
+    day = _date_index(day)
     if not MINYEAR <= year <= MAXYEAR:
         raise ValueError("year %d is out of range" % year)
     if not 1 <= month <= 12:
         raise ValueError("month must be in 1..12")
     if not 1 <= day <= _days_in_month(year, month):
         raise ValueError("day is out of range for month")
+    return year, month, day
 
 
 def _check_time_fields(hour, minute, second, microsecond, fold):
@@ -644,7 +654,7 @@ class date:
         _c_delattr(self, name)
 
     def __init__(self, year, month, day):
-        _check_date_fields(year, month, day)
+        year, month, day = _check_date_fields(year, month, day)
         object.__setattr__(self, "year", year)
         object.__setattr__(self, "month", month)
         object.__setattr__(self, "day", day)
@@ -687,8 +697,8 @@ class date:
         weekday = self.toordinal() % 7 or 7
         return "%s %s %2d 00:00:00 %04d" % (_DAY_NAMES[weekday - 1][:3], _MONTH_NAMES[self.month][:3], self.day, self.year)
 
-    def strftime(self, fmt):
-        return _wrap_strftime(fmt, self.year, self.month, self.day, 0, 0, 0, 0, None, None)
+    def strftime(self, format):
+        return _wrap_strftime(format, self.year, self.month, self.day, 0, 0, 0, 0, None, None)
 
     def __format__(self, fmt):
         if not isinstance(fmt, str):
@@ -960,8 +970,8 @@ class time:
             s = s[:-1] + ", fold=1)"
         return s
 
-    def strftime(self, fmt):
-        return _wrap_strftime(fmt, 1900, 1, 1, self.hour, self.minute, self.second, self.microsecond, self.utcoffset(), self.tzname())
+    def strftime(self, format):
+        return _wrap_strftime(format, 1900, 1, 1, self.hour, self.minute, self.second, self.microsecond, self.utcoffset(), self.tzname())
 
     def __format__(self, fmt):
         if len(fmt) != 0:
@@ -1004,7 +1014,7 @@ time.resolution = timedelta(microseconds=1)
 
 class datetime(date):
     def __init__(self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, fold=0):
-        _check_date_fields(year, month, day)
+        year, month, day = _check_date_fields(year, month, day)
         _check_time_fields(hour, minute, second, microsecond, fold)
         _check_tzinfo_arg(tzinfo)
         object.__setattr__(self, "year", year)
@@ -1195,8 +1205,8 @@ class datetime(date):
     def __str__(self):
         return self.isoformat(sep=" ")
 
-    def strftime(self, fmt):
-        return _wrap_strftime(fmt, self.year, self.month, self.day, self.hour, self.minute, self.second, self.microsecond, self.utcoffset(), self.tzname())
+    def strftime(self, format):
+        return _wrap_strftime(format, self.year, self.month, self.day, self.hour, self.minute, self.second, self.microsecond, self.utcoffset(), self.tzname())
 
     def __format__(self, fmt):
         if len(fmt) != 0:

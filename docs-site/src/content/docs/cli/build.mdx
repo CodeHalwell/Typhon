@@ -85,7 +85,14 @@ Each stage is a Salsa query; on incremental rebuilds, only invalidated outputs a
 
 ## Stale files and lint
 
-Each output directory keeps a `.tyc-build-manifest` of what the build wrote. Files an earlier build wrote that the current one does not — a renamed module, a `typhon_runtime/` the code no longer needs — are removed; files `tyc` did not write are never touched. If you commit `build/`, commit `build/.tyc-build-manifest` with it (check that a `.*` rule in `.gitignore` doesn't drop it): a build on a fresh clone reads it to know which files it may remove.
+Use a dedicated output directory such as `build/`. Keep hand-written files
+in `src/`. The current compiler refuses a source directory as its own output,
+including via `--out`. When the trees overlap it checks for collisions before
+writing. On beta.8, pointing output at `src/` can overwrite a Python file.
+If you replace your last `.ty` file with Python on beta.8, build into a fresh
+output directory to avoid running stale code.
+
+Each output directory keeps a `.tyc-build-manifest` of what the build wrote. Files an earlier build wrote that the current one does not — a renamed module, a `typhon_runtime/` the code no longer needs — are removed. Keep your own source files outside this directory. If you commit `build/`, commit `build/.tyc-build-manifest` with it (check that a `.*` rule in `.gitignore` doesn't drop it): a build on a fresh clone reads it to know which files it may remove.
 
 With `[emit] format = true` and `ruff` on `PATH`, the emitted imports are also sorted (`ruff check --fix --select I`, using your project's ruff settings), so the output passes `ruff check` with isort enabled.
 
@@ -94,6 +101,8 @@ With `[emit] format = true` and `ruff` on `PATH`, the emitted imports are also s
 ## `.py` files alongside `.ty`
 
 Plain `.py` files in `src/` are copied verbatim into the build output (skipping `__pycache__/`, `tests/`, `.venv/`, and dotfiles). This is the recommended escape hatch when a class can't be expressed cleanly in Typhon — write it in Python, drop it next to your `.ty` files, and the relative import keeps working at runtime. A relative `.py` import that resolves to a file outside `src/` fires `tyc::orphan_py_import` so the missing-at-runtime case is caught at build time.
+
+A source root containing `__init__.ty` or `__init__.py` produces a Python package. Its generated helpers are imported relative to the package. Run the default output from the project root with `python -m build.main` or `tyc run --compile`.
 
 ## When the build fails
 

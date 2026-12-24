@@ -1,0 +1,10 @@
+# expect: tyc::missing_argument
+# message: `Account`: `name`
+
+class Account:
+    name: str
+    active: bool = True
+
+
+# fix: let user: Account = Account(name="Ada", active=False)
+let user: Account = Account(active=False)

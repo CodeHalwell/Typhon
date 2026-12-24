@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: `right`
+
+def add(left: int, right: int) -> int:
+    return left + right
+
+
+# fix: let total = add(*[1, 2])
+let total = add(*[1])

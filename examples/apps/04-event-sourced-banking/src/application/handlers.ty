@@ -27,6 +27,7 @@ from domain import (
     reject_insufficient,
     reject_negative,
     reject_no_such_account,
+    reject_same_account,
 )
 from domain import (
     Event,
@@ -170,6 +171,8 @@ impl Handlers:
             case Transfer(from_acc, to_acc, amount, txid):
                 if not is_positive(amount):
                     return Err(reject_negative("amount", amount))
+                if from_acc == to_acc:
+                    return Err(reject_same_account(from_acc))
                 let from_a: Account? = _load_account(self.store, from_acc)
                 let to_a: Account? = _load_account(self.store, to_acc)
                 if from_a is None:

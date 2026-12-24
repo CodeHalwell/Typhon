@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: `deque.__init__`
+from collections import deque
+
+# fix: let history = deque([1, 2], maxlen=3)
+let history = deque([1, 2], maxlen="3")

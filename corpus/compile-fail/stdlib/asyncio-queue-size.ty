@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: `Queue.__init__`
+from asyncio import Queue
+
+# fix: let pending = Queue(maxsize=8)
+let pending = Queue(maxsize="8")

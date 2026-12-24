@@ -230,7 +230,7 @@ Built-in method dispatch on `str` / `bytes` (v0.11.0) / `list` / `dict` (incl. `
 | `pathlib` (v0.8.0, rebuilt v1.0.0-beta.1) | `PurePath` / `Path` over the `os` shim: normalisation, `parts`, `parent(s)`, `name`, `stem`, `suffix(es)`, `with_name` / `with_stem` / `with_suffix`, `joinpath` / `/`, `relative_to`, `is_absolute`, `match`, `as_posix`, `as_uri`, comparison + hashing, `home` / `cwd` / `absolute` / `resolve` / `expanduser`, `exists` / `is_file` / `is_dir` / `stat`, `read_text` / `write_text` / `read_bytes` / `write_bytes` / `open`, `iterdir` / `glob` / `rglob` / `walk`, `mkdir` / `touch` / `unlink` / `rmdir` / `rename`. `repr` and error messages match CPython |
 | `heapq` (v0.9.0) | `heappush`, `heappop`, `heapify`, `heappushpop`, `heapreplace`, `nsmallest`, `nlargest` |
 | `contextlib` (v0.9.0) | `@contextmanager` identity decorator; `with` block honours the wrapped `__enter__` / `__exit__` shape. v1.0.0-beta.1: `@asynccontextmanager` really drives its generator (it was an identity decorator, so `async with` raised), plus `suppress`, `nullcontext`, `closing`, `redirect_stdout`, `redirect_stderr`, `ExitStack` |
-| `pydantic` (v0.9.0) | The VM provides a `BaseModel` placeholder. From beta.9, `tyc run` automatically uses compiled Python for model declarations and Pydantic imports. |
+| `pydantic` | Pydantic model validation runs on CPython. Install Pydantic in the selected interpreter. |
 | `io` (v1.0.0-beta.1) | `open` and its file objects (`TextIOWrapper`, `BufferedReader` / `BufferedWriter`, `FileIO`), `StringIO`, `BytesIO`, `SEEK_*`, `UnsupportedOperation`. Modes, encodings, newline translation, `seek` / `tell` / `truncate` / `flush`, line iteration, CPython error messages |
 | `shutil` (v1.0.0-beta.1) | `copy`, `copy2`, `copyfile`, `copytree`, `move`, `rmtree`, `which`, `disk_usage`, `SameFileError` |
 | `tempfile` (v1.0.0-beta.1) | `mkdtemp`, `mkstemp`, `gettempdir`, `NamedTemporaryFile`, `TemporaryDirectory`, `TemporaryFile` |
@@ -328,25 +328,28 @@ The VM walks the project source root and loads sibling `.ty` modules on demand. 
 
 `EXPR as! TYPE` (v0.14.0) runs the **same recursive structural check** under the VM as on the compiled path. The VM intercepts the direct `__typhon_checked_cast__(value, TYPE)` call, interprets the type-descriptor AST (scalars with `int→float`/`bool→int` widening, `list[X]`/`set[X]`/`frozenset[X]`, `dict[K, V]`, fixed- and variadic-`tuple[...]`, `Optional`/unions, user classes via `isinstance`), and raises `TypeError` on a shape mismatch — so a deliberately-wrong `as!` is rejected under `tyc run` exactly as it is under `tyc build && python build/main.py`. (Only the rare *indirect* path — `checked_cast` referenced as a value rather than called directly with two args — degrades to identity, because the type descriptor isn't available as an AST there; the direct call the lowering always emits takes the checked path.)
 
-### 2.5 Not supported (surfaces as `NotImplementedError` or `ImportError`)
+### 2.5 VM coverage and limits
 
 - **Real (interleaved) async concurrency** — `async def` / `await` / `gather:` / `go` / `asyncio.run` / `asyncio.gather` / `TaskGroup` **do run** under the VM via a **cooperative-sequential** scheduler: calling an `async def` produces a coroutine thunk (the body doesn't run yet, matching CPython), and `await` / `asyncio.run` / `gather:` / `spawn` force it to completion in program order. That order is not CPython's once a program schedules tasks (a `create_task` body runs before the caller continues, `wait_for` cannot time out, `gather:` members do not interleave), so since the fourth-wave review (W5-09) a plain `tyc run` sends any program using `go`, `gather:` or an `asyncio` scheduling member (`create_task`, `gather`, `wait_for`, `TaskGroup`, queues, locks, …) to the compiled path with a `note:`. Sequential `await` chains stay on the VM. Under `--no-fallback`, a program that depends on interleaving (a producer/consumer handing off through an `asyncio.Queue`) fails **loudly** with a `RuntimeError` rather than deadlocking. (Earlier releases surfaced a `NotImplementedError` for any `async def`; the cooperative scheduler superseded that.) See `docs/vm.md` for the full async surface.
 - **A `yield` the tree-walk cannot suspend** — generators are lazy, but a `yield` in a loop test, a `with` item, a call argument after another call, or two yields in one expression falls back to eager collection (capped at `GENERATOR_CAP = 1_000_000`), so the body's side effects run at call time and `send()` cannot reach it. Restructure the `yield` onto its own statement, or use `tyc build`.
-- **Pydantic validation** — `tyc run --no-fallback` can construct and dump flat models, but the VM does not validate inputs. Use the default `tyc run` with Pydantic installed in the selected Python environment for validation and coercion.
+- **Pydantic validation** uses the selected CPython environment, including for flat models.
 - **Tz-aware `datetime` arithmetic** — the native `datetime` shim (v0.11.0) is naïve / UTC only; tz-aware arithmetic needs `tyc build`.
 - **Template strings** (`t"…"`).
 - **IPython escapes** (`%foo`, `!bar`, etc.).
-- **`with` statements other than `open()` / `@contextmanager`-decorated factories** — basic context-manager protocol covers the common case since v0.9.0; arbitrary user `__enter__` / `__exit__` on plain classes is a follow-up.
-- **Most third-party packages** — `numpy`, `requests`, `pandas`, full `pydantic` validation, etc. (placeholders only).
+- **Context-manager protocols** are supported. Use matching synchronous or asynchronous methods. A failed target assignment or later entry unwinds previously entered managers.
+- **Third-party dependencies** generally require CPython and must be installed in the selected interpreter.
 
 ### 2.6 Fallback rule
 
-`tyc run` does **not** fall back to the compiled path on its own: when the program imports a module the VM can't speak natively, the VM raises `ImportError` with a pointer to `--compile` (alias `--no-vm`), and you re-run with that flag.
+Before execution, `tyc run` checks whether the program needs CPython. Unsupported imports, Pydantic models (`model` or Pydantic's `BaseModel`) and template strings select compiled execution. Install Pydantic in the selected interpreter for models. Template strings require a project targeting Python 3.14+ and a matching interpreter. With `--no-fallback`, models and template strings fail before user code runs. Unsupported imports surface the VM's own error.
+
+Run a file directly with `tyc run --compile src/cli.ty`. A file under the configured source root keeps its project's settings, interpreter, dependencies and package context. A standalone script uses a temporary project targeting Python 3.13 and keeps its original source name and imported siblings. Both file modes use temporary output and reject `--no-build`. Temporary runs reuse the existing environment without updating project metadata. Use `tyc sync` first if dependencies need installing.
 
 As of **v0.3.1**, `tyc run` (VM mode) gates on the static `tyc check` pipeline first — unresolved names, type mismatches, and arity errors fail the same way `tyc check` would. Set `TYC_SKIP_CHECK=1` to bypass for stress harnesses; `--compile` has no equivalent bypass because the build pipeline always type-checks.
 
 ```bash
-tyc run                    # default — VM
+tyc run                    # choose the VM or CPython before execution
+tyc run --no-fallback      # require VM support
 tyc run --compile          # build-then-exec via CPython
 tyc run --compile --temp   # build into a tempdir deleted on exit
 TYC_SKIP_CHECK=1 tyc run   # bypass pre-VM check
@@ -376,7 +379,7 @@ The traceback names frames but not source lines (full source-line tracebacks ins
 | Production deployment | `tyc build` then run `python build/main.py` as usual |
 | CI smoke test for compile correctness | `tyc check && tyc build --check` |
 | Stepping through emitted code | `tyc debug` (Typhon-aware pdb wrapper) |
-| Capturing a Python traceback and mapping back to `.ty` | `python build/main.py 2> err.log && tyc trace err.log` |
+| Capturing a Python traceback and mapping back to `.ty` | `python build/main.py 2> err.log` followed by `tyc trace err.log` even when the program fails |
 
 ---
 

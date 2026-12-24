@@ -26,9 +26,10 @@ hello/
 ├── typhon.toml      # Commented config — the commonly-tuned [strictness]/[emit] keys
 ├── src/
 │   └── main.ty      # Worked example: frozen class + impl + mut + Result/?/match
-├── tests/           # Empty; pytest works out of the box
-└── .gitignore       # Excludes build/ and target/
+└── tests/           # Empty directory for tests
 ```
+
+New projects target CPython 3.15. See [Project Layout](/Typhon/getting-started/project-layout/) for other targets and a sample `.gitignore` to add yourself.
 
 The scaffolded `src/main.ty` is intentionally rich. It compiles, runs cleanly under `tyc run`, and exercises the constructs you'll use every day:
 

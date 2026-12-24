@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `take`: `indices`
+# dependencies: numpy
+
+from numpy import take
+
+# fix: take([5, 6], [0])
+take([5, 6])

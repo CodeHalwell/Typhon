@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: bound method `Counter.most_common`
+from collections import Counter
+
+# fix: let top_letters = Counter("banana").most_common(2)
+let top_letters = Counter("banana").most_common("2")

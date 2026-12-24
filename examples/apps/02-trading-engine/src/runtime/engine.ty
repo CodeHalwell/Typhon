@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from .book import OrderBook, crosses, new_book
-from domain import FillId, OrderId, Symbol
+from domain import FillId, OrderId, Symbol, TraderId
 from domain import Price, Qty, sub_qty
 from domain import (
     Buy,
@@ -24,6 +24,7 @@ pub class Fill frozen:
     id: FillId
     taker: OrderId
     maker: OrderId
+    maker_trader: TraderId
     symbol: Symbol
     price: Price
     qty: Qty
@@ -121,14 +122,15 @@ impl Engine:
                 if not crosses(order.side, taker_price, top.price):
                     break
             let top_price: Price = top.price
-            let drained: tuple[OrderId, Qty]? = book.drain_top(resting_side, remaining)
+            let drained: tuple[OrderId, TraderId, Qty]? = book.drain_top(resting_side, remaining)
             if drained is None:
                 break
-            let (maker_id, trade_qty) = drained
+            let (maker_id, maker_trader, trade_qty) = drained
             let fill: Fill = Fill(
                 id=FillId(self.next_fill_id),
                 taker=order.id,
                 maker=maker_id,
+                maker_trader=maker_trader,
                 symbol=order.symbol,
                 price=top_price,
                 qty=trade_qty,
@@ -138,13 +140,10 @@ impl Engine:
             fills.append(fill)
             _emit(self.sinks, OrderFilled(fill=fill))
 
-            self.risk.apply_fill(
-                order.trader,
-                order.symbol,
-                isinstance(order.side, Buy),
-                trade_qty,
-                top_price,
-            )
+            if order.trader != maker_trader:
+                let taker_buys: bool = isinstance(order.side, Buy)
+                self.risk.apply_fill(order.trader, order.symbol, taker_buys, trade_qty, top_price)
+                self.risk.apply_fill(maker_trader, order.symbol, not taker_buys, trade_qty, top_price)
 
             remaining = sub_qty(remaining, trade_qty)
 

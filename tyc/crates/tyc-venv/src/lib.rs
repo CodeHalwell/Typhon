@@ -170,6 +170,8 @@ struct IntrospectedMethod {
 #[derive(Debug, Clone, Default, Deserialize)]
 struct IntrospectedModule {
     members: Vec<IntrospectedMember>,
+    #[serde(default)]
+    index_types: HashSet<String>,
     /// Classes reached from this module's members by following return
     /// annotations (functions, methods, properties), transitively.
     #[serde(default)]
@@ -659,6 +661,23 @@ def params_of(obj):
         })
     return out
 
+def _numpy_empty(shape: "numpy._typing._ShapeLike", dtype=None,
+                 order: "Optional[Union[str, bytes]]" = "C", *,
+                 device: str = None, like=None):
+    # NumPy 2.3.5's numpy/_core/multiarray.pyi declares zeros and empty
+    # as _ConstructorEmpty. Their C implementations have no inspectable
+    # signature, and the docstring omits device. Keep dtype and like open.
+    # The runtime also accepts order=None and byte strings.
+    pass
+
+def module_params(module, mod_name, name, obj):
+    params = params_of(obj)
+    if (params is None and mod_name == "numpy" and name in ("empty", "zeros")
+            and inspect.isbuiltin(obj) and obj.__module__ == mod_name
+            and obj.__name__ == name and getattr(module, "__version__", "").startswith("2.")):
+        return params_of(_numpy_empty)
+    return params
+
 def returns_of(obj):
     try:
         sig = inspect.signature(obj)
@@ -871,6 +890,7 @@ def introspect_one(mod_name):
     except BaseException:
         return {"members": []}
     members = []
+    index_types = []
     # `dir(m)` misses names a module only produces on demand through a PEP 562
     # module `__getattr__` (lazy re-export facades); `__all__` lists them, and
     # `getattr` below resolves them. Sorted for a stable payload.
@@ -890,10 +910,14 @@ def introspect_one(mod_name):
             continue
         try:
             kind = kind_of(obj)
+            # Integer extension types (including numpy.int64) often expose
+            # __index__ through a C slot but no constructor signature.
+            if kind == "class" and callable(inspect.getattr_static(obj, "__index__", None)):
+                index_types.append(name)
             members.append({
                 "name": name,
                 "kind": kind,
-                "params": params_of(obj) if kind in ("class", "function") else None,
+                "params": module_params(m, mod_name, name, obj) if kind in ("class", "function") else None,
                 "returns": returns_of(obj) if kind == "function" else None,
                 "returns_class": return_class_of(obj) if kind == "function" else None,
                 "methods": methods_of(obj) if kind == "class" else None,
@@ -912,7 +936,7 @@ def introspect_one(mod_name):
             # crash-causer here (the werkzeug `LocalProxy` `RuntimeError`, a
             # Django `ImproperlyConfigured`) is an `Exception` subclass.
             continue
-    return {"members": members, "classes": drain_followed()}
+    return {"members": members, "classes": drain_followed(), "index_types": index_types}
 
 def main():
     result = {}
@@ -929,7 +953,7 @@ main()
 /// module in `modules` in a single subprocess. Returns the parsed
 /// `{module_name: IntrospectedModule}` map on success.
 ///
-/// Bounded by a per-module timeout budget (5 s baseline + 1 s per
+/// Bounded by a per-module timeout budget (10 s baseline + 1 s per
 /// module in the batch) so a package whose import-time side-effects
 /// hang doesn't wedge `tyc check` regardless of how many modules
 /// are in the batch.
@@ -986,12 +1010,10 @@ fn introspect_batch_via_python(
         let _ = std::io::Read::take(stdout, CAP).read_to_end(&mut buf);
         let _ = drained_tx.send(buf);
     });
-    // 5 s startup baseline + 1 s per module in the batch. Generous
-    // enough that even a ten-module batch with a slow
-    // `pydantic`-style import has headroom; tight enough that a
-    // wedged interpreter still bails before `tyc check` looks
-    // frozen.
-    let timeout = Duration::from_secs(5 + modules.len() as u64);
+    // A single SQLAlchemy import and signature walk can exceed six
+    // seconds on a busy CI worker. Allow for startup under contention
+    // while keeping a hard deadline for a stalled interpreter.
+    let timeout = Duration::from_secs(10 + modules.len() as u64);
     let deadline = std::time::Instant::now() + timeout;
     let success = loop {
         match child.try_wait().ok()? {
@@ -1132,6 +1154,7 @@ fn shapes_from_introspected(intro: &IntrospectedModule) -> ModuleShapes {
         .collect();
     ModuleShapes {
         class_shapes,
+        index_types: intro.index_types.clone(),
         class_type_params: HashMap::new(),
         function_arities,
         sealed_unions: HashMap::new(),
@@ -1248,6 +1271,9 @@ fn class_shape_from_params(params: &[IntrospectedParam]) -> Option<InterfaceShap
         // handles the "extra kwarg on no-arg class" case.
     }
     Some(InterfaceShape {
+        constructor_style: Default::default(),
+        mapping_value: None,
+        readable_attrs: Default::default(),
         methods: HashMap::new(),
         fields,
         field_order,
@@ -1266,6 +1292,7 @@ fn class_shape_from_params(params: &[IntrospectedParam]) -> Option<InterfaceShap
         partial: true,
         deprecated: None,
         instances_not_callable: false,
+        reexported_from: None,
     })
 }
 
@@ -1307,6 +1334,21 @@ fn annotation_to_type(ann: &str) -> Type {
         s = inner;
     }
     s = s.trim();
+
+    // NumPy's _typing/_shape.py defines _ShapeLike as SupportsIndex |
+    // Sequence[SupportsIndex]. The compiler also has non-generic types
+    // for common sequences of integers, including ranges and bytes.
+    if s == "numpy._typing._ShapeLike" {
+        let index = Type::Class("typing.SupportsIndex".into());
+        return Type::Union(vec![
+            index.clone(),
+            Type::Generic("Sequence".into(), vec![index]),
+            Type::Bytes,
+            Type::Class("range".into()),
+            Type::Class("bytearray".into()),
+            Type::Class("memoryview".into()),
+        ]);
+    }
 
     // `Annotated[T, meta…]` (optionally `typing.` / `typing_extensions.`
     // -qualified) → resolve to the FIRST type argument `T`, discarding the

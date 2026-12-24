@@ -11,13 +11,14 @@ PDF / image / streaming demos were removed because they didn't surface
 anything you couldn't see in the foundations or the apps. What's left
 is the high-signal subset.
 
-Each numbered directory contains one descriptively-named `.ty` file
-(e.g. `01-hello-world/hello.ty`) **and its emitted `.py` companion**
-(`01-hello-world/hello.py`). The `.py` files are checked in so you can
-see exactly what each Typhon construct lowers to without running
-`tyc build` yourself.
+The single-file examples pair a `.ty` file with its emitted `.py` companion.
+Run a standard-library example directly from the repository root:
 
-> Tip: stdlib-only examples run with a bare `python build/main.py`
+```bash
+tyc run examples/01-hello-world/hello.ty
+```
+
+> Tip: standard-library examples run with Python 3.13 or later
 > after `tyc build`, because Typhon emits a `typhon_runtime/` package
 > next to the build output. The checked-in `.py` alongside each `.ty`
 > needs that same runtime on its `sys.path` — copy the example into a
@@ -25,19 +26,24 @@ see exactly what each Typhon construct lowers to without running
 > execute it.
 
 ```bash
-# pick any example, e.g. 01-hello-world
 tyc init playground
 cp examples/01-hello-world/hello.ty playground/src/main.ty
 cd playground
 tyc build
-python build/main.py
+uv run python build/main.py
 ```
 
-> **Heads-up on third-party imports.** `tyc check` resolves every
-> imported module against `[dependencies]` in `typhon.toml` and rejects
-> unknown names. Add the example's imports to `[dependencies]` (e.g.
-> `tyc add httpx`, `tyc add anthropic`) before running `tyc check` /
-> `tyc build`.
+For examples that need packages, set `target = "3.13"` under `[python]` in
+the playground's `typhon.toml`. Add the packages with `tyc add` before
+building, then run the program with `uv run python build/main.py`.
+
+| Examples | Dependencies |
+|---|---|
+| 06, 17 | `pydantic` |
+| 28 | `fastapi`, `uvicorn`, `pydantic` |
+| 29 | `numpy` |
+| 33 | `torch` |
+| 38, 40, 43 | `anthropic` and an `ANTHROPIC_API_KEY` for live calls |
 
 Example 47 ships as a real multi-file project with its own
 `typhon.toml`; see [`47-mini-app/README.md`](47-mini-app/README.md) for
@@ -120,27 +126,27 @@ build/run steps. The full production-shaped apps live under
 
 ### Large multi-file apps
 
-See [`apps/README.md`](apps/README.md) for the fifteen production-shaped
-multi-file projects (task scheduler, trading engine, ML orchestrator,
-event-sourced banking, web crawler, GraphQL server, game ECS,
-mini-compiler, search engine, distributed KV, real-time game server,
-static site generator, vector DB, API gateway, stream processor) — each
-with its own `typhon.toml`, `src/` tree, and run recipe.
+See [`apps/README.md`](apps/README.md) for the sixteen multi-file projects.
+Each has its own `typhon.toml`, `src/` tree, and run recipe.
 
 ### Bonus
 
 | Path | Topic | Highlights |
 |---|---|---|
-| `testing/` | pytest | `Result`-aware assertions, parametrised tests |
+| [testing/](testing/) | pytest | `Result`-aware assertions, parametrised tests |
+
+The [compile-fail corpus](../corpus/compile-fail/) pairs rejected programs with
+repairs. It covers Typhon syntax and types, Python standard-library calls, and
+third-party signatures.
 
 ## Conventions used in this suite
 
-- Each example is a standalone runnable program with a `main()` entrypoint.
+- Single-file examples can run directly. Multi-file examples document their entry point.
 - Errors that the caller might want to handle are returned via `Result[T, E]`;
   truly exceptional conditions still raise.
 - `class` is preferred for internal types, `model` for anything crossing a
   trust boundary (HTTP payloads, env, file formats).
-- Long-running examples (`fastapi`, `pytorch`, etc.) are written so
-  they can run end-to-end on a laptop with toy data.
+- HTTP examples start a local server. The NumPy and PyTorch examples use small
+  arrays and tensors.
 - Examples that hit a paid API (Anthropic) read the key from an env var so
   they fail loudly if you haven't set it.

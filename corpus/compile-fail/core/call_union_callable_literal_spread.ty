@@ -1,0 +1,13 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+# run: offline
+from typing import Callable
+
+def add(left: int, right: int) -> int:
+    return left + right
+
+def invoke(action: Callable[[int, int], int] | Callable[[int, int], str]) -> int | str:
+    # fix: return action(*(1, 2))
+    return action(*(1, "2"))
+
+print(invoke(add))

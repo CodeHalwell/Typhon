@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `Context`: `command`
+# dependencies: click
+
+from click import Context, Command
+
+# fix: Context(Command("demo"))
+Context()

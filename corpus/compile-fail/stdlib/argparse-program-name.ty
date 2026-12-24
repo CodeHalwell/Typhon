@@ -1,0 +1,6 @@
+# expect: ty::unknown-argument
+# message: Argument `program` does not match any known parameter
+import argparse
+
+# fix: let parser = argparse.ArgumentParser(prog="demo")
+let parser = argparse.ArgumentParser(program="demo")

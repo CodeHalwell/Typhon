@@ -8,7 +8,7 @@ A Markdown → HTML static site generator built end-to-end in Typhon, with:
 - **Template inheritance** — child layouts override named blocks from a parent
 - **Multi-stage pipeline** — read → parse frontmatter → parse markdown → render → write, each stage with its own `Result[T, StageError]` variant
 - **Asset pipeline** — copies `assets/` recursively, fingerprints filenames with sha256 for cache-busting
-- **RSS feed**, **sitemap.xml**, **robots.txt** emitted alongside the rendered pages
+- **Atom feed**, **sitemap.xml**, **robots.txt** emitted alongside the rendered pages
 - **Incremental rebuild** backed by a SQLite manifest of `(page_id, source_hash, out_path)`
 - **CLI** with `build`, `clean`, `serve` subcommands via `argparse`
 
@@ -27,7 +27,7 @@ A Markdown → HTML static site generator built end-to-end in Typhon, with:
 | `src/template/tpl_render.ty` | Context-driven template renderer with block inheritance |
 | `src/pipeline/manifest.ty` | SQLite-backed incremental-build manifest with transactions |
 | `src/pipeline/assets.ty` | Asset hashing + copy pipeline |
-| `src/pipeline/feed.ty` | RSS (Atom) + sitemap.xml + robots.txt emission |
+| `src/pipeline/feed.ty` | Atom, sitemap.xml and robots.txt emission |
 | `src/pipeline/pipeline.ty` | Multi-stage Result-chained build pass |
 | `src/cli.ty` | `argparse` subcommand dispatcher |
 | `src/main.ty` | Entry point |
@@ -70,6 +70,11 @@ cat > templates/post.html <<'EOF'
 <!doctype html><html><head><title>{{ title }} – {{ site_title }}</title></head>
 <body>{% block content %}{{ raw content }}{% endblock %}</body></html>
 EOF
-python build/main.py build --content content --templates templates --output public
+python3.13 build/main.py build --content content --templates templates --output public
 ls public/
+python3.13 build/main.py serve --output public --port 8000
 ```
+
+Open `http://127.0.0.1:8000/hello.html` while the preview server is running.
+Run `python3.13 build/main.py clean --output public` to remove the generated
+site and its build manifest.

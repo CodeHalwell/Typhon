@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `width`
+from textwrap import shorten
+
+# fix: let preview = shorten("a short note", width=10)
+let preview = shorten("a short note")

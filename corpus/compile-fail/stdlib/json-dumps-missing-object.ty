@@ -1,0 +1,6 @@
+# expect: ty::missing-argument
+# message: required parameter `obj`
+import json
+
+# fix: let document = json.dumps({"enabled": True})
+let document = json.dumps()

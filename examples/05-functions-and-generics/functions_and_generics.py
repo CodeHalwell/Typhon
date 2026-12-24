@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from typing import Callable
 
 
@@ -12,6 +13,8 @@ def greet(name: str, greeting: str = "Hello") -> str:
 
 def stats(values: list[float]) -> tuple[float, float, float]:
     n: int = len(values)
+    if n == 0:
+        raise ValueError("stats requires at least one value")
     total: float = sum(values)
     mean: float = total / n
     lo: float = min(values)

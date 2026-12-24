@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: `NormalDist.__init__`
+from statistics import NormalDist
+
+# fix: let distribution = NormalDist(mu=5.0, sigma=2.0)
+let distribution = NormalDist(mu="5", sigma=2.0)

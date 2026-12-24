@@ -1,3 +1,6 @@
+import json
+
+
 interface Drawable:
     def draw(self) -> None
     def width(self) -> float
@@ -19,7 +22,7 @@ impl Button:
         return float(len(self.label) + 4)
 
     def to_json(self) -> str:
-        return f'{{"type": "button", "label": "{self.label}"}}'
+        return json.dumps({"type": "button", "label": self.label})
 
 
 class Slider:
@@ -37,7 +40,7 @@ impl Slider:
         return 22.0
 
     def to_json(self) -> str:
-        return f'{{"type": "slider", "value": {self.value}, "max": {self.max}}}'
+        return json.dumps({"type": "slider", "value": self.value, "max": self.max})
 
 
 def render(items: list[Drawable]) -> None:

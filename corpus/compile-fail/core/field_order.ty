@@ -1,0 +1,7 @@
+# expect: tyc::field_default_ordering
+# message: class `User` field `name`
+
+class User:
+    active: bool = True
+    # fix: name: str = "guest"
+    name: str

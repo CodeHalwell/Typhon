@@ -13,11 +13,11 @@ for `tyc run`. The compile-and-exec path is still available behind
   generated `.py` line that needs `tyc trace` to remap.
 - A real REPL story: the VM is the loop `tyc repl` will eventually drive.
 
-`tyc run` switches to compiled Python before execution for unsupported
-imports and for Pydantic validation. A `model` declaration, a `BaseModel`
-base or an import from Pydantic triggers this switch. Standalone scripts
-need Pydantic installed in the selected interpreter. `--no-fallback` forces
-the VM and skips Pydantic validation.
+`tyc run` checks programs before execution. Unsupported imports, Pydantic
+models and template strings select CPython. Install Pydantic in the selected
+interpreter for models. Template strings require a project targeting Python
+3.14 or newer. With `--no-fallback`, model validation and template strings
+fail before user code runs. See [CLI execution modes](cli.md#tyc-run).
 
 ## Usage
 
@@ -152,7 +152,7 @@ since v1.0.0-beta.1 — before that each built an opaque instance, so
 | `collections.deque` (v0.9.0) | Rides on `Value::List` via new `popleft` / `appendleft` / `extendleft` / `rotate` list methods. Graph / BFS / queue algorithms work end-to-end |
 | `heapq` (v0.9.0) | `heappush`, `heappop`, `heapify`, `heappushpop`, `heapreplace`, `nsmallest`, `nlargest` — plus, since the 2026-09-30 review, `merge(*iterables, key=, reverse=)` with CPython's tie order |
 | `contextlib` (v0.9.0) | `@contextmanager` identity decorator and `contextmanager`-decorated factories. `with` block honours the wrapped `__enter__` / `__exit__` shape. v1.0.0-beta.1: `@asynccontextmanager` really drives its generator (it was an identity decorator, so `async with` raised), plus `suppress`, `nullcontext`, `closing`, `redirect_stdout`, `redirect_stderr`, `ExitStack`. 2026-09-30 review: `AbstractContextManager`, `AbstractAsyncContextManager`, `ContextDecorator`, `AsyncContextDecorator`, `chdir`, `aclosing`, `AsyncExitStack` |
-| `pydantic` (v0.9.0, expanded v0.10.0 and v1.0.0-beta.1) | `BaseModel` is a placeholder so declaring a `model` doesn't `ImportError`. `Model.model_validate(mapping)` constructs an instance from a dict — annotated sub-models included, recursively, since v1.0.0-beta.1, alongside `model_validate_json` — `inst.model_dump()` returns a dict of the fields in declaration order (unwrapping nested models back to dicts, as pydantic's does), and `model_dump_json()` the JSON form. It does not *validate*: a field of the wrong type is stored as given rather than raising `ValidationError` |
+| `pydantic` | The internal shim constructs objects but lacks Pydantic validation. The CLI uses CPython for models and validation. |
 | `io` (v1.0.0-beta.1) | `open` and the file objects behind it (`TextIOWrapper`, `BufferedReader` / `BufferedWriter`, `FileIO`), `StringIO`, `BytesIO`, `SEEK_*`, `UnsupportedOperation`. Modes, encodings, newline translation, `seek` / `tell` / `truncate` / `flush`, iteration by line, and the CPython error messages for a closed or wrong-mode file. Residual: `open()` without `encoding=` always uses UTF-8 and reports it as `utf-8`. That is CPython 3.15's default on every platform (PEP 686); CPython 3.13 and 3.14 use the host locale encoding instead, so on a non-UTF-8 locale (Windows' `cp1252`, for example) a 3.13-target program that omits `encoding=` reads and writes differently under `tyc run` |
 | `shutil` (v1.0.0-beta.1) | `copy`, `copy2`, `copyfile`, `copytree`, `move`, `rmtree`, `which`, `disk_usage`, `SameFileError` |
 | `tempfile` (v1.0.0-beta.1) | `mkdtemp`, `mkstemp`, `gettempdir`, `NamedTemporaryFile`, `TemporaryDirectory`, `TemporaryFile`, `SpooledTemporaryFile`. Names are drawn from `os.urandom` (never from the program's seedable `random`); files are created `O_EXCL | O_NOFOLLOW` with mode `0600`, retried on collision, and later writes go to the file that was created (checked by device and inode), not to whatever the name points at by then. |
@@ -189,8 +189,7 @@ Modules the VM deliberately does **not** model, because they need a real
 CPython runtime rather than a shim: `sqlite3`, `subprocess`, `threading`
 / `multiprocessing`, `socket` / `urllib` / `http`, `ctypes`, `decimal`,
 `fractions`, `logging`, `configparser`, `struct`, and every third-party
-package (`pydantic` has the placeholder above; `numpy`, `requests`,
-`yaml`, … do not). Importing one is not an error — it is a slower run.
+package that requires a real Python interpreter, including `numpy`, `requests` and `yaml`.
 
 ### Built-in methods on values
 
@@ -540,9 +539,10 @@ src/
 ```
 
 with `from .repo.users import load` in `main.ty` runs under `tyc run`
-without any `.py` emission. `tyc run --compile` now spawns
-`python -m <pkg>.main` instead of `python build/main.py` so relative
-imports in the entry point resolve correctly.
+without any `.py` emission. `tyc run --compile` executes the selected
+file with its package context so relative imports resolve correctly.
+The working directory for a project remains its root, including when
+the compiler writes temporary output.
 
 Since v1.0.0-beta.1 `from repo import users` — reaching a submodule through
 its package, rather than naming it in full — loads `repo.users` when the
@@ -647,7 +647,7 @@ message:
   `throw()` cannot reach it. A plain `tyc run` therefore sends a program
   with such a generator to CPython with a `note:`; only `--no-fallback`
   keeps it on the VM.
-- Template strings (`t"…"`).
+- Template strings (`t"…"`) select CPython 3.14+ before execution. With `--no-fallback`, the CLI reports an error.
 - IPython escape commands.
 - A `with` / `async with` over anything that is neither `open()`, a
   `@contextmanager` / `@asynccontextmanager` factory, nor an object
@@ -657,10 +657,9 @@ message:
   properly since v1.0.0-beta.1 — the VM hands back the same
   materialise-on-first-use proxy the emitted runtime does, rather than
   running the initialiser at the binding.)
-- **Pydantic validation.** The default runner uses compiled Python for
-  Pydantic models. When forced with `--no-fallback`, the VM can construct
-  and dump nested models but can store a field of the wrong type. Keep
-  fallback enabled when handling external data.
+- **Pydantic validation.** The CLI switches to CPython before execution for
+  Typhon `model` declarations and Pydantic `BaseModel` classes.
+  With `--no-fallback` it rejects those programs up front.
 
 If your program needs any of these, run with `--compile` for now.
 

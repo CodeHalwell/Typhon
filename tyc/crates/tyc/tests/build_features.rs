@@ -2608,3 +2608,903 @@ fn cargo_bin_exe_path_is_set() {
     );
     assert!(path.is_file());
 }
+
+/// The output package should be deployable by itself. Neither the CLI nor
+/// the caller should need to put the package directory on PYTHONPATH.
+#[test]
+fn package_imports_its_own_runtime_including_nested_modules() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(root, "from .nested.loader import load\nprint(load())\n");
+    let nested = root.join("src/nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::write(nested.join("__init__.ty"), "").unwrap();
+    std::fs::write(
+        nested.join("loader.ty"),
+        "pub def load() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    let out = tyc()
+        .current_dir(root)
+        .env_remove("PYTHONPATH")
+        .env("TYC_NO_SYNC", "1")
+        .args(["run", "--compile", "--python", &py])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("orphan_py_import"),
+        "{out:?}"
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Ok(value=42)");
+    assert!(std::fs::read_to_string(root.join("build/nested/loader.py"))
+        .unwrap()
+        .contains("from ..typhon_runtime import Ok, Result"));
+    let deployed = Command::new(py)
+        .current_dir(root)
+        .env_remove("PYTHONPATH")
+        .args(["-m", "build.main"])
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "{deployed:?}");
+    assert_eq!(deployed.stdout, out.stdout);
+}
+
+#[test]
+fn imported_signature_parameters_keep_the_producers_class_identity() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = r#"import producer as provider
+import other as producer
+from producer import Container, Row as ProducerRow, consume, make, make_holder
+
+class Row:
+    text: str
+
+class Child(ProducerRow):
+    pass
+
+class Grandchild(Child):
+    pass
+
+let value = make()
+let foreign: producer.Row = producer.Row(id=7)
+let quoted: 'producer.Row' = producer.Row(id=8)
+let rows: list[producer.Row] = [foreign, quoted]
+print(value.value, rows[0].id, quoted.id)
+let child = Grandchild(42)
+let local_container = Container(row=value)
+let qualified_container = provider.Container(row=child)
+let subclass_container = provider.Sub(row=value)
+let via_factory = make_holder()
+print(consume(value, value, selected=value, extra=value))
+print(provider.consume(value, value, selected=value, extra=value))
+print(consume(child, child, selected=child, extra=child))
+print(consume(local_container.row, selected=qualified_container.record))
+print(consume(local_container.echo(value), selected=qualified_container.echo(child)))
+print(consume(via_factory.row, selected=subclass_container.row))
+"#;
+    scaffold(root, source);
+    std::fs::write(
+        root.join("src/producer.ty"),
+        r#"pub class Row:
+    value: int
+
+pub class Container:
+    row: Row
+
+pub class Sub(Container):
+    pass
+
+pub class Holder:
+    row: Row
+
+impl Container:
+    def echo(self, row: Row) -> Row:
+        return row
+
+    @property
+    def record(self) -> Row:
+        return self.row
+
+pub def make() -> Row:
+    return Row(42)
+
+pub def make_holder() -> Holder:
+    return Holder(row=make())
+
+pub def consume(row: Row, *rows: Row, selected: Row, **extras: Row) -> int:
+    return row.value + selected.value
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/other.ty"), "pub class Row:\n    id: int\n").unwrap();
+    let commands = [&["check"][..], &["build", "--no-sync"][..]];
+    for args in commands {
+        let output = tyc().current_dir(root).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    let deployed = Command::new(py)
+        .current_dir(root)
+        .env_remove("PYTHONPATH")
+        .arg("build/main.py")
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "{deployed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&deployed.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["42 7 8", "84", "84", "84", "84", "84", "84"]
+    );
+    for call in [
+        "consume(Row('local'), value, selected=value, extra=value)",
+        "consume(value, Row('local'), selected=value, extra=value)",
+        "consume(value, value, selected=Row('local'), extra=value)",
+        "consume(value, value, selected=value, extra=Row('local'))",
+        "provider.consume(value, value, selected=Row('local'), extra=value)",
+        "Container(row=Row('local'))",
+        "provider.Container(row=Row('local'))",
+        "provider.Sub(row=Row('local'))",
+        "local_container.echo(Row('local'))",
+    ] {
+        std::fs::write(root.join("src/main.ty"), format!("{source}{call}\n")).unwrap();
+        for args in commands {
+            let output = tyc().current_dir(root).args(args).output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{call} {args:?}: {output:?}");
+            assert!(
+                errors.contains("tyc::type_mismatch")
+                    && errors.contains("expected `producer.Row`, found `Row`"),
+                "{call} {args:?}: {errors}"
+            );
+        }
+    }
+}
+
+#[test]
+fn package_mixed_imports_keep_local_modules_in_the_emitted_package() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        r#"import helper, os
+
+def report() -> None:
+    import math, helper as local
+    print(local.answer(), math.floor(2.5))
+
+print(helper.answer(), os.path.basename('example'))
+report()
+"#,
+    );
+    let manifest = root.join("typhon.toml");
+    let config = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(manifest, config.replace("format = false", "format = true")).unwrap();
+    std::fs::write(
+        root.join("src/__init__.py"),
+        "def helper():\n    return 'package attribute'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/helper.ty"),
+        "pub def answer() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    let built = tyc()
+        .current_dir(root)
+        .args(["build", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    for path in [None, Some(root.join("build"))] {
+        let mut command = Command::new(&py);
+        command.current_dir(root).args(["-m", "build.main"]);
+        if let Some(path) = path {
+            command.env("PYTHONPATH", path);
+        } else {
+            command.env_remove("PYTHONPATH");
+        }
+        let deployed = command.output().unwrap();
+        assert!(deployed.status.success(), "{deployed:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&deployed.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["Ok(value=42) example", "Ok(value=42) 2"]
+        );
+    }
+    let output = main_py(root);
+    let root_local = output.find("\nhelper = ").expect("local module binding");
+    let root_external = output.find("\nimport os\n").expect("external import");
+    let nested_external = output.find("\n    import math\n").expect("external import");
+    let nested_local = output.find("\n    local = ").expect("local module binding");
+    assert!(root_local < root_external, "{output}");
+    assert!(nested_external < nested_local, "{output}");
+}
+
+#[test]
+fn package_dotted_imports_keep_root_and_leaf_bindings_in_direct_python() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        r#"def globals() -> str:
+    return 'user globals'
+
+import math, review_ns.helper
+import review_ns.helper as selected
+import review_ns.plugin as plugin
+from .review_ns import helper as qualified
+from review_ns.plugin import label
+from review_ns import helper as local_again, plugin as installed_again, __plugin__
+print(review_ns.helper is selected is qualified, selected.answer(), math.floor(2.5), globals())
+print(plugin.label, label, selected is local_again, plugin is installed_again, __plugin__.value)
+"#,
+    );
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::create_dir(root.join("src/review_ns")).unwrap();
+    std::fs::write(
+        root.join("src/review_ns/helper.ty"),
+        "pub def answer() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    let installed = root.join("installed");
+    std::fs::create_dir_all(installed.join("review_ns")).unwrap();
+    std::fs::write(
+        installed.join("review_ns/plugin.py"),
+        "label = 'external'\n",
+    )
+    .unwrap();
+    std::fs::write(installed.join("review_ns/__plugin__.py"), "value = 7\n").unwrap();
+    let built = tyc()
+        .current_dir(root)
+        .args(["build", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let deployed = Command::new(py)
+        .current_dir(root)
+        .env("PYTHONPATH", installed)
+        .args(["-m", "build.main"])
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "{deployed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&deployed.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "True Ok(value=42) 2 user globals",
+            "external external True True 7"
+        ]
+    );
+}
+
+#[test]
+fn package_native_lazy_imports_defer_local_module_execution() {
+    if !Command::new("python3.15")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(
+            std::env::var_os("TYC_REQUIRE_PYTHON315").is_none(),
+            "Python 3.15 required"
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold_target(root, "3.15", "");
+    std::fs::create_dir(root.join("src/review_ns")).unwrap();
+    let helper = "print('namespace loaded')\npub def answer() -> int:\n    return 42\n";
+    for package in ["src", "src/review_ns"] {
+        std::fs::write(
+            root.join(package).join("__init__.py"),
+            "def helper():\n    return 'package attribute'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(package).join("helper.ty"), helper).unwrap();
+    }
+    std::fs::write(root.join("src/review_ns/unshadowed.ty"), helper).unwrap();
+    std::fs::write(
+        root.join("src/other.ty"),
+        "print('other loaded')\npub def report() -> int:\n    return 7\n",
+    )
+    .unwrap();
+    let manifest = root.join("typhon.toml");
+    let config = std::fs::read_to_string(&manifest).unwrap();
+    let lazy_all = "\n[optimise]\nlazy-imports = \"all\"\n";
+    for (imports, module, optimise) in [
+        (
+            "lazy import selected = helper\nlazy from other import report",
+            "selected",
+            "",
+        ),
+        (
+            "import helper\nfrom other import report",
+            "helper",
+            lazy_all,
+        ),
+        (
+            "lazy import selected = review_ns.helper\nlazy from other import report",
+            "selected",
+            "",
+        ),
+        (
+            "import review_ns.helper as selected\nfrom other import report",
+            "selected",
+            lazy_all,
+        ),
+        (
+            "import review_ns.unshadowed\nfrom other import report",
+            "review_ns.unshadowed",
+            lazy_all,
+        ),
+        (
+            "try:\n    pass\nexcept ValueError:\n    pass\nelse:\n    import review_ns.unshadowed\nfrom other import report",
+            "review_ns.unshadowed",
+            lazy_all,
+        ),
+    ] {
+        std::fs::write(&manifest, format!("{config}{optimise}")).unwrap();
+        std::fs::write(
+            root.join("src/main.ty"),
+            format!("{imports}\nprint('ready')\nprint({module}.answer(), report())\n"),
+        )
+        .unwrap();
+        let built = tyc()
+            .current_dir(root)
+            .args(["build", "--no-sync"])
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        let deployed = Command::new("python3.15")
+            .current_dir(root)
+            .env_remove("PYTHONPATH")
+            .args(["-m", "build.main"])
+            .output()
+            .unwrap();
+        assert!(deployed.status.success(), "{deployed:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&deployed.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["ready", "namespace loaded", "other loaded", "42 7"]
+        );
+    }
+}
+
+#[test]
+fn package_proxy_lazy_imports_resolve_local_modules_on_older_targets() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src/nested")).unwrap();
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    for (path, marker, value) in [
+        ("src/helper.ty", "root module loaded", 42),
+        ("src/nested/helper.ty", "nested module loaded", 7),
+    ] {
+        std::fs::write(
+            root.join(path),
+            format!(
+                "print({marker:?})\npub def answer() -> Result[int, str]:\n    return Ok({value})\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("src/nested/caller.ty"),
+        "lazy import root_helper = helper\npub def read() -> Result[int, str]:\n    return root_helper.answer()\n",
+    )
+    .unwrap();
+    for (target, legacy_path) in [("3.13", true), ("3.14", false)] {
+        scaffold_target(
+            root,
+            target,
+            r#"from nested.caller import read
+
+lazy import local = helper
+lazy import nested_helper = nested.helper
+lazy import math
+print('ready')
+print(local.answer(), nested_helper.answer(), math.floor(2.5), read())
+"#,
+        );
+        let built = tyc()
+            .current_dir(root)
+            .args(["build", "--no-sync"])
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{target}: {built:?}");
+        let mut command = Command::new(&py);
+        command.current_dir(root).args(["-m", "build.main"]);
+        if legacy_path {
+            command.env("PYTHONPATH", root.join("build"));
+        } else {
+            command.env_remove("PYTHONPATH");
+        }
+        let deployed = command.output().unwrap();
+        assert!(deployed.status.success(), "{target}: {deployed:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&deployed.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "ready",
+                "root module loaded",
+                "nested module loaded",
+                "Ok(value=42) Ok(value=7) 2 Ok(value=42)"
+            ]
+        );
+    }
+}
+
+#[test]
+fn fallback_preserves_entry_and_mixed_siblings() {
+    let Some(py) = python() else { return };
+    for project in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = if project {
+            scaffold(root, "print('main module')\n");
+            root.join("src")
+        } else {
+            std::fs::write(root.join("main.ty"), "print('main module')\n").unwrap();
+            root.to_owned()
+        };
+        let entry = src.join("cli.ty");
+        std::fs::write(
+            &entry,
+            "import main\nfrom helper import answer\nprint(answer())\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("helper.py"), "def answer(): return 42\n").unwrap();
+        for flags in [vec!["run"], vec!["run", "--compile"]] {
+            let out = tyc()
+                .current_dir(root)
+                .env_remove("PYTHONPATH")
+                .env("TYC_NO_SYNC", "1")
+                .args(flags)
+                .args(["--python", &py])
+                .arg(&entry)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["main module", "42"]
+            );
+            assert!(
+                !root.join("build").exists(),
+                "file builds must be temporary"
+            );
+        }
+    }
+}
+
+#[test]
+fn templates_and_models_require_cpython_before_any_user_code_runs() {
+    for (source, feature) in [
+        (
+            "print('early')\nlet greeting = t'hi {1}'\n",
+            "template strings",
+        ),
+        (
+            "print('early')\nmodel User:\n    name: str\n\nprint(User(name='A'))\n",
+            "Pydantic model validation",
+        ),
+        (
+            "print('early')\nfrom pydantic import BaseModel as Model\nclass User(Model):\n    name: str\n",
+            "Pydantic model validation",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        scaffold_target(tmp.path(), "3.15", source);
+        let out = tyc()
+            .current_dir(tmp.path())
+            .args(["run", "--no-fallback"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(feature),
+            "{out:?}"
+        );
+        // A missing interpreter proves the compiled path was selected even
+        // when neither Python 3.15 nor Pydantic is installed on this host.
+        let fallback = tyc()
+            .current_dir(tmp.path())
+            .env("TYC_NO_SYNC", "1")
+            .args(["run", "--python", "tyc-missing-python"])
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&fallback.stderr);
+        assert!(
+            errors.contains(feature) && errors.contains("cannot spawn"),
+            "{errors}"
+        );
+        assert!(fallback.stdout.is_empty());
+    }
+}
+
+#[test]
+fn project_file_fallback_uses_the_configured_python_target() {
+    if !Command::new("python3.15")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(
+            std::env::var_os("TYC_REQUIRE_PYTHON315").is_none(),
+            "Python 3.15 required"
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    scaffold_target(
+        tmp.path(),
+        "3.15",
+        "let greeting = t'hi {1}'\nprint(greeting.strings)\n",
+    );
+    let out = tyc()
+        .current_dir(tmp.path())
+        .env("TYC_NO_SYNC", "1")
+        .env_remove("VIRTUAL_ENV")
+        .env_remove("UV_PROJECT_ENVIRONMENT")
+        .args(["run", "src/main.ty"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "('hi ', '')");
+}
+
+fn assert_project_entry(root: &Path, py: &str, entry: &str, expected: &str) {
+    for compile in [false, true] {
+        let mut cmd = tyc();
+        cmd.current_dir(root)
+            .env_remove("PYTHONPATH")
+            .env("TYC_NO_SYNC", "1")
+            .arg("run");
+        if compile {
+            cmd.arg("--compile");
+        }
+        let out = cmd
+            .args(["--python", py, entry, "--", "arg"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{entry}, compile={compile}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "{entry}, compile={compile}"
+        );
+    }
+}
+
+#[test]
+fn temporary_runs_leave_python_metadata_untouched() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(root, "import re\nprint('done')\n");
+    let metadata = root.join("pyproject.toml");
+    let original = "[project]\nname='userproj'\nversion='5.0'\ndependencies=['pydantic']\n";
+    std::fs::write(&metadata, original).unwrap();
+    assert_project_entry(root, &py, "src/main.ty", "done");
+    assert_eq!(std::fs::read_to_string(&metadata).unwrap(), original);
+    std::fs::remove_file(&metadata).unwrap();
+    let out = tyc()
+        .current_dir(root)
+        .env("TYC_NO_SYNC", "1")
+        .args(["run", "--compile", "--temp", "--python", &py])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for artifact in ["pyproject.toml", ".venv", "uv.lock", "build"] {
+        assert!(!root.join(artifact).exists(), "unexpected {artifact}");
+    }
+}
+
+#[test]
+fn temporary_package_imports_ignore_stale_configured_output() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        "import re\nfrom app.helper import get\nprint(get())\n",
+    );
+    let config = root.join("typhon.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(config, text.replace("\"build\"", "\"app\"")).unwrap();
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    let helper = root.join("src/helper.ty");
+    std::fs::write(&helper, "pub def get() -> int:\n    return 42\n").unwrap();
+    assert_project_entry(root, &py, "src/main.ty", "42");
+    assert!(!root.join("app").exists());
+    let persistent = tyc()
+        .current_dir(root)
+        .args(["build", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(persistent.status.success(), "{persistent:?}");
+    std::fs::write(helper, "pub def get() -> int:\n    return 777\n").unwrap();
+    assert_project_entry(root, &py, "src/main.ty", "777");
+    assert!(std::fs::read_to_string(root.join("app/helper.py"))
+        .unwrap()
+        .contains("42"));
+}
+
+#[test]
+fn package_local_imports_share_one_runtime_with_python_helpers() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        "import re\nfrom helper import get\nfrom bridge import same\nprint(get(), same(Ok(42)))\n",
+    );
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::write(
+        root.join("src/helper.ty"),
+        "pub def get() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    let bridge = root.join("src/bridge.py");
+    std::fs::write(
+        &bridge,
+        "from typhon_runtime import Ok\nfrom .typhon_runtime import Ok as Local\n\
+         def same(x): return Ok is Local and isinstance(x, Ok)\n",
+    )
+    .unwrap();
+    assert_project_entry(root, &py, "src/main.ty", "Ok(value=42) True");
+    let out = tyc()
+        .current_dir(root)
+        .env_remove("PYTHONPATH")
+        .env("TYC_NO_SYNC", "1")
+        .args(["run", "--compile", "--python", &py])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "Ok(value=42) True"
+    );
+    // Copied Python is byte-for-byte source. Direct Python has no Typhon
+    // launcher, so handwritten helpers use normal package-relative imports.
+    let relative = "from .typhon_runtime import Ok\ndef same(x): return isinstance(x, Ok)\n";
+    std::fs::write(bridge, relative).unwrap();
+    let rebuilt = tyc()
+        .current_dir(root)
+        .args(["build", "--no-sync"])
+        .output()
+        .unwrap();
+    assert!(rebuilt.status.success(), "{rebuilt:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("build/bridge.py")).unwrap(),
+        relative
+    );
+    let deployed = Command::new(py)
+        .current_dir(root)
+        .env_remove("PYTHONPATH")
+        .args(["-m", "build.main"])
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "{deployed:?}");
+    assert_eq!(deployed.stdout, out.stdout);
+}
+
+#[test]
+fn package_aliases_expose_partially_initialized_modules_to_circular_imports() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(root, "from bridge import summary\nprint(summary())\n");
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::write(
+        root.join("src/bridge.py"),
+        r#"import a
+from . import a as qualified
+
+try:
+    import unstable
+except ImportError as error:
+    if str(error) != 'first attempt':
+        raise
+import unstable
+
+def summary():
+    return f'{a.value} {a is qualified} {a.__spec__.name} {unstable.value}'
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/a.py"), "x = 1\nimport b\nvalue = b.value\n").unwrap();
+    std::fs::write(root.join("src/b.py"), "from a import x\nvalue = x + 1\n").unwrap();
+    std::fs::write(root.join("src/retry_state.py"), "attempts = 0\n").unwrap();
+    std::fs::write(
+        root.join("src/unstable.py"),
+        r#"from . import retry_state
+retry_state.attempts += 1
+x = retry_state.attempts
+import unstable_peer
+if x == 1:
+    raise ImportError('first attempt')
+value = x
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/unstable_peer.py"),
+        "from unstable import x\n",
+    )
+    .unwrap();
+    for flags in [&[][..], &["--no-build"][..], &["--temp"][..]] {
+        let output = tyc()
+            .current_dir(root)
+            .env("TYC_NO_SYNC", "1")
+            .env("PYTHONPATH", root.join("build"))
+            .args(["run", "--compile", "--python", &py])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "2 True build.a 2"
+        );
+    }
+}
+
+#[test]
+fn package_namespace_children_share_the_runtime_without_shadowing_installed_packages() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        "import review_ns.helper\nfrom bridge import same\nprint(review_ns.helper.get(), same())\n",
+    );
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::create_dir(root.join("src/review_ns")).unwrap();
+    std::fs::write(
+        root.join("src/review_ns/helper.ty"),
+        "pub def get() -> Result[int, str]:\n    return Ok(42)\n",
+    )
+    .unwrap();
+    // Python helpers are copied verbatim. Their bare and package-qualified
+    // imports must resolve to one module with the package's own runtime.
+    std::fs::write(
+        root.join("src/bridge.py"),
+        r#"import review_ns.helper
+from build.review_ns import helper as qualified
+from .typhon_runtime import Ok
+import other_ns
+from review_ns import plugin
+
+def same():
+    return (review_ns.helper is qualified and isinstance(qualified.get(), Ok)
+            and other_ns.installed and plugin.installed)
+"#,
+    )
+    .unwrap();
+    // An uninitialised directory alone must not capture a regular package
+    // later on sys.path, even if the directory contains Python modules.
+    std::fs::create_dir(root.join("src/other_ns")).unwrap();
+    std::fs::write(root.join("src/other_ns/local.py"), "").unwrap();
+    // Other portions of the same namespace must remain importable.
+    std::fs::create_dir_all(root.join("installed/review_ns")).unwrap();
+    std::fs::write(
+        root.join("installed/review_ns/plugin.py"),
+        "installed = True\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("installed/other_ns")).unwrap();
+    std::fs::write(
+        root.join("installed/other_ns/__init__.py"),
+        "installed = True\n",
+    )
+    .unwrap();
+    let paths = std::env::join_paths([root.join("build"), root.join("installed")]).unwrap();
+    for flags in [
+        vec![],
+        vec!["--no-build"],
+        vec!["--temp"],
+        vec!["src/main.ty"],
+    ] {
+        let out = tyc()
+            .current_dir(root)
+            .env("TYC_NO_SYNC", "1")
+            .env("PYTHONPATH", &paths)
+            .args(["run", "--compile", "--python", &py])
+            .args(&flags)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flags:?}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "Ok(value=42) True"
+        );
+    }
+}
+
+#[test]
+fn package_file_keeps_project_cwd_and_absolute_and_relative_imports() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(
+        root,
+        "import re\nimport sys\nfrom helper import get\nfrom .sibling import value\nwith open('config.txt') as f:\n    print(f.read(), get(), value, sys.argv[1])\n",
+    );
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    std::fs::write(root.join("src/helper.py"), "def get(): return 42\n").unwrap();
+    std::fs::write(root.join("src/sibling.py"), "value = 7\n").unwrap();
+    std::fs::write(root.join("config.txt"), "project").unwrap();
+    // A persistent build must not win import resolution during a temp run.
+    std::fs::create_dir(root.join("build")).unwrap();
+    std::fs::write(
+        root.join("build/__init__.py"),
+        "raise RuntimeError('stale')\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    let py = {
+        let exe = Command::new(py)
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        std::os::unix::fs::symlink(
+            String::from_utf8(exe.stdout).unwrap().trim(),
+            root.join("python3"),
+        )
+        .unwrap();
+        String::from("./python3")
+    };
+    assert_project_entry(root, &py, "src/main.ty", "project 42 7 arg");
+}
+
+#[test]
+fn nested_file_finds_runtime_with_or_without_an_enclosing_package() {
+    let Some(py) = python() else { return };
+    for package in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        scaffold(root, "");
+        if package {
+            std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+        }
+        std::fs::create_dir(root.join("src/sub")).unwrap();
+        std::fs::write(root.join("src/sub/cli.ty"), "import re\nprint(Ok(42))\n").unwrap();
+        assert_project_entry(root, &py, "src/sub/cli.ty", "Ok(value=42)");
+    }
+}
+
+#[test]
+fn package_executes_exact_file_once_even_when_a_module_name_is_ambiguous() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    scaffold(root, "");
+    let init = root.join("src/__init__.ty");
+    std::fs::write(&init, "import re\nprint('init')\n").unwrap();
+    assert_project_entry(root, &py, "src/__init__.ty", "init");
+    std::fs::write(init, "").unwrap();
+    std::fs::create_dir(root.join("src/foo")).unwrap();
+    std::fs::write(root.join("src/foo/__init__.ty"), "").unwrap();
+    std::fs::write(root.join("src/foo/bar.ty"), "print('different')\n").unwrap();
+    std::fs::write(root.join("src/foo/__main__.ty"), "print('different')\n").unwrap();
+    for entry in ["src/foo.bar.ty", "src/foo.ty"] {
+        std::fs::write(root.join(entry), "import re\nprint('selected')\n").unwrap();
+        assert_project_entry(root, &py, entry, "selected");
+    }
+}

@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `bool`, found `pandas.DataFrame`
+
+import pandas as pd
+
+let frame = pd.read_csv("report.csv")
+# fix: let no_rows: bool = frame.head().empty
+let no_rows: bool = frame.head()

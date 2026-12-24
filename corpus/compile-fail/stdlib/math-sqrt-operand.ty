@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: function `sqrt`
+import math
+
+# fix: let root = math.sqrt(16.0)
+let root = math.sqrt("16")

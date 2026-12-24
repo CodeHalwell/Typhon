@@ -14,6 +14,7 @@ pub class HttpRequest:
     client_id: ClientId
     method: str
     path: str
+    query: str
     headers: dict[str, str]
     body: bytes
 

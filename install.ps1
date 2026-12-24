@@ -3,7 +3,8 @@
     Install the Typhon compiler (tyc) on Windows.
 
 .DESCRIPTION
-    Downloads a pre-built `tyc.exe` from the latest GitHub Release,
+    Downloads a pre-built `tyc.exe` from the newest stable v1+ release
+    (or the newest public tag, including previews, until 1.0 ships),
     verifies its SHA-256 checksum, extracts it to a per-user install
     directory, and adds that directory to the user-level PATH.
 
@@ -177,21 +178,29 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 
 if (-not $Version -or $Version.Trim() -eq '') {
     Write-Step "Resolving latest release from GitHub API"
-    # /releases/latest excludes pre-releases, and every alpha/beta tag is
-    # (correctly) published as a pre-release — so it would resolve to a
-    # stale build during the pre-1.0 line. The release list is ordered
-    # newest-first and includes pre-releases. Unauthenticated requests
-    # never receive draft releases, but filter them defensively anyway.
-    $apiUrl = "https://api.github.com/repos/$Repo/releases?per_page=5"
-    try {
-        $releases = Invoke-RestMethod -Uri $apiUrl -Headers @{
-            'User-Agent' = 'typhon-install-ps1'
-        } @WebRequestExtra
-    } catch {
-        Stop-WithError "Could not query GitHub Releases: $_"
-    }
-    $release = @($releases) | Where-Object { -not $_.draft } | Select-Object -First 1
-    $Version = $release.tag_name
+    # Ignore historical stable v0 tags when looking for a stable v1+.
+    $page = 1
+    $preview = $null
+    do {
+        $apiUrl = "https://api.github.com/repos/$Repo/releases?per_page=100&page=$page"
+        try {
+            $releases = Invoke-RestMethod -Uri $apiUrl -Headers @{
+                'User-Agent' = 'typhon-install-ps1'
+            } @WebRequestExtra
+        } catch {
+            Stop-WithError "Could not query GitHub Releases: $_"
+        }
+        foreach ($release in $releases) {
+            if ($release.draft -or $release.tag_name -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?\z') { continue }
+            if (-not $preview) { $preview = $release.tag_name }
+            if (-not $release.prerelease -and $release.tag_name -cmatch '^v[1-9][0-9]*\.[0-9]+\.[0-9]+\z') {
+                $Version = $release.tag_name
+                break
+            }
+        }
+        $page++
+    } while (-not $Version -and $releases.Count -eq 100)
+    if (-not $Version) { $Version = $preview }
     if (-not $Version) {
         Stop-WithError "Could not determine latest release tag from $apiUrl"
     }
@@ -200,6 +209,9 @@ if (-not $Version -or $Version.Trim() -eq '') {
     Write-Step "Using requested version: $Version"
 }
 
+if ($Version -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?\z') {
+    Stop-WithError "Expected a release tag like v1.0.0 or v1.0.0-beta.8"
+}
 $VersionNoV = $Version.TrimStart('v')
 
 # ---------------------------------------------------------------------------
@@ -241,11 +253,13 @@ Check that the release exists: https://github.com/$Repo/releases/tag/$Version"
     # `<hash> *<file>` in binary mode. Our own release workflow emits the
     # text form, but accept both shapes so a hand-rolled SHA256SUMS
     # (`sha256sum -b`) still verifies correctly.
-    $expectedLine = Get-Content -LiteralPath $ChecksumsPath | Where-Object { $_ -match "[\s\*]$([regex]::Escape($ZipName))\s*$" } | Select-Object -First 1
-    if (-not $expectedLine) {
-        Stop-WithError "No checksum entry for $ZipName in $ChecksumsName"
+    $expectedLines = @(Get-Content -LiteralPath $ChecksumsPath | Where-Object {
+        $_ -cmatch "^[0-9A-Fa-f]{64} [ *]$([regex]::Escape($ZipName))$"
+    })
+    if ($expectedLines.Count -ne 1) {
+        Stop-WithError "Expected exactly one checksum entry for $ZipName in $ChecksumsName"
     }
-    $expectedHash = ($expectedLine -split '\s+', 2)[0].ToLowerInvariant()
+    $expectedHash = $expectedLines[0].Substring(0, 64).ToLowerInvariant()
     $actualHash   = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($expectedHash -ne $actualHash) {
         Stop-WithError "SHA-256 mismatch for ${ZipName}:
@@ -269,7 +283,13 @@ Check that the release exists: https://github.com/$Repo/releases/tag/$Version"
         Skip-Attestation "build provenance not checked: this gh has no 'attestation verify' command (too old)."
     } else {
         Write-Step "Verifying build provenance (gh attestation verify)"
-        $verify = Invoke-Gh @('attestation', 'verify', $ZipPath, '--repo', $AttestationRepo)
+        $verifyArgs = @('attestation', 'verify', $ZipPath, '--repo', $AttestationRepo)
+        # beta.8 was dispatched from main. Later builds must attest this tag.
+        if ($Version -notmatch '^v(0\.|1\.0\.0-(alpha|beta\.[1-8]$))') {
+            $verifyArgs += @('--source-ref', "refs/tags/$Version",
+                '--signer-workflow', "$AttestationRepo/.github/workflows/release.yml")
+        }
+        $verify = Invoke-Gh $verifyArgs
         if ($verify.Code -eq 0) {
             Write-Step "Build provenance OK (built by $AttestationRepo)"
         } else {
@@ -312,14 +332,8 @@ Refusing to install. Report this at https://github.com/$Repo/security"
     # holding tyc.exe and the README / LICENSE.
     $InnerDir = Join-Path $ExtractDir "tyc-$VersionNoV-$target"
     $ExtractedExe = Join-Path $InnerDir 'tyc.exe'
-    if (-not (Test-Path -LiteralPath $ExtractedExe)) {
-        # Fallback: look for tyc.exe anywhere in the extracted tree.
-        $found = Get-ChildItem -Path $ExtractDir -Recurse -Filter 'tyc.exe' | Select-Object -First 1
-        if ($found) {
-            $ExtractedExe = $found.FullName
-        } else {
-            Stop-WithError "Expected tyc.exe not found in archive at $InnerDir"
-        }
+    if (-not (Test-Path -LiteralPath $ExtractedExe -PathType Leaf)) {
+        Stop-WithError "Expected tyc.exe not found in archive at $InnerDir"
     }
 
     # -----------------------------------------------------------------------
@@ -331,24 +345,31 @@ Refusing to install. Report this at https://github.com/$Repo/security"
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
+    $InstallDir = (Resolve-Path -LiteralPath $InstallDir).ProviderPath
     $DestExe = Join-Path $InstallDir 'tyc.exe'
-
-    # If a previous install is currently running, the move will fail with
-    # a sharing violation. Try a slightly delayed retry, but surface a
-    # clear error if that doesn't help — the user knows whether tyc is
-    # running better than we do.
-    $maxAttempts = 3
-    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-        try {
-            Copy-Item -LiteralPath $ExtractedExe -Destination $DestExe -Force
-            break
-        } catch {
-            if ($attempt -eq $maxAttempts) {
-                Stop-WithError "Failed to install ${DestExe}: $_
-If tyc.exe is currently running, close all sessions and retry."
-            }
-            Start-Sleep -Seconds 1
+    $StagedExe = Join-Path $InstallDir ('.tyc-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $BackupExe = "$StagedExe.bak"
+    $upgrade = [IO.File]::Exists($DestExe)
+    # Stage on the destination volume so Replace/Move is atomic. No PATH or
+    # binary changes until the actual executable loads and reports this tag.
+    try {
+        [IO.File]::Copy($ExtractedExe, $StagedExe)
+        $reported = @(& $StagedExe --version)
+        if ($LASTEXITCODE -ne 0 -or $reported.Count -ne 1 -or $reported[0] -cne "tyc $VersionNoV") {
+            Stop-WithError "Staged executable did not report tyc $VersionNoV. Installation unchanged."
         }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                if ($upgrade) { [IO.File]::Replace($StagedExe, $DestExe, $BackupExe) }
+                else { [IO.File]::Move($StagedExe, $DestExe) }
+                break
+            } catch {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Seconds 1
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue
     }
 
     # -----------------------------------------------------------------------
@@ -373,10 +394,15 @@ If tyc.exe is currently running, close all sessions and retry."
             # existing user PATH already has a trailing semicolon (common
             # leftover from previous tooling).
             $newUserPath = if ($userPath) { "$($userPath.TrimEnd(';'));$InstallDir" } else { $InstallDir }
-            [Environment]::SetEnvironmentVariable('PATH', $newUserPath, 'User')
-            # Also expose it in the current session so the smoke test
-            # below (and any follow-up command the user runs in this
-            # window) picks it up immediately.
+            try {
+                [Environment]::SetEnvironmentVariable('PATH', $newUserPath, 'User')
+            } catch {
+                if ($upgrade) { [IO.File]::Replace($BackupExe, $DestExe, $StagedExe) }
+                else { [IO.File]::Delete($DestExe) }
+                Remove-Item -LiteralPath $StagedExe -Force -ErrorAction SilentlyContinue
+                throw
+            }
+            # Also expose it in the current session.
             $env:PATH = "$env:PATH;$InstallDir"
             Write-Warn "Open a new terminal for the PATH change to take effect in other shells."
         }
@@ -384,17 +410,9 @@ If tyc.exe is currently running, close all sessions and retry."
         Write-Step "Skipping PATH modification (-NoPath)."
     }
 
-    # -----------------------------------------------------------------------
-    # Smoke-test
-    # -----------------------------------------------------------------------
-
+    if ($upgrade) { Remove-Item -LiteralPath $BackupExe -Force -ErrorAction SilentlyContinue }
     Write-Step "Installed $DestExe"
-    try {
-        & $DestExe --version | ForEach-Object { "    $_" } | Write-Host
-    } catch {
-        Write-Warn "tyc --version failed: $_"
-    }
-
+    Write-Host "    $($reported[0])"
     Write-Step "Done. Run ``tyc --help`` to get started."
 }
 finally {

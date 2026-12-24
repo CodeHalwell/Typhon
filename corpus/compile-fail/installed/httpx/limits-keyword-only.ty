@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `httpx.Limits`: expected 0, got 1
+# dependencies: httpx
+
+import httpx
+
+# fix: httpx.Limits(max_connections=10)
+httpx.Limits(10)

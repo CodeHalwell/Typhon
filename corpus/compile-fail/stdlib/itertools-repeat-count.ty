@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: constructor `repeat.__new__`
+from itertools import repeat
+
+# fix: let copies = repeat("ok", 2)
+let copies = repeat("ok", "2")

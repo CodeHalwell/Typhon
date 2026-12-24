@@ -1,10 +1,12 @@
 from __future__ import annotations
-from typhon_runtime import Ok, Err, Result
+
 import dataclasses
 import json
+
 from anthropic import Anthropic
 from models import AgentEvent, FinalAnswerEvent, ThoughtEvent, ToolCallEvent
 from store import NoteStore
+from typhon_runtime import Err, Ok, Result
 
 
 @dataclasses.dataclass(slots=True)
@@ -51,13 +53,20 @@ class Agent:
 
     def dispatch(self, name: str, args: dict[str, object]) -> tuple[str, bool]:
         if name == "save_note":
-            match self.store.save(str(args["title"]), str(args["body"])):
+            title = args.get("title")
+            body = args.get("body")
+            if not isinstance(title, str) or not isinstance(body, str):
+                return (json.dumps({"error": "title and body must be strings"}), False)
+            match self.store.save(title, body):
                 case Ok(note):
                     return (json.dumps({"saved_id": note.id}), True)
                 case Err(e):
                     return (json.dumps({"error": e.reason}), False)
         if name == "search_notes":
-            hits = self.store.search(str(args["query"]))
+            query = args.get("query")
+            if not isinstance(query, str):
+                return (json.dumps({"error": "query must be a string"}), False)
+            hits = self.store.search(query)
             return (
                 json.dumps(
                     {

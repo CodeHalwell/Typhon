@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+
+# fix: def scale(value: int, factor: int = 2) -> int:
+def scale(value: int, factor: int = "2") -> int:
+    return value * factor

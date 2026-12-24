@@ -1,0 +1,15 @@
+# expect: tyc::arg_count
+# message: expected 1, got 2
+
+class Counter:
+    total: int = 0
+
+
+impl Counter:
+    def add(self, amount: int) -> None:
+        self.total += amount
+
+
+let counter: Counter = Counter()
+# fix: counter.add(1)
+counter.add(1, 2)

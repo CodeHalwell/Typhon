@@ -1,0 +1,8 @@
+# expect: ty::invalid-assignment
+# message: not assignable to attribute `row_factory`
+import sqlite3
+
+
+def use_named_rows(db: sqlite3.Connection) -> None:
+    # fix: db.row_factory = sqlite3.Row
+    db.row_factory = "Row"

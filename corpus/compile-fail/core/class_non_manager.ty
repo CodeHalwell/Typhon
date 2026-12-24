@@ -1,0 +1,11 @@
+# expect: tyc::not_a_context_manager
+# message: `Basket` is not a context manager
+
+class Basket:
+    count: int
+
+
+def display(basket: Basket) -> None:
+    # fix: if basket.count > 0:
+    with basket:
+        print(basket.count)

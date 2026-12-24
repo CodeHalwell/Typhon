@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: `Request.__init__`
+from urllib.request import Request
+
+# fix: let request = Request("https://example.org/", method="GET")
+let request = Request("https://example.org/", method=5)

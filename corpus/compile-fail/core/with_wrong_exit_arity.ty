@@ -1,0 +1,16 @@
+# expect: tyc::not_a_context_manager
+# message: __exit__
+
+class Guard:
+    pass
+
+impl Guard:
+    def __enter__(self) -> int:
+        return 1
+
+    # fix: def __exit__(self, kind: object, exc: object, trace: object) -> None:
+    def __exit__(self) -> None:
+        pass
+
+with Guard() as value:
+    print(value)

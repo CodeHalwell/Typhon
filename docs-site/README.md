@@ -6,7 +6,7 @@ The full documentation for the Typhon language, built with [Astro](https://astro
 
 ```bash
 cd docs-site
-npm install
+npm ci
 npm run dev
 ```
 
@@ -18,6 +18,16 @@ The site is served at `http://localhost:4321/Typhon/` (note the `/Typhon` base).
 npm run build      # produces dist/
 npm run preview    # serves dist/ locally
 ```
+
+## Checking the tutorials
+
+Build `tyc` locally and install Python 3.15. From `docs-site/`, run `python3.15 scripts/check-tutorials.py ../tyc/target/debug/tyc` to check the README, getting started programs and CLI recipe in disposable projects.
+
+To check the CI and testing recipes, install `ty==1.5.0` and `pytest==9.0.2` into your Python 3.15 environment and put its executables on `PATH`. From `docs-site/`, run `python3.15 ../scripts/test-ty-integration.py ../tyc/target/debug/tyc`. This also tests temporary and persistent checker output, package imports and failures in user code.
+
+## Dependency maintenance
+
+The `svgo` overrides keep its selector parser and DOM traversal helpers on patched releases while upstream still requests older major versions. When updating `svgo`, remove the overrides once its own dependency ranges select the patched versions. Check `npm audit` and build the full site, including optimized SVGs.
 
 ## Deployment
 

@@ -731,7 +731,7 @@ mod tests {
             raw_pdb: false,
         };
         let err = run(args).expect_err("missing entry must fail");
-        let msg = format!("{err:?}");
+        let msg = err.to_string();
         assert!(
             msg.contains("does not exist"),
             "expected 'does not exist' error, got: {msg}"

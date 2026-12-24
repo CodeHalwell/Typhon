@@ -1,0 +1,8 @@
+# expect: ty::missing-argument
+# message: required parameter `sql`
+from sqlite3 import Connection, Cursor
+
+
+def query(db: Connection) -> Cursor:
+    # fix: return db.execute("SELECT 1")
+    return db.execute()

@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: expected `str`, found `bool`
+
+from jsonschema import Draft202012Validator as Validator
+
+let validator = Validator(schema={"type": "integer"})
+# fix: let valid: bool = validator.is_valid(42)
+let valid: str = validator.is_valid(42)

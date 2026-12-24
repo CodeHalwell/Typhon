@@ -1,0 +1,10 @@
+# expect: tyc::type_mismatch
+# message: expected `list[object]`, found `list[int]`
+
+def insert(items: list[object]) -> None:
+    items.append("item")
+
+
+# fix: let values: list[object] = [1]
+let values: list[int] = [1]
+insert(values)

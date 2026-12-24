@@ -1,0 +1,9 @@
+# expect: tyc::duplicate_argument
+# message: multiple values for argument `name`
+
+def greet(name: str) -> None:
+    print(name)
+
+
+# fix: greet("Ada")
+greet("Ada", name="Ada")

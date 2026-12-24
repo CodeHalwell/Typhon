@@ -1,0 +1,6 @@
+# expect: ty::too-many-positional-arguments
+# message: function `monthrange`
+import calendar
+
+# fix: let month = calendar.monthrange(2025, 3)
+let month = calendar.monthrange(2025, 3, 1)

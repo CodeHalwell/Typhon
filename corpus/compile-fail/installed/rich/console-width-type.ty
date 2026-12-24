@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `int | None`, found `str`
+# dependencies: rich
+
+from rich.console import Console
+
+# fix: Console(width=80)
+Console(width="80")

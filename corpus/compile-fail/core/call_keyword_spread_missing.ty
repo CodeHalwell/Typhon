@@ -1,0 +1,9 @@
+# expect: tyc::missing_argument
+# message: `number`
+# run: offline
+
+def add(number: int) -> int:
+    return number + 1
+
+# fix: print(add(**{"number": 2}))
+print(add(**{}))

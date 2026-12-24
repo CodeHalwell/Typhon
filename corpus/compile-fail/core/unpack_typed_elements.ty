@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+
+let numbers: list[int] = [1, 2]
+# fix: let (first: int, second: int) = numbers
+let (first: str, second: int) = numbers
+print(first, second)

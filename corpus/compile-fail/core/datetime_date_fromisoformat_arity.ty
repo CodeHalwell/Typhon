@@ -1,0 +1,6 @@
+# expect: tyc::missing_argument
+# message: `date_string`
+from datetime import date
+
+# fix: let leap_day = date.fromisoformat("2024-02-29")
+let leap_day = date.fromisoformat()

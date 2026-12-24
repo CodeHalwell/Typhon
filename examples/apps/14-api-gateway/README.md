@@ -75,14 +75,32 @@ A production-shaped L7 reverse proxy / API gateway with:
 cd examples/apps/14-api-gateway
 tyc check src/
 tyc build
-python build/main.py
-# in another shell:
-curl http://localhost:8080/_gateway/health
-curl http://localhost:8080/_gateway/metrics
-curl -X POST http://localhost:8080/_gateway/reload
-curl -H 'authorization: bearer dev-token' http://localhost:8080/api/users
+
+# Run a local upstream and the gateway with an authenticated route.
+(
+    demo_dir=$(mktemp -d) || exit 1
+    mkdir -p "$demo_dir/upstream/api"
+    printf '%s\n' '{"users":["ada"]}' > "$demo_dir/upstream/api/users.json"
+    touch "$demo_dir/upstream/health"
+    cat > "$demo_dir/routes.json" <<'JSON'
+{"routes":[{"id":"users","methods":["GET"],"path_glob":"/api/**",
+  "requires_auth":true,"upstreams":[{"id":"demo","base_url":"http://127.0.0.1:9001"}]}]}
+JSON
+    python3.13 -m http.server 9001 --bind 127.0.0.1 --directory "$demo_dir/upstream" &
+    upstream_pid=$!
+    trap 'kill "$upstream_pid" 2>/dev/null || true; rm -r -- "$demo_dir"' EXIT
+    GW_ROUTES="$demo_dir/routes.json" uv run python build/main.py
+)
 ```
 
-Set `GW_ROUTES=/path/to/routes.json` to point at a real route file; without
-one, a single fallback route is wired up that proxies `/**` to
-`http://127.0.0.1:9001` + `:9002` (round-robin).
+In another terminal, proxy a request and then query the metrics for its route.
+
+```bash
+curl -fsS http://127.0.0.1:8080/_gateway/health
+curl -fsS -H 'authorization: bearer dev-token' http://127.0.0.1:8080/api/users.json
+curl -fsS http://127.0.0.1:8080/_gateway/metrics
+curl -fsS -X POST http://127.0.0.1:8080/_gateway/reload
+```
+
+Without a route file, the gateway round-robins `/**` to
+`http://127.0.0.1:9001` and `http://127.0.0.1:9002`.

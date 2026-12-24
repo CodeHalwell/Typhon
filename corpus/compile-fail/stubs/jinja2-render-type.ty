@@ -1,0 +1,10 @@
+# expect: tyc::type_mismatch
+# message: expected `bytes`, found `str`
+
+import jinja2
+
+let loader = jinja2.FileSystemLoader("templates")
+let templates = jinja2.Environment(loader=loader, autoescape=True)
+let page = templates.get_template("index.html")
+# fix: let html: str = page.render(name="Ada")
+let html: bytes = page.render(name="Ada")

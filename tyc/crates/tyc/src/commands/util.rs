@@ -387,7 +387,12 @@ pub fn aggregate_pub_star_shapes(
             // sibling; make them absolute before they move to the package key.
             let sibling_shape =
                 tyc_db::absolutise_extension_sentinels(sibling_shape, &sibling_dotted, false);
-            merge_pub_visible(&mut merged, &sibling_shape, Some(&visible_set));
+            merge_pub_visible(
+                &mut merged,
+                &sibling_shape,
+                &sibling_dotted,
+                Some(&visible_set),
+            );
         }
         // Direct sub-packages: any __init__ whose parent.parent == pkg_dir.
         // Filter the merge through the sub-package's effective public
@@ -424,7 +429,7 @@ pub fn aggregate_pub_star_shapes(
             );
             let visible_set: HashSet<&str> = surface.iter().map(|s| s.as_str()).collect();
             let sub_shape = tyc_db::absolutise_extension_sentinels(sub_shape, &sub_dotted, true);
-            merge_pub_visible(&mut merged, &sub_shape, Some(&visible_set));
+            merge_pub_visible(&mut merged, &sub_shape, &sub_dotted, Some(&visible_set));
         }
         shape_map.insert(pkg_dotted, merged);
     }
@@ -507,6 +512,7 @@ fn effective_pub_surface(
 fn merge_pub_visible(
     dst: &mut ModuleShapes,
     src: &ModuleShapes,
+    source_module: &str,
     visible: Option<&std::collections::HashSet<&str>>,
 ) {
     let include = |name: &str| -> bool {
@@ -538,9 +544,14 @@ fn merge_pub_visible(
             continue;
         }
         if include(name) {
-            dst.class_shapes
-                .entry(name.clone())
-                .or_insert_with(|| shape.clone());
+            dst.class_shapes.entry(name.clone()).or_insert_with(|| {
+                let mut exported = shape.clone();
+                // Preserve the leaf declaration across nested facades.
+                exported
+                    .reexported_from
+                    .get_or_insert_with(|| source_module.to_owned());
+                exported
+            });
         }
     }
     for (name, tps) in &src.class_type_params {
@@ -663,6 +674,24 @@ mod tests {
     use super::*;
     use crate::config::TyphonConfig;
 
+    #[test]
+    fn nested_facades_preserve_the_factory_class_owner() {
+        let src = tyc_db::extract_shapes_for_path(
+            "pkg/models/user.ty",
+            "pub class User:\n    id: int\n\npub def make_user() -> User:\n    return User(1)\n",
+        );
+        let mut models = ModuleShapes::default();
+        let mut pkg = ModuleShapes::default();
+        merge_pub_visible(&mut models, &src, "pkg.models.user", None);
+        merge_pub_visible(&mut pkg, &models, "pkg.models", None);
+        assert_eq!(
+            pkg.imported_function("pkg", "make_user")
+                .unwrap()
+                .return_type,
+            tyc_types::Type::Class("pkg.models.user.User".to_owned())
+        );
+    }
+
     /// A `pub *` facade must carry every shape table the consumer's checker
     /// reads, not just classes and functions: without `newtypes` a
     /// re-exported `newtype UserId = int` behaved as a plain class at the
@@ -688,7 +717,7 @@ mod tests {
             ["UserId", "Point", "Color", "Pair", "Box", "fetch"]
                 .into_iter()
                 .collect();
-        merge_pub_visible(&mut dst, &src, Some(&visible));
+        merge_pub_visible(&mut dst, &src, "pkg.models", Some(&visible));
         assert!(dst.newtypes.contains_key("UserId"));
         assert!(dst.frozen_classes.contains("Point"));
         assert!(dst.enums.contains_key("Color"));
@@ -703,7 +732,7 @@ mod tests {
         // Names outside the visible set stay out.
         let mut narrow = ModuleShapes::default();
         let only: std::collections::HashSet<&str> = ["UserId"].into_iter().collect();
-        merge_pub_visible(&mut narrow, &src, Some(&only));
+        merge_pub_visible(&mut narrow, &src, "pkg.models", Some(&only));
         assert!(narrow.newtypes.contains_key("UserId"));
         assert!(!narrow.frozen_classes.contains("Point"));
         assert!(!narrow.enums.contains_key("Color"));
@@ -730,8 +759,8 @@ mod tests {
         assert!(a.class_shapes.contains_key("__typhon_builtin_ext_str"));
         let mut dst = ModuleShapes::default();
         let none: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        merge_pub_visible(&mut dst, &a, Some(&none));
-        merge_pub_visible(&mut dst, &b, Some(&none));
+        merge_pub_visible(&mut dst, &a, "pkg.a", Some(&none));
+        merge_pub_visible(&mut dst, &b, "pkg.b", Some(&none));
         let merged = &dst.class_shapes["__typhon_builtin_ext_str"];
         assert!(merged.methods.contains_key("slug"));
         assert!(merged.methods.contains_key("shout"));

@@ -61,7 +61,11 @@ positives.
 
 ### Read-view covariance (v0.9.0)
 
-For built-in containers the read-only protocols are covariant on their type parameter: `list[Subclass]` / `tuple[Subclass]` / `set[Subclass]` / `frozenset[Subclass]` flow into `Sequence[Super]` / `Iterable[Super]` / `Iterator[Super]` / `Collection[Super]` / `Container[Super]` / `Reversible[Super]` when `Subclass` inherits `Super`. `dict[K, V]` is K-invariant + V-covariant under `Mapping[K, V]` and `MutableMapping[K, V]`. The covariance is read-protocol-only — `list[Subclass]` does *not* flow into `list[Super]` (writes through the wide view would corrupt the underlying typing).
+A read-only view can widen the element type when the container implements that protocol. For example, if `Dog` inherits `Animal`, a `list[Dog]` can be read as a `Sequence[Animal]`. A fixed tuple must satisfy the requested element type at **every** position. A `set` or `frozenset` can be an `Iterable`, but lacks indexing and reversal, so it cannot be a `Sequence` or `Reversible`.
+
+`Iterator[T]` requires `next()` support. Use `iter(text)` or `iter(items)` when an API requires an iterator. Strings, lists, tuples and sets can be passed directly to an `Iterable` parameter.
+
+Mutable containers keep their write constraints. `list[Dog]` cannot become `list[Animal]`, since a caller could append a different animal. A `dict[K, V]` viewed as `Mapping[K, V]` keeps the key type invariant and allows the value type to widen. `MutableMapping[K, V]` is invariant in both parameters.
 
 ### Variant → parametric union assignability (v0.9.0)
 

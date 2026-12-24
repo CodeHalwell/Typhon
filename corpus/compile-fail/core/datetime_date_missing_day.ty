@@ -1,0 +1,6 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `date`: `day`
+from datetime import date
+
+# fix: let leap_day = date(2024, 2, 29)
+let leap_day = date(2024, 2)

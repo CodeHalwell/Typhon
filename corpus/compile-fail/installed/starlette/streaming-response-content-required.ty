@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `StreamingResponse`: `content`
+# dependencies: starlette
+
+from starlette.responses import StreamingResponse
+
+# fix: StreamingResponse(iter(["ready"]))
+StreamingResponse()

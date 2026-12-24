@@ -26,3 +26,30 @@ SOFTWARE.
 This project vendors a fork of Ruff (https://github.com/astral-sh/ruff) under
 tyc/vendor/, which is redistributed under its own MIT license. See
 tyc/vendor/LICENSE for the upstream copyright notice and license text.
+
+CPython adaptations
+
+Portions of the VM and the valid-programs corpus are adapted from CPython
+(https://github.com/python/cpython) and retain the upstream terms.
+Copyright (c) 2001-2024 Python Software Foundation; All Rights Reserved
+See corpus/valid/LICENSE-CPython.txt in the source tree or LICENSE-CPython.txt
+in binary releases for the license agreements and copyright notices.
+
+The compiler embeds standard library adaptations from
+tyc/crates/tyc-vm/src/shims/. We translated these modules to the VM's
+Python subset and connected them to its native helpers. In particular,
+datetime and time use UTC, random uses the VM's generator, and copy
+reconstructs instances from their attributes and slots. The collections.abc
+and posixpath shims use native type checks and filesystem operations.
+
+We ported math.fsum to Rust in tyc/crates/tyc-vm/src/builtins.rs.
+In tyc/crates/tyc-vm/src/list_sort.rs we adapted the comparison order of
+CPython 3.13.5's Objects/listobject.c to Rust and the VM's values, including
+natural runs, powersort merge scheduling and galloping searches.
+
+The source tree also includes adapted Python 3.13 standard library modules
+in corpus/valid/. See corpus/valid/README.md for their origin and changes.
+
+Binary releases include Ruff's license in LICENSE-ruff and the notices
+for linked dependencies in THIRD-PARTY-NOTICES.txt and
+COPYRIGHT-library.html.

@@ -204,7 +204,7 @@ let result: str = "x" + 1   # error: unsupported operand types for `+`
 
 ### `tyc::attribute_not_found` — error
 
-Attribute access on a value whose static type doesn't declare that attribute (and isn't `Any`). v0.8.0 widened the firing site from `TypeVar`-bounded parameters to also include direct class instances (`p: Point`) and generic-class receivers (`s: Stream[int]`). v0.8.1 narrowed it again: venv-introspected third-party classes now carry a `partial` shape marker on `InterfaceShape`, and `class_hierarchy_fully_known` returns `false` whenever any class in the chain is partial. The net effect: calls like `uvicorn.Server.serve(...)`, `httpx.AsyncClient.aclose(...)`, `fastapi.Request.body(...)` against third-party libraries do not false-positive. Skipped in `unsafe:` regions and on dunder / leading-underscore names.
+The receiver's known type lacks the member. Check the spelling on the declared class, including inherited attributes. This applies to a known class returned by a factory, such as SQLAlchemy's `create_engine` when a local `.dty` declares the engine API. Opaque Python values and explicit `Any` remain permissive. A partial or dynamically supplied API may require runtime validation.
 
 ```ty
 let p: Point = Point(x=1, y=2)
@@ -574,6 +574,10 @@ add(1, 2, 3)          # error: expected 2, got 3
 
 **Fix:** Pass the correct number of arguments.
 
+### `tyc::duplicate_argument` — error
+
+A parameter receives more than one value. For `def greet(name: str) -> str`, choose either `greet("Ada")` or `greet(name="Ada")`. A positional value plus a keyword for the same parameter conflicts, even when the keyword comes from a known dictionary spread.
+
 ### `tyc::missing_argument` — error
 
 The named form of `arg_count`: surfaces *which* required parameters were not supplied.
@@ -586,6 +590,8 @@ Agent(name="X", tools=[], description="…", instructions="…")
 **Fix:** Supply the named missing arguments. Works equally for venv-introspected third-party classes.
 
 ### `tyc::unknown_kwarg` — error
+
+This includes keywords for positional-only dictionary calls. Use `counts.get("open", 0)` and `counts.pop("open", 0)` instead of `default=0`.
 
 Keyword argument doesn't match any parameter and the callee has no `**kwargs`. Help suggests the closest name.
 
@@ -919,6 +925,18 @@ from .helper import do_thing   # warning: helper.py outside src/
 ```
 
 **Fix:** Move under `src/`, or use an absolute import that names a packaged module.
+
+### `tyc::reserved_module_name`
+
+Keep the name `typhon_runtime` available at the source root. Rename any conflicting module or package so Python can load the generated runtime.
+
+### `tyc::alias_not_a_class` — error
+
+Use a concrete class in a class pattern or an `isinstance` test. A `type` alias cannot serve as the runtime class.
+
+### `tyc::impl_forward_reference` — error
+
+A decorator or parameter default on an `impl` method reads a module-level binding before it exists. Define the binding before the class or move the lookup into the method body.
 
 ### `tyc::reserved_name` — error (v1.0.0-beta.8)
 

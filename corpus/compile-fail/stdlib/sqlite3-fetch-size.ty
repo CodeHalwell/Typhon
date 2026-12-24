@@ -1,0 +1,8 @@
+# expect: ty::invalid-argument-type
+# message: bound method `Cursor.fetchmany`
+from sqlite3 import Cursor
+
+
+def fetch_rows(cursor: Cursor) -> None:
+    # fix: cursor.fetchmany(3)
+    cursor.fetchmany("3")

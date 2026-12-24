@@ -1,0 +1,10 @@
+# expect: tyc::type_mismatch
+# message: expected `int`, found `str`
+
+class Box[T]:
+    value: T
+
+
+def read(box: Box[str]) -> int:
+    # fix: return len(box.value)
+    return box.value

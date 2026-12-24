@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str`, found `int`
+# dependencies: fastapi
+
+from fastapi import APIRouter
+
+# fix: APIRouter(prefix="/api")
+APIRouter(prefix=42)

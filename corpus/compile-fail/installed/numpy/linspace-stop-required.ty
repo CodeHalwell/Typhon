@@ -1,0 +1,8 @@
+# expect: tyc::missing_argument
+# message: missing required argument to `linspace`: `stop`
+# dependencies: numpy
+
+from numpy import linspace
+
+# fix: linspace(0.0, 1.0)
+linspace(0.0)

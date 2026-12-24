@@ -24,7 +24,7 @@ out = "build"
 
 - `name` should be a valid Python distribution name (lowercase, `_`-separated). Used as the wheel name if you build one.
 - `version` is consumed by `tyc sync` when generating `pyproject.toml`.
-- `src` and `out` can be reset; the defaults are conventional.
+- Use a dedicated `out` directory separate from `src`. See [build output and stale files](/Typhon/cli/build/#stale-files-and-lint).
 - Both `src` and `out` are created on demand by `tyc init` / `tyc build` if missing.
 
 ## Multiple source dirs

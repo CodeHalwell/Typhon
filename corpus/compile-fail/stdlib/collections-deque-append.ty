@@ -1,0 +1,7 @@
+# expect: ty::invalid-argument-type
+# message: bound method `deque.append`
+from collections import deque
+
+let pending = deque(["first"])
+# fix: pending.append("next")
+pending.append(7)

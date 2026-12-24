@@ -10,7 +10,7 @@ class LlmError:
 
 def get_client() -> Result[Anthropic, LlmError]:
     let key: str? = os.environ.get("ANTHROPIC_API_KEY")
-    if key is None:
+    if key is None or not key.strip():
         return Err(LlmError(kind="config", message="set ANTHROPIC_API_KEY"))
     return Ok(Anthropic(api_key=key))
 

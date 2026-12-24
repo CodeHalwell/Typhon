@@ -1,0 +1,17 @@
+# expect: tyc::not_a_context_manager
+# message: __aenter__
+
+class Guard:
+    pass
+
+impl Guard:
+    # fix: async def __aenter__(self) -> int:
+    def __aenter__(self) -> int:
+        return 1
+
+    async def __aexit__(self, kind: object, exc: object, trace: object) -> None:
+        pass
+
+async def use() -> None:
+    async with Guard() as value:
+        print(value)

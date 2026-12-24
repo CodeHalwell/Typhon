@@ -494,6 +494,22 @@ pub enum TycError {
         span: SourceSpan,
     },
 
+    /// A parameter received multiple values at the call site.
+    #[error("multiple values for argument `{param}` in call to `{name}`")]
+    #[diagnostic(
+        code(tyc::duplicate_argument),
+        url("https://github.com/CodeHalwell/Typhon/blob/main/docs/diagnostics/duplicate_argument.md"),
+        help("pass `{param}` once, either positionally or by keyword")
+    )]
+    DuplicateArgument {
+        name: String,
+        param: String,
+        #[source_code]
+        src: NamedSource<String>,
+        #[label("already supplied in this call")]
+        span: SourceSpan,
+    },
+
     /// A function or constructor was called without filling a required
     /// parameter — the caller can name *which* argument is missing,
     /// unlike [`WrongArgCount`] which only reports counts. Surfaces
@@ -2091,23 +2107,21 @@ pub enum TycError {
         span: SourceSpan,
     },
 
-    /// A `with` / `async with` subject is a locally-defined class that does
-    /// not implement the context-manager protocol — `__enter__`/`__exit__`
-    /// for `with`, `__aenter__`/`__aexit__` for `async with`. CPython raises
-    /// `TypeError` at the `with` statement; reject it at check time. Only
-    /// fired for a fully-local class with definitely-absent methods, so
-    /// stdlib/third-party CMs and `@contextmanager` factories stay permissive.
-    #[error("`{ty}` is not {desc}: it has no `{method}` method")]
+    /// A `with` / `async with` subject provably violates the requested
+    /// protocol. The reason distinguishes absent methods from a bad
+    /// signature, a non-awaitable result, or an incompatible factory.
+    #[error("`{ty}` is not {desc}: {reason}")]
     #[diagnostic(
         severity(Error),
         code(tyc::not_a_context_manager),
         url("https://github.com/CodeHalwell/Typhon/blob/main/docs/diagnostics/not_a_context_manager.md"),
-        help("a `{with_kw}` subject must implement the context-manager protocol. Add `{method}` (and its partner) to `{ty}`, or wrap the resource in a `@contextmanager` / `@asynccontextmanager` factory.")
+        help("a `{with_kw}` subject needs a compatible `{method}` method and its partner. Check both methods or use the corresponding `@contextmanager` / `@asynccontextmanager` factory.")
     )]
     NotAContextManager {
         ty: String,
         desc: String,
         method: String,
+        reason: String,
         with_kw: String,
         #[source_code]
         src: NamedSource<String>,
@@ -2216,6 +2230,7 @@ impl TycError {
             | Self::NullableUse { src, span, .. }
             | Self::ResultErrorMismatch { src, span, .. }
             | Self::WrongArgCount { src, span, .. }
+            | Self::DuplicateArgument { src, span, .. }
             | Self::MissingArgument { src, span, .. }
             | Self::NotCallable { src, span, .. }
             | Self::GeneratorReturnType { src, span, .. }
@@ -2367,6 +2382,7 @@ impl TycError {
             | Self::NullableUse { src, span, .. }
             | Self::ResultErrorMismatch { src, span, .. }
             | Self::WrongArgCount { src, span, .. }
+            | Self::DuplicateArgument { src, span, .. }
             | Self::MissingArgument { src, span, .. }
             | Self::NotCallable { src, span, .. }
             | Self::GeneratorReturnType { src, span, .. }
@@ -2894,6 +2910,34 @@ impl TycError {
             actual,
             suggestion,
             src: NamedSource::new(path.into(), source.into()),
+            span: SourceSpan::new(SourceOffset::from(offset), length),
+        }
+    }
+
+    pub fn with_keyword_only_help(mut self, names: &[String]) -> Self {
+        if let Self::WrongArgCount { suggestion, .. } = &mut self {
+            let names = names
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            *suggestion = Some(format!("pass keyword-only parameters by name: {names}"));
+        }
+        self
+    }
+
+    pub fn duplicate_argument(
+        name: &str,
+        param: String,
+        path: &str,
+        source: &str,
+        offset: usize,
+        length: usize,
+    ) -> Self {
+        Self::DuplicateArgument {
+            name: name.to_owned(),
+            param,
+            src: NamedSource::new(path, source.to_owned()),
             span: SourceSpan::new(SourceOffset::from(offset), length),
         }
     }
@@ -4234,10 +4278,12 @@ impl TycError {
         } else {
             ("a context manager", "with")
         };
+        let method = method.into();
         Self::NotAContextManager {
             ty: ty.into(),
             desc: desc.to_owned(),
-            method: method.into(),
+            reason: format!("it has no `{method}` method"),
+            method,
             with_kw: with_kw.to_owned(),
             src: NamedSource::new(path.into(), source.into()),
             span: SourceSpan::new(SourceOffset::from(offset), length.max(1)),
@@ -4637,6 +4683,12 @@ impl Diagnostics {
 /// falls back to the original "widen the annotation to `T | U`" hint.
 /// FINDINGS #37.
 fn type_mismatch_help(expected: &str, actual: &str) -> String {
+    if expected == "at most one starred unpacking target" {
+        return "use one starred target per unpacking pattern to collect extra values".into();
+    }
+    if expected.ends_with(" values to unpack") || expected.ends_with(" value to unpack") {
+        return "match the number of targets to the tuple length, or use a starred target like `*rest` to collect extra values".into();
+    }
     if let Some(hint) = collection_variance_hint(expected, actual) {
         return hint;
     }

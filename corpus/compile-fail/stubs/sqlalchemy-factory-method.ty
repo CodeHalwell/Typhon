@@ -1,0 +1,8 @@
+# expect: tyc::attribute_not_found
+# message: attribute `conect` is not defined on `sqlalchemy.Engine`
+
+from sqlalchemy import create_engine
+
+let engine = create_engine("sqlite://")
+# fix: let connection = engine.connect()
+let connection = engine.conect()

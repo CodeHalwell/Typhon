@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `get`
+
+import httpx
+
+let client = httpx.Client(base_url="https://example.invalid")
+# fix: let response = client.get("/health", follow_redirects=True)
+let response = client.get("/health", True)

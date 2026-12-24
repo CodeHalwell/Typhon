@@ -1,0 +1,6 @@
+# expect: tyc::type_mismatch
+# message: cannot assign `str` to `total: int`
+
+mut total: int = 0
+# fix: total = 2
+total = "2"

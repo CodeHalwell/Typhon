@@ -1,0 +1,6 @@
+# expect: ty::too-many-positional-arguments
+# message: function `quantiles`
+from statistics import quantiles
+
+# fix: let cuts = quantiles([1, 2, 3], n=2)
+let cuts = quantiles([1, 2, 3], 2)

@@ -196,7 +196,7 @@ interface Functor[F[_]]:
         raise NotImplementedError
 ```
 
-Here `F` takes one type argument. For example, `list[int]` binds `F` to `list` and `A` to `int`. The checker reports `tyc::kind_mismatch` for incompatible constructors or the wrong number of type arguments.
+Here `F` takes one type argument. For example, `list[int]` binds `F` to `list` and `A` to `int`. The checker reports `tyc::kind_mismatch` for incompatible constructors or the wrong number of type arguments. Function-level higher-kinded parameters such as `def map_through[F[_], A, B](...)` remain [outside the supported surface](/Typhon/project/compatibility/#the-surface-frozen-for-the-beta-line).
 
 ## Type erasure at emit
 
@@ -215,7 +215,7 @@ Typhon erases generics at emit time. The runtime sees plain `list`, `dict`, and 
   </TabItem>
 </Tabs>
 
-PEP 695 syntax is preserved because the target is 3.12+. The runtime semantics are identical to plain `first(xs)` — Python's runtime doesn't enforce the constraint.
+PEP 695 syntax is preserved because the target is 3.13+. The runtime semantics are identical to plain `first(xs)` — Python's runtime doesn't enforce the constraint.
 
 ## Common mistakes
 

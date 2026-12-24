@@ -1,0 +1,9 @@
+# expect: tyc::type_mismatch
+# message: expected `str`, found `int`
+
+def log(*messages: str) -> None:
+    print(messages)
+
+
+# fix: log("start", "ready")
+log("start", 1)

@@ -20,7 +20,7 @@ Pre-built, checksum-verified binaries ship on every [GitHub Release](https://git
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalwell/typhon/main/install.sh | sh
 ```
 
-The installer detects your platform, downloads the matching archive, verifies its SHA-256 against the release manifest over TLS, checks its [build provenance](#verifying-a-download) when the GitHub CLI is available, and installs `tyc` to a per-user directory (no `sudo`). Pin a version with `--version=v1.0.0-beta.9` (or `TYPHON_VERSION=…`).
+The installer detects your platform, downloads the matching archive, verifies its SHA-256 against the release manifest over TLS, checks its [build provenance](#verifying-a-download) when the GitHub CLI is available, and installs `tyc` to a per-user directory (no `sudo`). For automatic selection you need `jq` or `python3`. To skip selection, replace `| sh` with `| sh -s -- --version=v1.0.0-beta.9`.
 
 </TabItem>
 <TabItem label="Windows (PowerShell)">
@@ -39,6 +39,8 @@ Follow the [manual installation steps](https://typhon.sh/install#manual) for mac
 </TabItem>
 </Tabs>
 
+Both installers check the staged executable’s version before replacing a working installation. They follow previews until the first stable v1 release, then select stable releases by default.
+
 If your platform isn't listed (FreeBSD, Linux MUSL, Windows ARM64), build from source below.
 
 ## Verifying a download
@@ -48,21 +50,24 @@ Every release archive can be checked two ways. Both installers always do the fir
 **Checksum.** Each release carries a `SHA256SUMS` file. Download it next to the archive and compare:
 
 ```bash
-# Set this to the exact archive you downloaded.
+# Example for Linux x86_64. Set archive to the exact filename you downloaded.
 archive='tyc-1.0.0-beta.9-x86_64-unknown-linux-gnu.tar.gz'
-# On macOS replace sha256sum with shasum -a 256.
-awk -v file="$archive" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum -c -
+# On macOS, replace sha256sum -c - with shasum -a 256 -c -.
+awk -v archive="$archive" '
+  $2 == archive { matches++; hash = $1 }
+  END { if (matches != 1) exit 1; print hash "  " archive }
+' SHA256SUMS | sha256sum -c -
 ```
 
-This catches a corrupted or truncated download. It does not protect against a tampered release, because `SHA256SUMS` comes from the same place as the archive.
+Continue only if verification succeeds and prints `OK` for the selected archive. Missing or duplicate entries fail the check. It does not protect against a tampered release, because `SHA256SUMS` comes from the same place as the archive.
 
 **Build provenance.** Releases after v1.0.0-beta.7 also carry a signed build-provenance attestation for every archive, produced by the release workflow. With the [GitHub CLI](https://cli.github.com/) installed and logged in:
 
 ```bash
-gh attestation verify tyc-<version>-<target>.tar.gz --repo CodeHalwell/Typhon
+gh attestation verify "$archive" --repo CodeHalwell/Typhon
 ```
 
-Success means the archive was built by a GitHub Actions run in `CodeHalwell/Typhon`.
+For releases after beta.8, add `--source-ref refs/tags/<tag> --signer-workflow CodeHalwell/Typhon/.github/workflows/release.yml` to verify the source tag and release workflow as well.
 
 The installers run this check themselves when `gh` is on your `PATH`. An archive whose attestation does not verify aborts the install. When there is nothing to verify against (v1.0.0-beta.7 or older, or `gh` missing or not logged in), the installer prints a note and continues on the checksum alone.
 
@@ -80,12 +85,12 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/codehalw
 tyc --version
 ```
 
-The current prerelease prints `tyc 1.0.0-beta.9`. If the command is not found, open a new terminal and check that the install directory is on your `PATH`. See [troubleshooting](#troubleshooting) for compiler and editor setup issues.
+The output should match the installed version. For example, a pinned beta.9 installation prints `tyc 1.0.0-beta.9`. If the command is not found, open a new terminal and check that the install directory is on your `PATH`. See [troubleshooting](#troubleshooting) for compiler and editor setup issues.
 
 ## Prerequisites (build from source)
 
 - **A Rust toolchain** — the repo pins Rust **1.94** (`tyc/rust-toolchain.toml`); the vendored crates require **1.93+**, so an older `cargo` will refuse to build. Install via [rustup](https://rustup.rs/) if you don't already have it.
-- **A Python interpreter** — CPython 3.13, 3.14 or 3.15, including their free-threaded `t` variants. Typhon emits code targeting 3.13 by default; [configure the target](/Typhon/configuration/python/) in `typhon.toml` for newer syntax and builtins.
+- **A Python interpreter** — CPython 3.13, 3.14 or 3.15, including their free-threaded `t` variants. New projects target 3.15. [Configure the target](/Typhon/configuration/python/) to match your Python version. Omitting `target` selects 3.13.
 - **(Optional) `uv`** — Astral's package manager. Used by `tyc add` / `tyc remove` / `tyc sync` for dependency installation. Install with `pipx install uv` or via [the uv install script](https://docs.astral.sh/uv/getting-started/installation/).
 - **(Optional) `ty`** — Astral's Python type checker. Used by `tyc ty` for a second-opinion typing pass against the emitted Python. Install with `pip install ty` or `uv tool install ty`.
 
@@ -208,12 +213,12 @@ The repository ships a reference VS Code extension under `editors/vscode/`. It w
 
 ```bash
 cd editors/vscode
-npm install
+npm ci
 npm run package          # produces typhon-X.Y.Z.vsix
 code --install-extension typhon-*.vsix
 ```
 
-Restart VS Code; opening a `.ty` file should give you syntax highlighting and diagnostics on save. See [editors/vscode/README.md](https://github.com/CodeHalwell/Typhon/blob/main/editors/vscode/README.md) for details.
+Open a `.ty` file in a trusted workspace for syntax highlighting and diagnostics on save. See [editors/vscode/README.md](https://github.com/CodeHalwell/Typhon/blob/main/editors/vscode/README.md) for details.
 
 Other LSP-aware editors (Neovim, Helix, Zed, etc.) can wire `tyc lsp` directly. See [Editor Setup](/Typhon/getting-started/editor-setup/) for examples.
 
@@ -233,7 +238,7 @@ You're running outside a Typhon project. Either `cd` into one or scaffold one fi
 
 ### LSP doesn't start in VS Code
 
-Open the Output panel (`View → Output`) and select "Typhon" from the dropdown. The extension logs the `tyc lsp` invocation; if `tyc` is not on the PATH the editor process sees, the LSP won't start. Set the binary path in extension settings, or fix your `PATH`.
+Set `typhon.server.path` to an absolute path in user or remote settings, or add `tyc` to the editor’s `PATH`. Run **Typhon: Restart Language Server** and check **View → Output → Typhon Language Server**.
 
 ### Cargo build is slow
 

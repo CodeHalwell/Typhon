@@ -1,0 +1,7 @@
+# expect: tyc::result_error_mismatch
+# message: `Err[str]` does not match declared
+
+# fix: def double(raw: Result[int, str]) -> Result[int, str]:
+def double(raw: Result[int, str]) -> Result[int, int]:
+    let value: int = raw?
+    return Ok(value * 2)

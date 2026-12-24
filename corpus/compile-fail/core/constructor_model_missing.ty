@@ -1,0 +1,10 @@
+# expect: tyc::missing_argument
+# message: `Invoice`: `total`
+
+model Invoice:
+    total: int
+    paid: bool = False
+
+
+# fix: let order: Invoice = Invoice(total=5, paid=True)
+let order: Invoice = Invoice(paid=True)

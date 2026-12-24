@@ -11,7 +11,7 @@ When you `import` from a plain `.py`, several outcomes are possible:
 
 1. **The module is typed** (PEP 484 / 526 annotations everywhere). The checker accepts the types and treats the import like a Typhon module.
 2. **An authored `.dty` stub exists** for the module. The stub is the typed surface; the runtime `.py` is the implementation.
-3. **A compiler-bundled stub exists** for the module (`httpx`, `requests` to start). The library is shaped out of the box — no `.venv` or `tyc sync` needed.
+3. **A compiler-bundled stub exists** for the API, such as `httpx`, `requests`, or `datetime.date`. The declared signatures are available without a `.venv` or `tyc sync`.
 4. **The package is installed and introspectable.** `tyc` reads its signatures from the venv and type-checks your calls' argument types and arity automatically.
 5. **The module is untyped.** Imports return `Any` — values bind silently today, but the type system can't reason about them. Wrap the boundary in `unsafe:` or annotate the call site to keep the rest of the code base honest.
 
@@ -92,9 +92,9 @@ If a declared, imported dependency can't be introspected (stub-only, C-extension
 ```python
 import messy_lib
 
-def f() -> int:
-    let raw = messy_lib.fetch()    # no return type available
-    return raw["count"]
+def f() -> None:
+    let raw = messy_lib.fetch()    # no declared return type
+    print(raw)
 ```
 
 Three fixes, in order of preference:

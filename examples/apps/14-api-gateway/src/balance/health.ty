@@ -64,18 +64,17 @@ def _apply_result(upstream: Upstream, ok: bool, policy: HealthPolicy) -> None:
 pub async def probe_all(registry: HealthRegistry) -> None:
     # Run all probes in parallel via best-effort gather so a single failure
     # doesn't poison the rest of the round.
-    if len(registry.upstreams) == 0:
+    let upstreams: list[Upstream] = registry.upstreams
+    if len(upstreams) == 0:
         return
     mut tasks: list[asyncio.Task[bool]] = []
-    for u in registry.upstreams:
+    for u in upstreams:
         go probe_upstream(registry.client, u, registry.policy.timeout_seconds) -> t
         tasks.append(t)
     let results: list[object] = await asyncio.gather(*tasks, return_exceptions=True)
     mut idx: int = 0
     for raw in results:
-        if idx >= len(registry.upstreams):
-            break
-        let upstream: Upstream = registry.upstreams[idx]
+        let upstream: Upstream = upstreams[idx]
         let ok: bool = isinstance(raw, bool) and raw == True
         _apply_result(upstream, ok, registry.policy)
         idx = idx + 1

@@ -1,0 +1,6 @@
+# expect: tyc::not_callable
+# message: `int` is not callable
+
+def show(value: int) -> None:
+    # fix: print(value)
+    print(value())

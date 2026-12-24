@@ -1,0 +1,12 @@
+# expect: tyc::duplicate_argument
+# message: multiple values for argument `left`
+# run: offline
+
+def add(left: int, right: int) -> int:
+    return left + right
+
+def use(prefix: list[int]) -> int:
+    # fix: return add(*prefix, 1)
+    return add(*prefix, 1, left=2)
+
+print(use([2]))

@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `bool`, found `str`
+# dependencies: pydantic
+
+from pydantic import Strict
+
+# fix: Strict(strict=True)
+Strict(strict="yes")

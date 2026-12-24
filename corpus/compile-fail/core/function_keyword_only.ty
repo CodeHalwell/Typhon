@@ -1,0 +1,9 @@
+# expect: tyc::arg_count
+# message: keyword-only
+
+def connect(host: str, *, port: int = 443) -> None:
+    print(host, port)
+
+
+# fix: connect("localhost", port=80)
+connect("localhost", 80)

@@ -1,0 +1,10 @@
+# expect: tyc::attribute_not_found
+# message: attribute `nmae`
+
+class User:
+    name: str
+
+
+def label(user: User) -> str:
+    # fix: return user.name
+    return user.nmae

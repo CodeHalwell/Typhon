@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `connect`
+
+from sqlalchemy import create_engine
+
+let engine = create_engine("sqlite://")
+# fix: let connection = engine.connect()
+let connection = engine.connect("sqlite://")

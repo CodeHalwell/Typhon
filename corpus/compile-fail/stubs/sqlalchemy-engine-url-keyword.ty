@@ -1,0 +1,7 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'uri'
+
+from sqlalchemy import create_engine
+
+# fix: let engine = create_engine(url="sqlite://")
+let engine = create_engine(uri="sqlite://")

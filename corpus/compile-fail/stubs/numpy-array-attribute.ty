@@ -1,0 +1,7 @@
+# expect: tyc::attribute_not_found
+# message: attribute `ndims` is not defined on `numpy.ndarray`
+
+from numpy import linspace
+
+# fix: let rank = linspace(0.0, 1.0).ndim
+let rank = linspace(0.0, 1.0).ndims

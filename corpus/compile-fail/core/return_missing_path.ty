@@ -1,0 +1,9 @@
+# expect: tyc::missing_return
+# message: function `sign` is missing a return
+
+def sign(n: int) -> str:
+    if n < 0:
+        return "negative"
+    # fix: else:
+    if n > 0:
+        return "nonnegative"

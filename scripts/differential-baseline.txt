@@ -22,10 +22,7 @@
 # verify this baseline with the same package set importable:
 #     pydantic, PyYAML
 # (CI installs pinned versions in the differential job — see
-# .github/workflows/ci.yml.) On a machine missing them, affected
-# baseline entries are reported as 'unverifiable here' and skipped
-# rather than failed; affected non-baseline units may show up as new
-# divergences the recording environment would not produce.
+# .github/workflows/ci.yml.) Unexpected import failures fail the gate.
 #
 # Empty as of 2026-12-11. Verified each former case with Python 3.13 and 3.15.
 # Interpreter-specific differences are in differential-baseline-py315.txt.

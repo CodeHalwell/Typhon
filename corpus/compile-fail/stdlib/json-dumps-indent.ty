@@ -1,0 +1,6 @@
+# expect: ty::invalid-argument-type
+# message: function `dumps`
+import json
+
+# fix: let formatted = json.dumps([1, 2], indent=2)
+let formatted = json.dumps([1, 2], indent=1.5)

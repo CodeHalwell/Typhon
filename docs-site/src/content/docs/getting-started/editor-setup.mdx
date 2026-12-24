@@ -15,11 +15,11 @@ The reference VS Code extension lives in `editors/vscode/`. Other editors need a
 
 <Steps>
 
-1. Build the extension:
+1. Build the extension with Node.js 22 or later for VS Code 1.138 or later.
 
    ```bash
    cd Typhon/editors/vscode
-   npm install
+   npm ci
    npm run package           # produces typhon-X.Y.Z.vsix
    ```
 
@@ -29,7 +29,7 @@ The reference VS Code extension lives in `editors/vscode/`. Other editors need a
    code --install-extension typhon-*.vsix
    ```
 
-3. Open any `.ty` file. You should see:
+3. Open a `.ty` file in a workspace you trust. VS Code disables the extension in Restricted Mode. With `tyc` installed, you should see the following.
 
    - Syntax highlighting (`let`, `mut`, `interface`, `model`, etc. are highlighted).
    - Diagnostics on save (and on type, with a brief debounce).
@@ -46,13 +46,14 @@ Open VS Code settings (<kbd>Cmd</kbd> / <kbd>Ctrl</kbd> + <kbd>,</kbd>) and sear
 
 | Setting | Default | Purpose |
 |---------|---------|---------|
-| `typhon.lsp.path` | `tyc` | Path to the `tyc` binary. Set if `tyc` is not on the editor's PATH. |
-| `typhon.lsp.trace.server` | `off` | LSP request/response trace. `verbose` is useful for debugging. |
-| `typhon.format.onSave` | `false` | Run `tyc fmt` on save. |
+| `typhon.server.path` | `tyc` | Set an absolute path in user or remote settings if `tyc` is missing from the editor’s PATH. |
+| `typhon.trace.server` | `off` | LSP request/response trace. `verbose` is useful for debugging. |
+| `typhon.server.enable` | `true` | Disable for syntax highlighting alone. |
+| `typhon.server.arguments` | `["lsp"]` | Set startup arguments in user or remote settings. |
 
 ### Troubleshooting
 
-- **LSP doesn't start.** Open `View → Output → Typhon`. The extension logs the `tyc lsp` invocation; if `tyc` isn't on the PATH the *editor process* sees, set `typhon.lsp.path` to an absolute path.
+- **LSP doesn't start.** Set `typhon.server.path` to an absolute path and run **Typhon: Restart Language Server**. Check `View → Output → Typhon Language Server` for diagnostics.
 - **Diagnostics seem stale.** `tyc lsp` republishes on `did_change`. If you see staleness, save the file (<kbd>Cmd</kbd> / <kbd>Ctrl</kbd> + <kbd>S</kbd>) and check the Output panel for errors.
 
 ## Neovim

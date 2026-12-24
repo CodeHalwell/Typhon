@@ -1,9 +1,11 @@
 from __future__ import annotations
-from typhon_runtime import Ok, Err, Result
-import dataclasses
+
 import argparse
+import dataclasses
 import sys
 from pathlib import Path
+
+from typhon_runtime import Err, Ok, Result
 
 type Command = AddCmd | ListCmd | DoneCmd
 
@@ -24,7 +26,9 @@ class DoneCmd:
 
 
 def parse_args(argv: list[str]) -> Result[Command, str]:
-    parser = argparse.ArgumentParser(prog="todo", description="tiny todo list")
+    parser = argparse.ArgumentParser(
+        prog="todo", description="Tiny todo list stored in ~/.todo.txt"
+    )
     subs = parser.add_subparsers(dest="cmd", required=True)
     add = subs.add_parser("add", help="add an item")
     add.add_argument("text", type=str)
@@ -32,9 +36,14 @@ def parse_args(argv: list[str]) -> Result[Command, str]:
     lst.add_argument("--all", action="store_true")
     done = subs.add_parser("done", help="mark item done")
     done.add_argument("index", type=int)
+    if len(argv) == 0:
+        parser.print_help()
+        sys.exit(0)
     try:
         ns = parser.parse_args(argv)
-    except SystemExit:
+    except SystemExit as e:
+        if e.code == 0:
+            raise
         return Err("argparse exit")
     if ns.cmd == "add":
         return Ok(AddCmd(text=ns.text))
@@ -68,6 +77,9 @@ def run(cmd: Command) -> int:
     items: list[str] = load_items()
     match cmd:
         case AddCmd(text):
+            if len(text.strip()) == 0 or text.splitlines() != [text]:
+                print("an item must be a single non-empty line", file=sys.stderr)
+                return 2
             items.append(f"[ ] {text}")
             save_items(items)
             print(f"added: {text}")
@@ -82,7 +94,13 @@ def run(cmd: Command) -> int:
             if index < 0 or index >= len(items):
                 print(f"no such item: {index}")
                 return 1
-            items[index] = items[index].replace("[ ]", "[x]", 1)
+            if items[index].startswith("[x]"):
+                print(f"already done: {items[index]}")
+                return 0
+            if not items[index].startswith("[ ] "):
+                print(f"invalid item: {index}", file=sys.stderr)
+                return 1
+            items[index] = "[x]" + items[index][3:]
             save_items(items)
             print(f"done: {items[index]}")
             return 0

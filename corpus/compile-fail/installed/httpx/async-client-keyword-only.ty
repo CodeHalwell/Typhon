@@ -1,0 +1,8 @@
+# expect: tyc::arg_count
+# message: wrong number of arguments to `httpx.AsyncClient`: expected 0, got 1
+# dependencies: httpx
+
+import httpx
+
+# fix: httpx.AsyncClient(base_url="https://example.test", trust_env=False)
+httpx.AsyncClient("https://example.test")

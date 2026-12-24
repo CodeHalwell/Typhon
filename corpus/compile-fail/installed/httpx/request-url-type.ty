@@ -1,0 +1,12 @@
+# expect: tyc::type_mismatch
+# message: expected `str | httpx.URL`, found `int`
+# dependencies: httpx
+# run: offline
+
+import httpx
+
+let url: httpx.URL = httpx.URL("https://example.test")
+
+# fix: let req: httpx.Request = httpx.Request("GET", url)
+let req: httpx.Request = httpx.Request("GET", 7)
+assert req.url.host == "example.test"

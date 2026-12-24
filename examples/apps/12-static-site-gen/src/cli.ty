@@ -1,6 +1,8 @@
 import argparse
 import shutil
 import sys
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from pipeline import copy_assets
@@ -80,11 +82,13 @@ def _cmd_build(args: argparse.Namespace) -> CliResult:
                     return CliResult(code=3, message=f"template load: {te}")
                 case Ok(templates):
                     let pair = build_pages(cfg, templates, manifest)
-                    let rendered: list[RenderedPage] = pair[0]
+                    let pages: list[RenderedPage] = pair[0]
                     let report: PipelineReport = pair[1]
-                    print(_format_report(report, 0))
+                    if len(report.errors) > 0:
+                        print(_format_report(report, 0))
+                        return CliResult(code=1, message="build failed")
                     # Sitemap.
-                    let sitemap: str = render_sitemap(cfg.site_url, rendered)
+                    let sitemap: str = render_sitemap(cfg.site_url, pages)
                     let sm_path: Path = Path(cfg.output_dir) / "sitemap.xml"
                     sm_path.parent.mkdir(parents=True, exist_ok=True)
                     with open(str(sm_path), "w", encoding="utf-8") as fh:
@@ -98,22 +102,18 @@ def _cmd_build(args: argparse.Namespace) -> CliResult:
                         cfg.site_title,
                         cfg.site_url,
                         cfg.site_description,
-                        rendered,
+                        pages,
                         cfg.rss_count,
                     )
                     with open(str(Path(cfg.output_dir) / "feed.xml"), "w", encoding="utf-8") as ff:
                         ff.write(rss)
                     # Assets
-                    mut asset_count: int = 0
                     match copy_assets(cfg.asset_dir, cfg.output_dir, manifest):
                         case Err(ae):
                             return CliResult(code=4, message=f"asset copy: {ae}")
                         case Ok(entries):
-                            asset_count = len(entries)
-                    return CliResult(
-                        code=0,
-                        message=f"build complete ({len(rendered)} pages, {asset_count} assets)",
-                    )
+                            print(_format_report(report, len(entries)))
+                            return CliResult(code=0, message=f"build complete ({len(pages)} pages, {len(entries)} assets)")
     raise RuntimeError("unreachable")
 
 
@@ -138,14 +138,22 @@ def _cmd_serve(args: argparse.Namespace) -> CliResult:
     let cfg: SiteConfig = _build_config(args)
     let port: int = int(args.port) if args.port is not None else 8000
     let out: Path = Path(cfg.output_dir)
-    if not out.exists():
+    if not out.is_dir():
         return CliResult(
             code=2,
             message=f"output directory {out} does not exist — run 'build' first",
         )
-    print(f"Would serve {out} on http://127.0.0.1:{port}")
-    print("(serve subcommand is a stub — wire up http.server in your runtime)")
-    return CliResult(code=0, message="serve stub OK")
+    try:
+        let handler = partial(SimpleHTTPRequestHandler, directory=str(out))
+        with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
+            print(f"Serving {out} on http://127.0.0.1:{server.server_port}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+    except OSError as e:
+        return CliResult(code=1, message=f"cannot serve {out}: {e}")
+    return CliResult(code=0, message="server stopped")
 
 
 def _build_parser() -> argparse.ArgumentParser:

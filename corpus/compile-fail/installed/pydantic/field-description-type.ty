@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str | None`, found `int`
+# dependencies: pydantic
+
+from pydantic import Field
+
+# fix: Field(description="label")
+Field(description=42)

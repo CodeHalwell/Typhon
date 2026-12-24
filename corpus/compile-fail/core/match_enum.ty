@@ -1,0 +1,16 @@
+# expect: tyc::non_exhaustive_match
+# message: missing member(s) FAILED
+
+enum State:
+    READY
+    DONE
+    FAILED
+
+
+def show(state: State) -> None:
+    match state:
+        case State.READY:
+            print("ready")
+        # fix: case State.DONE | State.FAILED:
+        case State.DONE:
+            print("finished")

@@ -54,15 +54,16 @@ pub class Orchestrator:
 
 
 def _normalise(
-    ds: Dataset[list[float]],
-) -> Result[Dataset[list[float]], PipelineError]:
-    let std_stage: Stage[list[float], list[float]] = standardise()
-    match std_stage.fn(Batch(samples=ds.samples)):
-        case Ok(batch):
-            return Ok(Dataset(id=ds.id, version=ds.version, samples=batch.samples))
-        case Err(err):
-            return Err(err)
-    raise RuntimeError("unreachable")
+    split: SplitDataset[list[float]],
+) -> Result[SplitDataset[list[float]], PipelineError]:
+    # Use the same training statistics for both partitions.
+    let stage: Stage[list[float], list[float]] = standardise(split.train.samples)
+    with train = stage.fn(Batch(samples=split.train.samples))?,
+         test = stage.fn(Batch(samples=split.test.samples))?:
+        return Ok(SplitDataset(
+            train=Dataset(id=split.train.id, version=split.train.version, samples=train.samples),
+            test=Dataset(id=split.test.id, version=split.test.version, samples=test.samples),
+        ))
 
 
 def _split(
@@ -88,9 +89,9 @@ def _build_pipeline(
     ds: Dataset[list[float]],
     spec: JobSpec,
 ) -> Result[TrainedArtifact, PipelineError]:
-    with normalised = _normalise(ds)?,
-         split      = _split(normalised, 0.8)?,
-         artifact   = _train_and_evaluate(spec, split)?:
+    with split      = _split(ds, 0.8)?,
+         normalised = _normalise(split)?,
+         artifact   = _train_and_evaluate(spec, normalised)?:
         return Ok(artifact)
 
 

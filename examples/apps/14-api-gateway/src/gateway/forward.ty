@@ -68,7 +68,8 @@ async def _call_once(
     route: Route,
     request: HttpRequest,
 ) -> Result[HttpResponse, str]:
-    let url: str = upstream.base_url.rstrip("/") + request.path
+    let suffix: str = "?" + request.query if request.query else ""
+    let url: str = upstream.base_url.rstrip("/") + request.path + suffix
     let started: float = time.monotonic()
     upstream.in_flight = upstream.in_flight + 1
     try:
@@ -87,8 +88,12 @@ async def _call_once(
         )
         let elapsed_ms: int = int((time.monotonic() - started) * 1000.0)
         let resp_headers: dict[str, str] = {}
+        let decoded: bool = "content-encoding" in resp.headers and request.method != "HEAD"
         for (hk, hv) in resp.headers.items():
-            resp_headers[hk] = hv
+            # HTTPX has already decoded the body. Let the downstream response
+            # set its own length and framing.
+            if hk != "transfer-encoding" and (not decoded or hk not in ("content-encoding", "content-length")):
+                resp_headers[hk] = hv
         return Ok(HttpResponse(
             status=int(resp.status_code),
             body=resp.content,

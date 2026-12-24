@@ -1,0 +1,8 @@
+# expect: tyc::unknown_kwarg
+# message: unknown keyword argument 'value'
+
+from jsonschema import Draft202012Validator as Validator
+
+let validator = Validator(schema={"type": "integer"})
+# fix: validator.validate(instance=42)
+validator.validate(value=42)

@@ -10,7 +10,7 @@ sidebar:
 | Code | Meaning |
 |------|---------|
 | 0 | Success. |
-| 1 | Compile-time or run-time failure — at least one error-severity diagnostic, a `tyc fmt --check` that would reformat, an unknown `tyc explain` code, a missing file or required tool (e.g. `uv` not installed for `tyc add`), or a program that exited non-zero under `tyc run`. |
+| 1 | Compile-time or run-time failure — at least one error-severity diagnostic, a `tyc fmt --check` that would reformat, an unknown `tyc explain` code, a missing file or required tool (e.g. `uv` not installed for `tyc add`), or a failed external checker. `tyc run` forwards the program’s exit status. |
 | 2 | Invocation error — invalid arguments or an unknown subcommand (reported by the argument parser). |
 | 130 | Interrupted (`Ctrl-C` / `SIGINT`). |
 
@@ -25,11 +25,11 @@ sidebar:
 | `tyc run` | Script exited 0. | **Propagates the script's exit code** verbatim. |
 | `tyc repl` | Clean exit. | 130 on Ctrl-C. With stdin piped (a script fed in), 1 if any snippet failed to compile or raised. |
 | `tyc debug` | Debugger exited 0. | Whatever the debugger exits with. |
-| `tyc trace` | Traceback remapped. | 1 if the file is unreadable / not a valid traceback. |
-| `tyc profile` | Instrumented build written. | 1 if the build or the instrumentation failed. (`tyc profile` does not run the program — you do, and the profile is written on its exit.) |
+| `tyc trace` | Input processed. Lines without a matching map pass through unchanged. | 1 if the input cannot be read. |
+| `tyc profile` | On 3.15+ targets the default runs the program under the sampling profiler. On older targets, or with `--instrument`, the command writes an instrumented build for you to run. | 1 if building, sampling or instrumentation fails. |
 | `tyc migrate` | Wrote `.ty`. | 1 if the input is missing or unreadable. `--check` is a preview to stdout and exits 0 whenever the migration itself succeeds. |
-| `tyc ty` | `ty` returned 0. | Propagates `ty`'s exit code. |
-| `tyc stubtest` | `mypy.stubtest` returned 0. | Propagates mypy's exit code. |
+| `tyc ty` | `ty` returned 0. | 1 if the build fails, `ty` is unavailable or the checker exits nonzero. |
+| `tyc stubtest` | `mypy.stubtest` returned 0. | 1 if the build or runtime probe fails. |
 | `tyc add` / `remove` / `sync` | Manifest updated and `uv sync` succeeded. | 1 if uv missing; non-zero from uv on resolution failure. |
 | `tyc lsp` | The client sent `shutdown` before `exit`. | 1 when the client sends `exit` without `shutdown` (the LSP spec's rule) or closes stdin without it. |
 

@@ -1,7 +1,8 @@
 # tyc::not_a_context_manager
 
-Fires when the subject of a `with` (or `async with`) is a locally-defined class
-that does not implement the context-manager protocol.
+Fires when `with` or `async with` receives a value that is known to lack
+the context-manager protocol, such as a `bool` or a locally defined class
+without the required methods.
 
 ## Example
 
@@ -48,11 +49,10 @@ TypeError: 'Plain' object does not support the context manager protocol
 The program type-checked clean but was guaranteed to crash, so Typhon rejects
 it up front.
 
-The check is conservative: it only fires for a class whose entire ancestry is
-defined in the current module (so every method is known) and that definitely
-lacks the protocol. A stdlib/third-party context manager (`open(...)`,
-`asyncio.Lock`, a database session), a subject of unknown type, and a
-`@contextmanager` / `@asynccontextmanager` factory all stay permissive.
+For user classes, the checker diagnoses a missing method when it knows the
+full class hierarchy. An opaque value such as a third-party session may
+provide the protocol at runtime. Factories decorated with `@contextmanager`
+or `@asynccontextmanager` supply the protocol through their wrapper.
 
 ## Fix
 

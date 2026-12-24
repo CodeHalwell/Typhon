@@ -1,11 +1,12 @@
 from __future__ import annotations
-from typhon_runtime import try_result
-from typhon_runtime import Ok, Err, Result
-from typing import NewType
+
 import dataclasses
-from typhon_runtime.cast import checked_cast as __typhon_checked_cast__
-from typhon_runtime import Err as __typhon_Err__
 import json
+from typing import NewType
+
+from typhon_runtime import Err, Ok, Result, try_result
+from typhon_runtime import Err as __typhon_Err__
+from typhon_runtime.cast import checked_cast as __typhon_checked_cast__
 
 RequestId = NewType("RequestId", int)
 
@@ -42,7 +43,7 @@ class Client:
         self.next_id = self.next_id + 1
         payload: dict[str, object] = {
             "jsonrpc": "2.0",
-            "id": self.next_id - 1,
+            "id": req_id,
             "method": method,
             "params": params,
         }
@@ -56,18 +57,27 @@ def parse_response(text: str, expect_id: RequestId) -> Result[Response, JsonRpcE
     )
     if isinstance(__typhon_q_0__, __typhon_Err__):
         return __typhon_q_0__
-    raw: dict[str, object] = __typhon_q_0__.value
+    payload: object = __typhon_q_0__.value
+    if not isinstance(payload, dict):
+        return Err(JsonRpcError(code=-32600, message="expected a response object"))
+    raw: dict[str, object] = __typhon_checked_cast__(payload, dict[str, object])
     if raw.get("jsonrpc") != "2.0":
         return Err(JsonRpcError(code=-32600, message="not a jsonrpc 2.0 response"))
-    if "error" in raw:
-        err_dict: dict[str, object] = __typhon_checked_cast__(
-            raw["error"], dict[str, object]
+    if type(raw.get("id")) is not int or raw.get("id") != expect_id:
+        return Err(JsonRpcError(code=-32600, message="unexpected response id"))
+    if ("error" in raw) == ("result" in raw):
+        return Err(
+            JsonRpcError(code=-32600, message="expected exactly one result or error")
         )
-        err: JsonRpcError = JsonRpcError(
-            code=int(err_dict["code"]), message=str(err_dict["message"])
-        )
-        return Ok(Failure(id=expect_id, error=err))
-    if "result" in raw:
+    try:
+        if "error" in raw:
+            err_dict: dict[str, object] = __typhon_checked_cast__(
+                raw["error"], dict[str, object]
+            )
+            code: int = __typhon_checked_cast__(err_dict["code"], int)
+            message: str = __typhon_checked_cast__(err_dict["message"], str)
+            err: JsonRpcError = JsonRpcError(code=code, message=message)
+            return Ok(Failure(id=expect_id, error=err))
         typed_res: dict[str, str] = {}
         res_raw: dict[str, object] = __typhon_checked_cast__(
             raw["result"], dict[str, object]
@@ -75,7 +85,8 @@ def parse_response(text: str, expect_id: RequestId) -> Result[Response, JsonRpcE
         for k, v in res_raw.items():
             typed_res[str(k)] = str(v)
         return Ok(Success(id=expect_id, result=typed_res))
-    return Err(JsonRpcError(code=-32603, message="missing result and error"))
+    except (KeyError, TypeError) as e:
+        return Err(JsonRpcError(code=-32600, message=f"malformed response: {e}"))
 
 
 def main() -> None:

@@ -1,8 +1,10 @@
 from __future__ import annotations
-import dataclasses
+
 import ast
+import dataclasses
 import json
 import os
+
 from anthropic import Anthropic
 
 type ToolCall = WeatherCall | CalcCall | UnknownCall
@@ -98,9 +100,15 @@ def calculate(expression: str) -> str:
 
 def dispatch(name: str, args: dict[str, object]) -> str:
     if name == "get_weather":
-        return get_weather(str(args["city"]))
+        city = args.get("city")
+        if not isinstance(city, str):
+            return json.dumps({"error": "city must be a string"})
+        return get_weather(city)
     if name == "calculate":
-        return calculate(str(args["expression"]))
+        expr = args.get("expression")
+        if not isinstance(expr, str):
+            return json.dumps({"error": "expression must be a string"})
+        return calculate(expr)
     return json.dumps({"error": f"unknown tool: {name}"})
 
 
@@ -140,7 +148,7 @@ def run_loop(client: Anthropic, question: str, max_turns: int = 5) -> str:
 
 def main() -> None:
     key: str | None = os.environ.get("ANTHROPIC_API_KEY")
-    if key is None:
+    if key is None or not key.strip():
         print("ANTHROPIC_API_KEY not set — skipping")
         return
     client: Anthropic = Anthropic(api_key=key)

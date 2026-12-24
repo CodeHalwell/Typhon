@@ -1,0 +1,8 @@
+# expect: tyc::type_mismatch
+# message: type mismatch: expected `str`, found `int`
+# dependencies: packaging
+
+from packaging.version import Version
+
+# fix: Version("1.2.3")
+Version(123)
