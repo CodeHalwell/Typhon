@@ -2960,6 +2960,72 @@ fn package_native_lazy_imports_defer_local_module_execution() {
 }
 
 #[test]
+fn package_proxy_lazy_imports_resolve_local_modules_on_older_targets() {
+    let Some(py) = python() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src/nested")).unwrap();
+    std::fs::write(root.join("src/__init__.ty"), "").unwrap();
+    for (path, marker, value) in [
+        ("src/helper.ty", "root module loaded", 42),
+        ("src/nested/helper.ty", "nested module loaded", 7),
+    ] {
+        std::fs::write(
+            root.join(path),
+            format!(
+                "print({marker:?})\npub def answer() -> Result[int, str]:\n    return Ok({value})\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("src/nested/caller.ty"),
+        "lazy import root_helper = helper\npub def read() -> Result[int, str]:\n    return root_helper.answer()\n",
+    )
+    .unwrap();
+    for (target, legacy_path) in [("3.13", true), ("3.14", false)] {
+        scaffold_target(
+            root,
+            target,
+            r#"from nested.caller import read
+
+lazy import local = helper
+lazy import nested_helper = nested.helper
+lazy import math
+print('ready')
+print(local.answer(), nested_helper.answer(), math.floor(2.5), read())
+"#,
+        );
+        let built = tyc()
+            .current_dir(root)
+            .args(["build", "--no-sync"])
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{target}: {built:?}");
+        let mut command = Command::new(&py);
+        command.current_dir(root).args(["-m", "build.main"]);
+        if legacy_path {
+            command.env("PYTHONPATH", root.join("build"));
+        } else {
+            command.env_remove("PYTHONPATH");
+        }
+        let deployed = command.output().unwrap();
+        assert!(deployed.status.success(), "{target}: {deployed:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&deployed.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "ready",
+                "root module loaded",
+                "nested module loaded",
+                "Ok(value=42) Ok(value=7) 2 Ok(value=42)"
+            ]
+        );
+    }
+}
+
+#[test]
 fn fallback_preserves_entry_and_mixed_siblings() {
     let Some(py) = python() else { return };
     for project in [false, true] {

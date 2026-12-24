@@ -1666,6 +1666,9 @@ fn run_with_manifest(args: BuildArgs, update_manifest: bool) -> Result<()> {
         // `tyc check` accepts. A source root that *is* a package (it has an
         // `__init__.ty`) emits an `__init__.py` and is run as a package, so
         // its relative imports stay.
+        if src_root_is_package && !native_lazy_imports {
+            adjust_proxy_lazy_imports(&mut desugar_output.module.body, &local_modules);
+        }
         let imports = adjust_module_imports(
             &mut desugar_output.module.body,
             path,
@@ -2868,6 +2871,42 @@ fn replace_line(source: &str, line_idx: usize, replacement: &str) -> String {
 enum LocalModule {
     Regular,
     Namespace,
+}
+
+/// Older targets lower module-level lazy imports to proxy assignments.
+/// The proxy lives in `<package>.typhon_runtime.lazy`, so two dots reach
+/// the output package regardless of how deeply the caller is nested.
+fn adjust_proxy_lazy_imports(
+    body: &mut [ruff_python_ast::Stmt],
+    local_modules: &HashMap<String, LocalModule>,
+) {
+    use ruff_python_ast::{Expr, Stmt};
+
+    if !body.iter().any(|stmt| {
+        matches!(stmt, Stmt::ImportFrom(i)
+        if i.module.as_ref().is_some_and(|m| m.as_str() == "typhon_runtime.lazy")
+            && i.names.iter().any(|a| a.name.as_str() == "lazy_import"
+                && a.asname.as_ref().is_some_and(|n| n.as_str() == "__typhon_lazy_import")))
+    }) {
+        return;
+    }
+    for stmt in body {
+        let Stmt::Assign(assign) = stmt else { continue };
+        let Expr::Call(call) = assign.value.as_mut() else {
+            continue;
+        };
+        if !matches!(call.func.as_ref(), Expr::Name(n) if n.id.as_str() == "__typhon_lazy_import") {
+            continue;
+        }
+        let [Expr::StringLiteral(name)] = call.arguments.args.as_mut() else {
+            continue;
+        };
+        if let Some(part) = name.value.iter_mut().next() {
+            if local_modules.contains_key(part.as_str()) {
+                part.value = format!("..{}", part.as_str()).into_boxed_str();
+            }
+        }
+    }
 }
 
 /// A flat root runs as a script. A package root runs as `python -m
@@ -4780,6 +4819,8 @@ def lazy_import(name: str) -> _LazyModule:
     The return value is a `_LazyModule` proxy, not a real `ModuleType` —
     `isinstance(lazy_import(...), ModuleType)` is `False`. Attribute access
     transparently forwards to the loaded module via `__getattr__`.\"\"\"
+    if name.startswith(\".\"):
+        name = importlib.util.resolve_name(name, __spec__.parent)
     return _LazyModule(name)
 
 
