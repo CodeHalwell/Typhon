@@ -2658,6 +2658,7 @@ fn imported_signature_parameters_keep_the_producers_class_identity() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let source = r#"import producer as provider
+import other as producer
 from producer import Container, Row as ProducerRow, consume, make, make_holder
 
 class Row:
@@ -2670,6 +2671,10 @@ class Grandchild(Child):
     pass
 
 let value = make()
+let foreign: producer.Row = producer.Row(id=7)
+let quoted: 'producer.Row' = producer.Row(id=8)
+let rows: list[producer.Row] = [foreign, quoted]
+print(value.value, rows[0].id, quoted.id)
 let child = Grandchild(42)
 let local_container = Container(row=value)
 let qualified_container = provider.Container(row=child)
@@ -2716,6 +2721,7 @@ pub def consume(row: Row, *rows: Row, selected: Row, **extras: Row) -> int:
 "#,
     )
     .unwrap();
+    std::fs::write(root.join("src/other.ty"), "pub class Row:\n    id: int\n").unwrap();
     let commands = [&["check"][..], &["build", "--no-sync"][..]];
     for args in commands {
         let output = tyc().current_dir(root).args(args).output().unwrap();
@@ -2732,7 +2738,7 @@ pub def consume(row: Row, *rows: Row, selected: Row, **extras: Row) -> int:
         String::from_utf8_lossy(&deployed.stdout)
             .lines()
             .collect::<Vec<_>>(),
-        ["84", "84", "84", "84", "84", "84"]
+        ["42 7 8", "84", "84", "84", "84", "84", "84"]
     );
     for call in [
         "consume(Row('local'), value, selected=value, extra=value)",

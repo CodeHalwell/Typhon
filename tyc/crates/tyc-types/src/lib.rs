@@ -5801,6 +5801,15 @@ impl<'a> Checker<'a> {
                 .cloned()
                 .unwrap_or_else(|| name.to_owned());
         };
+        // A class identity supplied by another module is already qualified.
+        // A consumer's same-spelled alias only applies to its own source.
+        if let Some((module, class)) = name.rsplit_once('.') {
+            if let Some(shapes) = self.module_registry.get(module) {
+                if shapes.class_shapes.contains_key(class) {
+                    return shapes.qualified_class_name(module, class);
+                }
+            }
+        }
         let qualified = match self.env.lookup(prefix).map(|b| &b.declared) {
             Some(Type::Module(canonical)) => format!("{canonical}.{suffix}"),
             _ => name.to_owned(),
@@ -5924,14 +5933,10 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // Canonicalise an import alias prefix (`import producer as p`).
-        let module = match self.env.lookup(prefix) {
-            Some(binding) => match &binding.declared {
-                Type::Module(canonical) => canonical.as_str(),
-                _ => prefix,
-            },
-            None => prefix,
-        };
+        let canonical = self.canonical_class_name(qualified);
+        let module = canonical
+            .rsplit_once('.')
+            .map_or(prefix, |(module, _)| module);
         let foreign_shape = self
             .module_registry
             .get(module)
@@ -8468,6 +8473,94 @@ impl CheckedModule {
     }
 }
 
+/// Resolve aliases at their source when a local import shadows a real
+/// module name. Otherwise a written `a.Row` and a factory result from the
+/// actual module `a` become indistinguishable once both are plain types.
+/// Only the checker sees the adjusted annotations. Keep the original AST
+/// (and all source ranges) for emission and diagnostics.
+fn disambiguate_annotation_aliases(module: &ModModule, ext: &ExternalShapes) -> Option<ModModule> {
+    use ruff_python_ast::visitor::transformer::{walk_expr, walk_stmt, Transformer};
+
+    let aliases: HashMap<_, _> = ext
+        .bare_imports
+        .iter()
+        .filter(|(alias, target)| alias != target && ext.by_module.contains_key(alias.as_str()))
+        .map(|(alias, target)| (alias.as_str(), target.as_str()))
+        .collect();
+    if aliases.is_empty() {
+        return None;
+    }
+    struct AnnotationNames<'a>(&'a HashMap<&'a str, &'a str>);
+    impl Transformer for AnnotationNames<'_> {
+        fn visit_expr(&self, expr: &mut Expr) {
+            // Literal values and all-string unions carry data, not types.
+            if matches!(expr, Expr::Subscript(s) if base_last_segment(&s.value) == Some("Literal"))
+                || (matches!(expr, Expr::BinOp(_)) && is_string_literal_union(expr))
+            {
+                return;
+            }
+            if let Expr::StringLiteral(s) = expr {
+                // Rewrite only module identifiers in a parsed forward reference.
+                // A nested Literal["a.Row"] contains no attribute expression.
+                let mut text = s.value.to_str().trim().to_owned();
+                let inner = text.strip_suffix('?').unwrap_or(&text).trim_end();
+                let Ok(parsed) = tyc_syntax::parse_expression(inner) else {
+                    return;
+                };
+                let mut edits = Vec::new();
+                ruff_python_ast::helpers::any_over_expr(&parsed.syntax().body, |node| {
+                    if let Expr::Attribute(attr) = node {
+                        if let Expr::Name(base) = attr.value.as_ref() {
+                            if let Some(module) = self.0.get(base.id.as_str()) {
+                                edits.push((base.range, *module));
+                            }
+                        }
+                    }
+                    false
+                });
+                if !edits.is_empty() {
+                    edits.sort_unstable_by_key(|(range, _)| range.start());
+                    for (range, module) in edits.into_iter().rev() {
+                        text.replace_range(
+                            range.start().to_usize()..range.end().to_usize(),
+                            module,
+                        );
+                    }
+                    let mut literal = s.value.as_slice()[0].clone();
+                    literal.value = text.into_boxed_str();
+                    s.value = ruff_python_ast::StringLiteralValue::single(literal);
+                }
+                return;
+            }
+            if let Expr::Attribute(attr) = expr {
+                if let Expr::Name(base) = attr.value.as_mut() {
+                    if let Some(module) = self.0.get(base.id.as_str()) {
+                        base.id = ruff_python_ast::name::Name::new(module);
+                        return;
+                    }
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    struct Annotations<'a>(AnnotationNames<'a>);
+    impl Transformer for Annotations<'_> {
+        fn visit_annotation(&self, expr: &mut Expr) {
+            self.0.visit_expr(expr);
+        }
+        fn visit_stmt(&self, stmt: &mut Stmt) {
+            if let Stmt::TypeAlias(alias) = stmt {
+                self.visit_annotation(&mut alias.value);
+            } else {
+                walk_stmt(self, stmt);
+            }
+        }
+    }
+    let mut checked = module.clone();
+    Annotations(AnnotationNames(&aliases)).visit_body(&mut checked.body);
+    Some(checked)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn check_module_with_imports_and_types(
     path: impl Into<String>,
@@ -8479,6 +8572,8 @@ pub fn check_module_with_imports_and_types(
     impl_distributed_lines: &[usize],
     external: Option<&ExternalShapes>,
 ) -> CheckedModule {
+    let annotations = external.and_then(|ext| disambiguate_annotation_aliases(module, ext));
+    let module = annotations.as_ref().unwrap_or(module);
     let mut c = Checker::new(path.into(), source, resolved);
     c.module = Some(module);
     c.unsafe_line_starts = unsafe_byte_starts(source, unsafe_lines);
